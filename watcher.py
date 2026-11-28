@@ -169,6 +169,7 @@ CHANGE_TAG_KEEP = 3
 # RESTART_GUARD_MIN행 이상이면 ERROR '재시작 후 대량 재견적 감지' + 중단 (DB 되돌림, 시트 쓰기·AI 없음).
 RESTART_GUARD = 0.2       # sheets.yaml common.restart_requote_guard 로 조정 (0 이면 끔)
 RESTART_GUARD_MIN = 3
+READ_FAIL_ALERT = 3       # 시트 처리(읽기) 연속 실패 이 횟수에 오류 문자
 
 
 class RestartGuardError(RuntimeError):
@@ -777,6 +778,7 @@ class SheetWriter:
             if ROW_ID_RE.match(rid) and rid not in where:  # 중복이면 위쪽이 주인 (ensure_row_id와 같은 규칙)
                 where[rid] = idx + 1
         updates: dict[tuple[int, str], dict] = {}  # (행, 열) → 쓰기. 같은 칸을 여러 번 add하면 마지막 값만
+        self.landed_status: dict[int, tuple[str, str, list[str]]] = {}  # 행 → (row_id, 상태, 읽을 때 행) — 알림용
         dropped = 0
         for row_id, rownum, snap_row, name, value, expect_fp in self.items:
             if row_id and row_id not in self.new_ids:
@@ -796,6 +798,8 @@ class SheetWriter:
                             self.label, row_id, rownum, target, name)
             updates.pop((target, name), None)
             updates[(target, name)] = {"range": rowcol_to_a1(target, self.cols[name]), "values": [[value]]}
+            if name == "status" and row_id:
+                self.landed_status[target] = (row_id, str(value), snap_row)
         return list(updates.values()), dropped
 
     def flush(self, ws, dry_run: bool = False) -> int:
@@ -805,6 +809,9 @@ class SheetWriter:
         updates, _ = self.resolve(ws.get_all_values())
         if updates:
             ws.batch_update(updates, value_input_option="RAW")
+            # 상태 칸을 쓴 직후 → 문자 알림 (확인 필요 상태면 10분 묶음 큐, 일일 요약용 기록)
+            for row_id, status, snap_row in self.landed_status.values():
+                notifier.status_written(row_id, status, *notifier.row_label(snap_row, self.cols))
         return len(updates)
 
 
@@ -918,12 +925,25 @@ class Watcher:
                 for snap in self.snapshots.values():
                     snap.pop("writer", None)
                 raise
-            except Exception:
+            except Exception as e:
                 logger.exception("sheet={} 처리 실패", key)
+                self.read_failed(key, scfg, e)
+            else:
+                self.__dict__.setdefault("_fails", {})[key] = 0
         if self.dry_run:
             self.con.rollback()
         else:
             self.con.commit()
+
+    def read_failed(self, key: str, scfg: dict, exc: Exception) -> None:
+        """시트 처리(읽기) 연속 실패 수 — READ_FAIL_ALERT번째에 ERROR + 오류 문자 한 번 (성공하면 0으로)."""
+        fails = self.__dict__.setdefault("_fails", {})
+        fails[key] = fails.get(key, 0) + 1
+        if fails[key] == READ_FAIL_ALERT:
+            label = scfg.get("label") or SHEET_LABELS.get(key, key)
+            msg = f"시트 읽기 {READ_FAIL_ALERT}회 연속 실패: {type(exc).__name__}: {str(exc)[:80]}"
+            logger.error("sheet={} {}", label, msg)
+            notifier.error(f"[{label}] {msg}")
 
     def loop(self, once: bool = False) -> None:
         interval = int(self.common.get("poll_interval_sec", 30))
@@ -957,19 +977,23 @@ class Watcher:
             if len(qtabs) > 1:
                 self._log_on_change((key, "quote_tab"), "ERROR", "sheet={} '{}' 탭이 {}개 → 견적 탭 처리 안 함 "
                                     "(하나만 남기세요)", label, qname, len(qtabs))
+                self.notify((key, "quote_tab"), f"[{label}] '{qname}' 탭이 {len(qtabs)}개 → 견적 탭 처리 안 함",
+                            error=True)
             elif qtabs:
                 self._log_on_change((key, "quote_tab"), "INFO", "sheet={} 견적 탭 '{}' 감시 (견적만)", label, qname)
+                self.notify((key, "quote_tab"), None)
                 quote_ids = self.process_tab(key, scfg, qtabs[0], label, today, quote=True)
             else:
                 self._log_on_change((key, "quote_tab"), None)
         pick = pick_active_tab(tabs, self.common["month_tab_pattern"], scfg.get("ignore_tabs") or [], today)
         if pick.error:
             self._log_on_change((key, "tab"), "ERROR", "sheet={} {}", label, pick.error)
-            self.notify((key, "tab"), f"[{label}] {pick.error}")
+            self.notify((key, "tab"), f"[{label}] {pick.error}", error=True)
             return
         if pick.ws is None:
-            self._log_on_change((key, "tab"), "WARNING", "sheet={} 활성 월 탭 없음 ('{}' 또는 'N월')", label,
-                                CURRENT_TAB)
+            msg = f"활성 월 탭 없음 ('{CURRENT_TAB}' 또는 'N월') → 이 시트 처리 중단"
+            self._log_on_change((key, "tab"), "ERROR", "sheet={} {}", label, msg)
+            self.notify((key, "tab"), f"[{label}] {msg}", error=True)
             return
         ws = pick.ws
         if pick.warning:
@@ -1549,7 +1573,7 @@ class Watcher:
                    f"원인(열 설정·시트 되돌리기·상태 칸 일괄 수정 등) 확인 후 다시 시작. 의도한 변경이면 sheets.yaml "
                    f"common.restart_requote_guard 조정. 행: " + ", ".join(back[:20]) + (" …" if n > 20 else ""))
             logger.error(msg)
-            notifier.notify(f"[{label}] " + msg)
+            notifier.error(f"[{label}] " + msg)
             raise RestartGuardError(msg)
 
     def month_start_check(self, key, label, title, values, scfg, today: date) -> None:
@@ -1565,14 +1589,15 @@ class Watcher:
         else:
             self.notify(ident, None)
 
-    def notify(self, ident: tuple, msg: str | None) -> None:
-        """알림은 같은 내용을 반복하지 않음 — ident의 문구가 바뀔 때만 notifier로 (None = 해소, 기억만)."""
+    def notify(self, ident: tuple, msg: str | None, error: bool = False) -> None:
+        """알림은 같은 내용을 반복하지 않음 — ident의 문구가 바뀔 때만 notifier로 (None = 해소, 기억만).
+        error=True면 오류 문자(즉시), 아니면 경고 기록만 (문자 없음)."""
         sent = self.__dict__.setdefault("_notified", {})
         if sent.get(ident) == msg:
             return
         sent[ident] = msg
         if msg:
-            notifier.notify(msg)
+            (notifier.error if error else notifier.notify)(msg)
 
     def flush_writes(self) -> int:
         """defer_flush 모드: 이번 바퀴 watcher+pricer 쓰기를 시트당 batch_update 한 번으로. 쓴 칸 수 반환."""

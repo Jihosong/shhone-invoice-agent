@@ -16,6 +16,9 @@
     python agent.py backtest run --no-ai  # 정답지 match≠none 행에 사다리(사전단가·동일품) 채점 → results_noai.csv
     python agent.py backtest run --ai --limit 200 --seed 0  # 미결 행 표본 Claude 견적 채점 → results_ai.csv
     python agent.py backtest inflation  # DB 같은 거래처·같은 품목 연도별 단가 변화율 → data/backtest/inflation.csv
+    python agent.py notify test "문구"  # SMS 설정 확인용 실제 1통 발송 (.env NCP_*·SMS_*)
+    python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
+    python agent.py notify log [--today]  # 문자 전송 기록(sms_log)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
 import argparse
@@ -33,6 +36,7 @@ def _file_log() -> None:
 
 
 def _pipeline(dry_run: bool):
+    import notifier
     import pricer
     import watcher
     from issuer.outbox import Issuer
@@ -40,6 +44,8 @@ def _pipeline(dry_run: bool):
     cfg = watcher.load_config()
     w = watcher.Watcher(cfg, dry_run=dry_run)
     w.defer_flush = True  # watcher+pricer 쓰기를 한 번에 (사람 확인 행은 같은 바퀴에 견적완료(사람확인/사람수정)까지)
+    if not dry_run:  # 문자 알림 — watcher와 같은 DB 연결 (dry-run이면 문자 없음)
+        notifier.setup(cfg, w.con)
     return cfg, w, pricer.Pricer(cfg, w.con, dry_run=dry_run), Issuer(cfg, w.con, dry_run=dry_run)
 
 
@@ -65,9 +71,31 @@ def _guarded(fn):
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    import time
+    """감시 루프. 치명적 예외(대량 재견적 가드 포함)로 끝나면 마지막 오류 문자를 보내고 종료 (Ctrl+C는 문자 없음)."""
+    import notifier
 
     _file_log()
+    try:
+        _run_loop(args)
+    except KeyboardInterrupt:
+        notifier.tick(summary=False)
+        raise
+    except BaseException as e:
+        from loguru import logger
+
+        reason = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        if not isinstance(e, SystemExit):
+            logger.exception("run 치명적 예외로 종료")
+        if not args.dry_run:
+            notifier.fatal(reason)
+        raise
+
+
+def _run_loop(args: argparse.Namespace) -> None:
+    import time
+
+    import notifier
+
     cfg, w, p, iss = _pipeline(args.dry_run)
     interval = int(cfg["common"].get("poll_interval_sec", 15))
     bundle_every = float((cfg.get("issue") or {}).get("bundle_interval_min", 3)) * 60
@@ -83,6 +111,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         if due:
             last_bundle = started
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
+        notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·근무 외 이월·평일 일일 요약
         if args.once and cycles >= 2:  # 첫 바퀴는 보호 모드라 --once는 보호 바퀴 + 평소 한 바퀴
             return
         time.sleep(max(0.0, interval - (time.monotonic() - started)))
@@ -95,6 +124,10 @@ def cmd_issue(args: argparse.Namespace) -> None:
     for _ in range(2):  # 첫 바퀴는 보호 모드 (지문 그대로인 행은 손대지 않음) → 평소 한 바퀴 더
         _guarded(lambda: _quote_cycle(w, p))
     path = iss.run_once(w.snapshots, bundle=True)
+    if not args.dry_run:
+        import notifier
+
+        notifier.tick(summary=False)
     print(path if path else "새로 담을 명세표발행대기 묶음 없음")
 
 
@@ -249,6 +282,50 @@ def cmd_backtest_inflation(args: argparse.Namespace) -> None:
     inflation.run(sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True))  # DB 읽기 전용
 
 
+def _notifier_standalone():
+    import notifier
+    import watcher
+
+    con = _db()
+    try:
+        cfg = watcher.load_config()
+    except Exception:  # noqa: BLE001 — 설정 파일이 깨져도 기본값으로 시험 발송
+        cfg = {}
+    return notifier.Notifier(cfg, con), con
+
+
+def cmd_notify_test(args: argparse.Namespace) -> None:
+    import sys
+
+    n, _ = _notifier_standalone()
+    if n.missing():
+        print(f"SMS 미설정: .env에 {', '.join(n.missing())} 없음 → 보내지 않음 (로그 '[SMS-미설정]')")
+    text = " ".join(args.text) or "문자 알림 시험"
+    ok = n.send("test", text)
+    n.save()
+    print(("전송 성공" if ok else "전송 실패 (agent.py notify log --today 로 사유 확인)") + f": {n.creds.get('SMS_TO')}")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_notify_summary(args: argparse.Namespace) -> None:
+    import sys
+
+    n, _ = _notifier_standalone()
+    text = n.summary()
+    print(text)
+    ok = n.send("summary", text)
+    n.save()
+    print("전송 성공" if ok else "전송 실패 (agent.py notify log --today 로 사유 확인)")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_notify_log(args: argparse.Namespace) -> None:
+    import notifier
+
+    for line in notifier.format_log(_db(), today_only=args.today, limit=args.limit):
+        print(line)
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -306,6 +383,15 @@ def main() -> None:
     p_btr.add_argument("--top", type=int, default=20, help="틀린 것 상위 N건")
     p_bt.add_parser("inflation", help="DB 같은 거래처·같은 품목 연도별 단가 변화율 → data/backtest/inflation.csv"
                     ).set_defaults(func=cmd_backtest_inflation)
+    p_nt = sub.add_parser("notify", help="문자 알림 (NCP SENS)").add_subparsers(dest="notify_cmd", required=True)
+    p_ntt = p_nt.add_parser("test", help="설정 확인용 실제 1통 발송")
+    p_ntt.add_argument("text", nargs="*", help="보낼 문구")
+    p_ntt.set_defaults(func=cmd_notify_test)
+    p_nt.add_parser("summary", help="지금 시점 일일 요약 1통 즉시 발송 (테스트용)").set_defaults(func=cmd_notify_summary)
+    p_ntl = p_nt.add_parser("log", help="sms_log 출력")
+    p_ntl.add_argument("--today", action="store_true", help="오늘 것만")
+    p_ntl.add_argument("--limit", type=int, default=50)
+    p_ntl.set_defaults(func=cmd_notify_log)
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
     args.func(args)

@@ -36,6 +36,7 @@ from pathlib import Path
 
 from loguru import logger
 
+import notifier
 from issuer.excel_upload import (DEFAULT_MEMO_TEXT, LINE_BUILDERS, LineCtx, LineError, Statement, block_date, parse_price,
                                  write_xls)
 from watcher import (QUOTED_STATES, REG_NO_RE, ST_ISSUED, ST_PENDING, ST_POST_EDIT, ST_SKIP, SheetWriter, bool_state,
@@ -391,6 +392,7 @@ class Issuer:
                 logger.exception("issuer 파일 {} 만들기 실패 → 기록 되돌림 (같은 묶음이 이미 다른 파일에 있을 수 있음)", name)
                 return None
             self._mark_basis(snapshots, cands, name)
+            notifier.file_created(name, statements)  # 문자 알림 1번 (즉시, 근무 외면 모았다가)
         for c in cands:
             s = c.statement
             logger.info("issuer {} ← {} {} {} {}줄 공급가 {:,} 세액 {:,} (묶음 {})", name, c.sheet, s.client,
