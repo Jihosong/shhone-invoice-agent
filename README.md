@@ -17,7 +17,10 @@ shhone-invoice-agent/
 ├── feedback.py           # 경리나라 내려받기 → SQLite 적재
 ├── gyeongri/
 │   ├── web.py            # 경리나라 웹(크롬) 자동화 기반: 열기·로그인·팝업·메뉴 이동·dump·인쇄 반응 확인
-│   └── check.py          # agent.py gyeongri check (타당성 확인)
+│   ├── check.py          # agent.py gyeongri check (타당성 확인)
+│   ├── statements.py     # 업로드 대조·저장 결과 해석·중복 판단·색 매핑 (순수 로직)
+│   ├── record.py         # 업로드 성공 뒤 DB·시트·파일 이동
+│   └── cli.py            # agent.py gyeongri upload / find / color / manager / status
 ├── issuer/
 │   ├── excel_upload.py   # 엑셀 업로드
 │   ├── actions.py        # 화면 조작
@@ -259,6 +262,50 @@ python agent.py gyeongri check    # 데스크톱 세션에서 (SSH면 일회성 
 
 **2026-11-29 NUC 실측 (check)**: 위 경로 전부 확인 — 로그인(로컬 네트워크 권한 부여 후) · 팝업 0개 · 엑셀일괄등록 화면 도달 ·
 파일열기 새 창에 file input · 목록 100줄 데이터(색 전부 `하얀색`, 공급자 담당자 `송홍조`) · 인쇄 → OZ 뷰어 새 창.
+
+### 업로드·목록·색·담당자 (단독 명령 — 에이전트와 무관, issuer 연결은 다음 작업)
+
+```bash
+python agent.py gyeongri upload data/outbox/20261129_0944.xls --dry-run   # 파일 읽힘 화면·대조까지 (저장 안 누름)
+python agent.py gyeongri upload data/outbox/20261129_0944.xls             # 실제 등록 — 사람이 지정한 파일로만
+python agent.py gyeongri find --date 2026-11-27 [--client 이름|사업자번호] [--total 합계]
+python agent.py gyeongri color <명세표번호…> <색>      # 노랑·초록·파랑·주황·빨강·하양 (…색 표기·영문도 됨)
+python agent.py gyeongri manager <명세표번호…> <이름>
+python agent.py gyeongri status                          # 크롬 살아 있음·비번 저장 제안 끄기·로그인·오늘 업로드 건수
+```
+
+데스크톱 세션에서 실행한다. **SSH 세션에서는 크롬을 띄우거나 재시작하지 않는다** — SSH에서 띄운 크롬은 데스크톱에 안 보이고
+화면이 1024×768이라 메뉴가 가려진다(2026-11-29 한 번 겪음). 이미 떠 있는 크롬에 CDP로 붙는 조회는 SSH에서도 된다.
+
+- **upload** 순서: 우리 파일 읽기 → `ensure_logged_in`(주기 접속 없음 — 작업 직전에만 확인, 풀렸으면 재로그인) →
+  **중복 확인**(파일의 날짜마다 목록 조회, 같은 날짜·사업자번호(없으면 이름)·합계가 있으면 올리지 않고 `이미 등록됨(명세표번호)` —
+  전에 올리고 기록을 못 한 경우 대비, 이때 DB·시트는 안 건드림) → 엑셀일괄등록 → 파일열기 새 창 `input#ATTFILE`에 파일 → 확인 →
+  본창 표에 읽힌 내용(거래처·날짜·품목 수·합계, 오류 칸 `td.excel_err[title]`)을 파일과 **대조** — 다르면 화면 비우고 등록 안 함 →
+  (`--dry-run`이면 여기서 화면 비우고 끝) → 저장 한 번 → 알림 해석 + **목록 다시 조회해 새 명세표 확인** → 전부 보이면 `성공`,
+  알림이 실패고 안 생겼으면 `실패`, 그 밖(일부만·알 수 없음)은 `불명`으로 멈춘다(**재시도 없음**).
+  결과 JSON `data/probe/upload_<시각>.json`, 화면 `web_upload_grid_<시각>.png`.
+- **upload 성공 뒤**(`gyeongri/record.py`): `issue_files.uploaded_at·statement_nos`, `issue_file_blocks.statement_no·issued_at`,
+  rows 상태 `명세표발행완료(AI)`(첫 행 작성자 AI), 시트 — 묶음 행 상태 칸·명세표번호 칸(임가공 Y·호닝파이프 U), 첫 행 작성자 칸
+  (임가공 O·호닝파이프 I)에 `AI`(row_id로 위치를 다시 찾아 씀), 파일 → `data/outbox/uploaded/`. 임가공 줄 즉시 학습(sheet_lines)은
+  아직 안 함(월간 import가 채움).
+- **명세표번호** = 목록 줄 숨은 데이터의 `TRANS_STAT_SEQ`(24자리, 앞 14자리는 등록 시각). 화면엔 별도 번호가 없다(`INVOICE_NO` 비어 있음).
+- **find**: 목록 기간 '직접입력'(시작·끝 입력 → 달력 닫으면 자동 조회, 조회 응답 `trgm_0000_01_r001`이 오면 진행) → '총 n건'보다
+  적게 떠 있으면 표를 끝까지 내려 더 불러옴 → 거래처(이름 부분일치·사업자번호)·합계로 거름. 줄마다 명세표번호·색·담당자.
+- **color**: 색 = 목록 줄 끝 **메모 아이콘**(`a.ico_memo color_<코드>`) → 메모 팝업의 색 6개(blue·green·yellow·orange·red·white —
+  누르면 선택만) → **저장(`#memoSetBtn`)**해야 반영 → 아이콘 색이 바뀌었는지 확인. 팝업이 서버에서 현재 메모를 받아 채우므로 메모 글자는
+  그대로 간다(메모가 있는데 입력칸이 비어 있으면 안 바꿈). 옆 '삭제'(`#memoDelBtn`)는 메모 삭제라 쓰지 않는다. 색 이름표는
+  `gyeongri.colors`. 목록 데이터의 `COLOR_NM`(전부 '하얀색')은 메모 색과 다른 칸이다.
+- **manager**: 공급자 담당자(`SELR_CHRG_NM`)는 **명세표를 등록한 사용자 이름이 자동으로 들어가고**, 명세표 수정 화면에도 바꾸는 칸이 없다.
+  사용자관리(기초정보)에는 `송홍조` 1명뿐 → `manager … AI`는 `담당자 AI 없음 — 경리나라 사용자 등록 필요`를 돌려준다. 'AI' 사용자를
+  등록하고 그 계정으로 로그인해 올리면 담당자가 AI로 들어간다(대안).
+- **사람 속도·대기**: 클릭·입력 사이 `gyeongri.pace`(0.4~1.5초) 무작위, 화면 전환은 요소가 나타나거나 로딩 표시가 걷히면 바로 진행
+  (고정 대기 없음). 찾은 뒤 iframe이 다시 로드돼 요소가 사라지면 다시 찾아 누른다. 엑셀일괄등록 이동 24초 → 5~8초.
+- **크롬**: 전용 프로필에 비밀번호 저장 제안 끄기(`credentials_enable_service=false`, `profile.password_manager_enabled=false`) —
+  크롬이 꺼져 있을 때만 Preferences에 쓸 수 있어, 켜져 있고 미적용이면 열 때 한 번 닫고 다시 띄운다. 창은 열 때마다 최대화.
+- **실패 공통**: 단계 이름·스크린샷 `data/probe/fail_<시각>.png`·사유. 경리나라에서 지우거나 고치지 않는다(dry-run·색 탐색 뒤 화면 원상복구).
+
+**2026-11-29 NUC dry-run**: `20261129_0944.xls` — (주)선기산업 2026-11-27 품목 1 합계 525,800. 중복 확인(11-27 목록 11건에 없음) →
+화면에 1줄 읽힘(오류 칸 0, 거래처 자동 매칭) → 대조 일치 → 저장 안 누르고 화면 비움. 49초.
 
 ## 데스크톱 앱 조사·동작 기록 (보조용 — 웹 방식으로 전환)
 

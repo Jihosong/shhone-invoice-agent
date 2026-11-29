@@ -21,6 +21,11 @@
     python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
     python agent.py notify log [--today]  # 문자 전송 기록(sms_log)
     python agent.py gyeongri check  # 경리나라 웹(크롬) 자동화 타당성 확인 — 데스크톱 세션에서 실행 (data/probe/web_*)
+    python agent.py gyeongri upload <xls> [--dry-run]  # 웹 엑셀일괄등록 (중복 확인·대조, dry-run은 저장 안 누름)
+    python agent.py gyeongri find --date 2026-11-27 [--client 이름|사업자번호] [--total 합계]  # 목록 조회
+    python agent.py gyeongri color <명세표번호…> <색>   # 메모 색 (노랑·초록·파랑·주황·빨강·하양)
+    python agent.py gyeongri manager <명세표번호…> <이름>  # 공급자 담당자 (웹에 바꾸는 화면 없음 — 사유 반환)
+    python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
 import argparse
@@ -439,6 +444,50 @@ def cmd_gyeongri_check(args: argparse.Namespace) -> None:
     sys.exit(check.main())
 
 
+def cmd_gyeongri_upload(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_upload(args.xls, dry_run=args.dry_run))
+
+
+def cmd_gyeongri_find(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_find(args.date, args.client, args.total))
+
+
+def cmd_gyeongri_color(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    if len(args.items) < 2:
+        sys.exit("사용: gyeongri color <명세표번호…> <색>")
+    sys.exit(cli.cmd_color(args.items[:-1], args.items[-1]))
+
+
+def cmd_gyeongri_manager(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    if len(args.items) < 2:
+        sys.exit("사용: gyeongri manager <명세표번호…> <이름>")
+    sys.exit(cli.cmd_manager(args.items[:-1], args.items[-1]))
+
+
+def cmd_gyeongri_status(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_status())
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -512,6 +561,22 @@ def main() -> None:
     p_gy = sub.add_parser("gyeongri", help="경리나라 웹(크롬) 자동화").add_subparsers(dest="gyeongri_cmd", required=True)
     p_gy.add_parser("check", help="열기→로그인→팝업→엑셀일괄등록·목록·인쇄 반응 확인 (업로드·인쇄 안 함)"
                     ).set_defaults(func=cmd_gyeongri_check)
+    p_gyu = p_gy.add_parser("upload", help="엑셀일괄등록 업로드 (중복 확인 → 대조 → 저장 → 기록)")
+    p_gyu.add_argument("xls")
+    p_gyu.add_argument("--dry-run", action="store_true", help="파일 읽힘 화면·대조까지만 (저장 안 누름)")
+    p_gyu.set_defaults(func=cmd_gyeongri_upload)
+    p_gyf = p_gy.add_parser("find", help="매출거래명세표 목록에서 날짜·거래처·합계로 찾기")
+    p_gyf.add_argument("--date", required=True, help="YYYY-MM-DD")
+    p_gyf.add_argument("--client", help="이름(부분) 또는 사업자번호")
+    p_gyf.add_argument("--total", type=int, help="합계(공급가액+세액)")
+    p_gyf.set_defaults(func=cmd_gyeongri_find)
+    p_gyc = p_gy.add_parser("color", help="메모 색 바꾸기: color <명세표번호…> <색>")
+    p_gyc.add_argument("items", nargs="+")
+    p_gyc.set_defaults(func=cmd_gyeongri_color)
+    p_gym = p_gy.add_parser("manager", help="공급자 담당자: manager <명세표번호…> <이름>")
+    p_gym.add_argument("items", nargs="+")
+    p_gym.set_defaults(func=cmd_gyeongri_manager)
+    p_gy.add_parser("status", help="크롬·로그인·오늘 업로드 건수").set_defaults(func=cmd_gyeongri_status)
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
     args.func(args)

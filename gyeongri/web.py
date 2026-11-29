@@ -13,7 +13,9 @@ format_dump · summarize_dump · describe_print_result
 """
 from __future__ import annotations
 
+import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -44,8 +46,81 @@ DEFAULTS = {
         "path": [["기능버튼", "인쇄", "거래명세표 인쇄", "전체@#layer_print_1"]],
         "row_checkbox": "tr#dataOneRow input[type=checkbox]",
     },
-    "list": {"row_data": "tr#dataOneRow input#data"},
+    "list": {
+        "row_data": "tr#dataOneRow input#data",
+        "row": "tr#dataOneRow",
+        "start": "#txtSrcStartDt",
+        "end": "#txtSrcEndDt",
+        "period_combo": "a.btn_combo",
+        "direct": "직접입력",
+        "search": "#btnSrc",
+        "search_api": "trgm_0000_01_r001",
+    },
+    "upload": {
+        "file_open": "#file_open",
+        "file_input": "#ATTFILE",
+        "confirm": "#confirmBtn",
+        "grid_rows": "#scrollTable tbody tr",
+        "clear": "#file_delete",
+        "save": "a.btn_style1_b",
+    },
+    "color": {
+        "icon": "a.ico_memo",
+        "box": "#memo_bg",
+        "option": "#memo_bg li.color_{code}",
+        "save": "#memoSetBtn",
+        "memo_input": "#memo_update",
+        "memo_text": "#memo_text",
+    },
+    "colors": {},
+    "users": {"path": [["기초정보", "사용자관리"]]},
+    "pace": [0.4, 1.5],
 }
+
+# 전용 프로필 Preferences 에 넣을 값 (크롬이 꺼져 있을 때만 쓸 수 있음 — 켜져 있으면 크롬이 덮어씀)
+PROFILE_PREFS = {"credentials_enable_service": False, "profile": {"password_manager_enabled": False}}
+
+
+def _merge(dst: dict, src: dict) -> bool:
+    changed = False
+    for k, v in src.items():
+        if isinstance(v, dict):
+            if not isinstance(dst.get(k), dict):
+                dst[k] = {}
+                changed = True
+            changed = _merge(dst[k], v) or changed
+        elif dst.get(k) != v:
+            dst[k] = v
+            changed = True
+    return changed
+
+
+def prefs_path(profile_dir) -> Path:
+    return Path(profile_dir) / "Default" / "Preferences"
+
+
+def profile_prefs_ok(profile_dir) -> bool:
+    """비밀번호 저장 제안 끄기가 프로필에 들어 있나."""
+    try:
+        data = json.loads(prefs_path(profile_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    probe = json.loads(json.dumps(data))
+    return not _merge(probe, PROFILE_PREFS)
+
+
+def apply_profile_prefs(profile_dir) -> bool:
+    """Preferences 에 PROFILE_PREFS 를 합쳐 씀(다른 값은 그대로). 바꿨으면 True. 크롬이 꺼진 상태에서만 부를 것."""
+    path = prefs_path(profile_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except ValueError:
+        data = {}
+    if not _merge(data, PROFILE_PREFS):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return True
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -61,7 +136,7 @@ def load_config(path: Path = SHEETS_YAML) -> dict:
         with open(path, encoding="utf-8") as f:
             data = (yaml.safe_load(f) or {}).get("gyeongri") or {}
     cfg = {**DEFAULTS, **data}
-    for k in ("menu", "print", "list"):
+    for k in ("menu", "print", "list", "upload", "color", "users"):
         cfg[k] = {**DEFAULTS[k], **(data.get(k) or {})}
     return cfg
 
@@ -441,6 +516,18 @@ class GyeongriWeb:
         self.page = None        # 작업 중인 창
         self.dialogs: list[dict] = []
         self.print_hook = False
+        pace = self.cfg.get("pace") or (0, 0)
+        self.pace = (float(pace[0]), float(pace[1]))
+
+    def pause(self) -> None:
+        """사람 속도: 클릭·입력 사이 pace(기본 0.4~1.5초) 무작위."""
+        lo, hi = self.pace
+        if hi > 0:
+            time.sleep(random.uniform(lo, hi))
+
+    def profile_dir(self) -> Path:
+        prof = Path(self.cfg["profile_dir"])
+        return prof if prof.is_absolute() else ROOT / prof
 
     # ------------------------------------------------------------------ 열기
     def _creds(self) -> tuple[str, str]:
@@ -461,11 +548,18 @@ class GyeongriWeb:
                 return p
         raise FileNotFoundError("chrome.exe 없음 (sheets.yaml gyeongri.chrome_path)")
 
+    @staticmethod
+    def remote_session() -> bool:
+        """SSH 등 화면 없는 세션인가. 여기서 띄운 크롬은 데스크톱에 안 보이고 화면이 1024×768 로 작다."""
+        return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT"))
+
     def _launch_chrome(self) -> None:
-        prof = Path(self.cfg["profile_dir"])
-        if not prof.is_absolute():
-            prof = ROOT / prof
+        if self.remote_session():
+            raise RuntimeError("SSH 세션에서는 크롬을 띄우지 않음 — 데스크톱 세션(예약 작업 /IT)에서 실행")
+        prof = self.profile_dir()
         prof.mkdir(parents=True, exist_ok=True)
+        if apply_profile_prefs(prof):
+            logger.info("크롬 전용 프로필: 비밀번호 저장 제안 끔")
         args = [self._chrome_path(), f"--remote-debugging-port={int(self.cfg['cdp_port'])}",
                 "--remote-debugging-address=127.0.0.1", f"--user-data-dir={prof}", "--start-maximized",
                 "--window-size=1920,1080", "--no-first-run", "--no-default-browser-check",
@@ -486,6 +580,10 @@ class GyeongriWeb:
         if self.context is not None and self.browser is not None and self.browser.is_connected():
             return StepResult(True, "이미 열림(재사용)")
         reused = self._port_open()
+        restarted = False
+        if reused and not profile_prefs_ok(self.profile_dir()) and not self.remote_session():
+            restarted = self._close_running_chrome()   # 비번 저장 제안 끄기는 크롬이 꺼져야 적용됨
+            reused = not restarted and self._port_open()
         try:
             if not reused:
                 self._launch_chrome()
@@ -505,12 +603,46 @@ class GyeongriWeb:
         mains = [p for p in pages if login_state(p.url, self.cfg["main_url"], self.cfg["login_url"], False) != "unknown"
                  or (urlsplit(p.url).netloc == host and urlsplit(p.url).path.rstrip("/").endswith("wserp_0001_01.act"))]
         self.page = (mains or pages or [None])[0] or self.context.new_page()
-        try:
-            self.page.bring_to_front()
-        except Exception:  # noqa: BLE001
-            pass
+        self._maximize()
         return StepResult(True, ("기존 크롬 재사용" if reused else "크롬 새로 띄움")
+                          + (" (비번 저장 제안 끄려고 재시작)" if restarted else "")
                           + ("" if granted else " (로컬 네트워크 권한 부여 실패)"))
+
+    def _close_running_chrome(self) -> bool:
+        """이미 떠 있는 전용 크롬을 CDP로 닫는다(프로필 설정 적용용). 닫혔으면 True."""
+        try:
+            from playwright.sync_api import sync_playwright
+            if self._pw_api is None:
+                self._pw_api = sync_playwright().start()
+            b = self._pw_api.chromium.connect_over_cdp(f"http://127.0.0.1:{int(self.cfg['cdp_port'])}")
+            b.new_browser_cdp_session().send("Browser.close")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("크롬 닫기 실패(프로필 설정 적용 못 함): {}", e)
+            return False
+        for _ in range(40):
+            if not self._port_open():
+                time.sleep(1.0)   # 프로세스가 Preferences 를 다 쓰고 끝날 때까지
+                return True
+            time.sleep(0.25)
+        return False
+
+    def _maximize(self, page=None) -> None:
+        """작업 창을 앞으로 + 최대화 (CDP Browser.setWindowBounds). 창이 작으면 화면 요소가 가려진다."""
+        page = page or self.page
+        try:
+            page.bring_to_front()
+            cdp = self.context.new_cdp_session(page)
+            win = cdp.send("Browser.getWindowForTarget")
+            if win["bounds"].get("windowState") != "maximized":
+                cdp.send("Browser.setWindowBounds", {"windowId": win["windowId"], "bounds": {"windowState": "normal"}})
+                cdp.send("Browser.setWindowBounds", {"windowId": win["windowId"],
+                                                     "bounds": {"windowState": "maximized"}})
+            cdp.detach()
+            vp = page.evaluate("() => [screen.width, screen.height, outerWidth]")
+            if vp[0] < 1600:
+                logger.warning("화면이 작음 {}×{} — 크롬이 데스크톱이 아닌 세션에 떠 있을 수 있음", vp[0], vp[1])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("최대화 실패: {}", e)
 
     # 로그인 화면이 로컬 '경리스퀘어' 서비스(https://wls.serp.co.kr:38301 → 127.0.0.1)를 부른다. 크롬 142+는 공개 사이트 →
     # 로컬 호출에 '로컬 네트워크 접근' 권한 프롬프트를 띄우고, 답할 때까지 요청이 멈춰 로딩 표시(jex-indicator)가
@@ -563,22 +695,61 @@ class GyeongriWeb:
         page = page or self.page
         return list(page.frames) if page else []
 
-    def _settle(self, page=None, ms: int = 1200) -> None:
+    def _settle(self, page=None, ms: int = 0) -> None:
+        """화면 전환 대기: 문서 로드 + 로딩 표시(jex-indicator 등)가 걷힐 때까지만 (고정 대기 없음)."""
         page = page or self.page
         try:
             page.wait_for_load_state("domcontentloaded", timeout=10000)
         except Exception:  # noqa: BLE001
             pass
-        try:
-            page.wait_for_load_state("networkidle", timeout=5000)
-        except Exception:  # noqa: BLE001
-            pass
-        page.wait_for_timeout(ms)
+        self._wait_idle(page)
+        if ms:
+            page.wait_for_timeout(ms)
+
+    _JS_BUSY = r"""() => [...document.querySelectorAll('.jex-indicator.active, .loading, #loading, .blockUI')]
+        .some(e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+                     return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; })"""
+
+    def _wait_idle(self, page=None, timeout: float = 15) -> bool:
+        page = page or self.page
+        end = time.time() + timeout
+        while time.time() < end:
+            busy = False
+            for fr in list(page.frames):
+                try:
+                    if fr.evaluate(self._JS_BUSY):
+                        busy = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if not busy:
+                return True
+            time.sleep(0.15)
+        return False
+
+    def wait_for(self, pred, timeout: float = 10, step: float = 0.15):
+        """pred() 가 참(값)이 될 때까지 짧게 반복 — 요소가 나타나면 바로 진행. 시간 넘으면 None."""
+        end = time.time() + timeout
+        while True:
+            try:
+                v = pred()
+            except Exception:  # noqa: BLE001
+                v = None
+            if v:
+                return v
+            if time.time() >= end:
+                return None
+            time.sleep(step)
 
     def screenshot(self, name: str, page=None) -> str:
         page = page or self.page
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        path = self.out_dir / f"web_{_safe_name(name)}_{_ts()}.png"
+        stem = "fail" if name == "fail" else f"web_{_safe_name(name)}"   # 실패 = data/probe/fail_<시각>.png
+        path = self.out_dir / f"{stem}_{_ts()}.png"
+        try:
+            page.bring_to_front()   # 뒤에 가려진 창은 그리기를 멈춰 스크린샷이 시간 초과된다
+        except Exception:  # noqa: BLE001
+            pass
         try:
             page.screenshot(path=str(path), full_page=True, timeout=15000)
         except Exception:  # noqa: BLE001
@@ -590,9 +761,15 @@ class GyeongriWeb:
         return str(path)
 
     def _fail(self, name: str, reason: str) -> StepResult:
-        shot = self.screenshot(f"fail_{name}") if self.page else ""
+        """실패 공통: 단계 이름·스크린샷(data/probe/fail_<시각>.png — 비번 없음)·사유. 경리나라에서 아무것도 안 고침."""
+        shot = ""
+        if self.page is not None:
+            try:
+                shot = self.screenshot("fail")
+            except Exception:  # noqa: BLE001
+                shot = ""
         logger.warning("{} 실패: {} {}", name, reason, shot)
-        return StepResult(False, reason, shot)
+        return StepResult(False, reason, shot, data={"step": name})
 
     def _visible_password(self):
         """보이는 비번 칸이 있는 (frame, locator) 또는 None."""
@@ -622,29 +799,32 @@ class GyeongriWeb:
         return best
 
     def click_text(self, targets: list[str], page=None, hover: bool = True,
-                   scope: str | None = None) -> tuple[bool, str]:
-        """글자로 찾아 누름 → (눌렀나, 누른 글자). 새 창이 뜨면 작업 창을 그 창으로 바꾼다."""
-        hit = self.find_text(targets, page, scope)
-        if not hit:
-            return False, ""
-        fr, loc, cand = hit
-        before = set(id(p) for p in self.context.pages)
-        try:
-            if hover:
-                loc.hover(timeout=3000)
-                (page or self.page).wait_for_timeout(300)
-            loc.click(timeout=5000)
-        except Exception as e:  # noqa: BLE001
+                   scope: str | None = None, wait_s: float = 0, tries: int = 3) -> tuple[bool, str]:
+        """글자로 찾아 누름 → (눌렀나, 누른 글자). wait_s 동안 나타나길 기다림. 새 창이 뜨면 작업 창을 그 창으로.
+        찾은 뒤 화면(iframe)이 다시 로드돼 요소가 사라지면 클릭이 빨리 실패하고, 다시 찾아 tries 번까지 누른다."""
+        why = ""
+        for _ in range(max(1, tries)):
+            hit = self.find_text(targets, page, scope) if not wait_s else                 self.wait_for(lambda: self.find_text(targets, page, scope), timeout=wait_s)
+            if not hit:
+                return False, why
+            fr, loc, cand = hit
+            before = set(id(p) for p in self.context.pages)
             try:
-                loc.click(timeout=3000, force=True)
-            except Exception:  # noqa: BLE001
-                return False, f"{cand['text']} (클릭 실패: {type(e).__name__})"
-        (page or self.page).wait_for_timeout(800)
-        new = [p for p in self.context.pages if id(p) not in before]
-        if new:
-            self.page = new[-1]
+                if hover:
+                    loc.hover(timeout=2000)
+                self.pause()
+                loc.click(timeout=2500)
+            except Exception as e:  # noqa: BLE001 — 사라졌거나 가려짐 → 화면 안정 후 다시 찾기
+                why = f"{cand['text']} (클릭 실패: {type(e).__name__})"
+                self._settle()
+                wait_s = wait_s or 3
+                continue
+            new = [p for p in self.context.pages if id(p) not in before]
+            if new:
+                self.page = new[-1]
             self._settle()
-        return True, cand["text"]
+            return True, cand["text"]
+        return False, why
 
     # ------------------------------------------------------------------ 로그인
     def state(self) -> str:
@@ -728,7 +908,9 @@ class GyeongriWeb:
         if not self._wait_clear(pw_loc):
             return self._fail("login", "로딩 덮개(스피너)가 15초 넘게 안 걷힘")
         try:
+            self.pause()
             id_loc.fill(uid, timeout=5000)
+            self.pause()
             pw_loc.fill(pw, timeout=5000)
             if not pw_loc.evaluate("e => e.value.length"):  # 키보드 보안 등으로 fill이 막힘 → 한 글자씩
                 pw_loc.press_sequentially(pw, delay=60)
@@ -743,7 +925,7 @@ class GyeongriWeb:
             pw_loc.press("Enter")
         deadline = time.time() + timeout_s
         while time.time() < deadline:
-            self.page.wait_for_timeout(1000)
+            time.sleep(0.3)
             main = self._main_page()
             if main is not None:
                 self.page = main
@@ -825,7 +1007,7 @@ class GyeongriWeb:
                 fr.locator(f'[data-gy-close="{c["idx"]}"]').first.click(timeout=4000)
             except Exception as e:  # noqa: BLE001
                 return self._fail("popups", f"팝업 닫기 '{c['text'] or c['cls']}' 클릭 실패: {type(e).__name__}")
-            main.wait_for_timeout(700)
+            self.wait_for(lambda: not fr.locator(f'[data-gy-close="{c["idx"]}"]:visible').count(), timeout=3)
             closed.append(c["text"] or c["aria"] or c["title"] or c["cls"][:20])
         left = self._best_close(main)
         if left and len(closed) >= max_n:
@@ -853,7 +1035,8 @@ class GyeongriWeb:
         _, fr, c = hit
         try:
             fr.locator(f'[data-gy-close="{c["idx"]}"]').first.click(timeout=3000)
-            page.wait_for_timeout(500)
+            self.wait_for(lambda: page.is_closed() or not fr.locator(f'[data-gy-close="{c["idx"]}"]:visible').count(),
+                          timeout=3)
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -873,11 +1056,10 @@ class GyeongriWeb:
             done = []
             for step in path:
                 text, scope = parse_step(step)
-                ok, txt = self.click_text([text], scope=scope)
+                ok, txt = self.click_text([text], scope=scope, wait_s=10)
                 if not ok:
                     break
                 done.append(txt)
-                self._settle(ms=900)
             if len(done) == len(path):
                 return StepResult(True, " → ".join(done), data={"path": done})
             tried.append(" → ".join(parse_step(x)[0] for x in path) + (f" ('{done[-1]}'까지)" if done else ""))
@@ -1082,7 +1264,9 @@ class GyeongriWeb:
             if not res.ok:
                 return self._fail("print", "인쇄 메뉴 못 찾음: " + res.note)
             txt = res.note
-            work.wait_for_timeout(wait_ms)
+            # 반응(새 창·알림·window.print·PDF·다운로드)이 보이면 바로, 없으면 wait_ms 까지
+            self.wait_for(lambda: new_pages or downloads or pdfs or len(self.dialogs) > n_dialogs
+                          or self._print_calls() > base, timeout=wait_ms / 1000)
         finally:
             for ev, fn in (("page", on_page), ("response", on_resp)):
                 try:
@@ -1125,3 +1309,479 @@ class GyeongriWeb:
                           data={"new_pages": urls, "downloads": downloads, "pdf": pdfs, "print_calls": calls,
                                 "viewer_buttons": viewer,
                                 "dialogs": msgs, "dump": snap_res.data.get("path"), "window_shots": shots})
+
+    # ================================================================== 목록 조회
+    def _list_frame(self):
+        for fr in self._frames():
+            if fr.locator(self.cfg["list"]["start"]).count():
+                return fr
+        return None
+
+    def open_statement_list(self) -> StepResult:
+        """매출거래명세표 목록 화면 (이미 있으면 그대로)."""
+        if self._list_frame() is not None:
+            return StepResult(True, "목록 화면")
+        res = self.goto_statement_list()
+        if not res.ok:
+            return res
+        if self.wait_for(self._list_frame, timeout=15) is None:
+            return self._fail("list", "목록 화면의 날짜 칸이 안 보임")
+        return StepResult(True, res.note)
+
+    def _close_datepicker(self, fr) -> None:
+        btn = fr.locator("#ui-datepicker-div button:visible", has_text="닫기")
+        if btn.count():
+            self.pause()
+            btn.first.click(timeout=3000)
+
+    def _type_date(self, fr, sel: str, value: str) -> None:
+        loc = fr.locator(sel)
+        self.pause()
+        loc.click(timeout=5000)
+        loc.press("Control+a")
+        loc.type(value, delay=40)
+        self._close_datepicker(fr)
+
+    def set_list_dates(self, start: str, end: str) -> StepResult:
+        """목록 기간을 '직접입력'으로 start~end (YYYY-MM-DD). 끝 날짜를 넣고 달력을 닫으면 자동 조회된다
+        (안 되면 검색 버튼). 조회 응답(list.search_api)이 오면 바로 진행."""
+        lc = self.cfg["list"]
+        fr = self._list_frame()
+        if fr is None:
+            return self._fail("list_dates", "목록 화면 아님")
+        cur = fr.evaluate("([a, b]) => [document.querySelector(a).value, document.querySelector(b).value]",
+                          [lc["start"], lc["end"]])
+        if cur == [start, end]:
+            return StepResult(True, f"기간 그대로 {start}~{end}")
+        self._close_datepicker(fr)
+        try:
+            self.pause()
+            fr.locator(lc["period_combo"]).first.click(timeout=5000)
+            direct = self.wait_for(lambda: fr.locator("a:visible", has_text=lc["direct"]).first
+                                   if fr.locator("a:visible", has_text=lc["direct"]).count() else None, timeout=5)
+            if direct is None:
+                return self._fail("list_dates", f"기간 선택에 '{lc['direct']}' 없음")
+            self.pause()
+            direct.click(timeout=3000)
+            self._type_date(fr, lc["start"], start)
+            with self.page.expect_response(lambda r: lc["search_api"] in r.url, timeout=8000):
+                self._type_date(fr, lc["end"], end)
+        except Exception as e:  # noqa: BLE001  — 자동 조회가 없으면 검색 버튼
+            if "Timeout" not in type(e).__name__:
+                return self._fail("list_dates", f"기간 입력 실패: {type(e).__name__}: {str(e)[:120]}")
+            try:
+                with self.page.expect_response(lambda r: lc["search_api"] in r.url, timeout=10000):
+                    self.pause()
+                    fr.locator(lc["search"]).click(timeout=5000)
+            except Exception as e2:  # noqa: BLE001
+                return self._fail("list_dates", f"조회 응답 없음: {type(e2).__name__}")
+        self._settle()
+        got = fr.evaluate("([a, b]) => [document.querySelector(a).value, document.querySelector(b).value]",
+                          [lc["start"], lc["end"]])
+        if got != [start, end]:
+            return self._fail("list_dates", f"기간이 {got[0]}~{got[1]} 로 남음 (원하는 값 {start}~{end})")
+        return StepResult(True, f"기간 {start}~{end}")
+
+    _JS_ROWS = r"""([rowSel, dataSel, iconSel]) => [...document.querySelectorAll(rowSel)].map(tr => {
+        const d = tr.querySelector(dataSel) || tr.querySelector('input#data');
+        const ic = tr.querySelector(iconSel);
+        return {data: d ? d.value : '', icon: ic ? (ic.className || '') : ''}; })"""
+
+    def _row_data_inner(self) -> str:
+        """list.row_data('tr#dataOneRow input#data')에서 줄 안쪽 부분('input#data')."""
+        lc = self.cfg["list"]
+        rd = lc["row_data"]
+        return rd[len(lc["row"]):].strip() if rd.startswith(lc["row"]) else rd.split()[-1]
+
+    def _list_total(self, fr) -> int | None:
+        txt = fr.evaluate(r"() => (document.body.innerText.match(/총\s*([\d,]+)\s*건/) || ['', ''])[1]")
+        return int(txt.replace(",", "")) if txt else None
+
+    def read_list(self) -> list[dict]:
+        """지금 목록에 뜬 줄 전부 → row_summary 목록. '총 n건'보다 적게 떠 있으면 표를 끝까지 내려 더 불러온다."""
+        from urllib.parse import unquote
+
+        from gyeongri.statements import row_summary
+        lc, cc = self.cfg["list"], self.cfg["color"]
+        fr = self._list_frame()
+        if fr is None:
+            return []
+        total = self._list_total(fr)
+        for _ in range(30):
+            n = fr.locator(lc["row"]).count()
+            if total is None or n >= total:
+                break
+            before = n
+            fr.evaluate(r"""(sel) => { const tr = document.querySelector(sel); let p = tr && tr.parentElement;
+                while (p && p.scrollHeight <= p.clientHeight + 2) p = p.parentElement;
+                if (p) { p.scrollTop = p.scrollHeight; p.dispatchEvent(new Event('scroll')); } }""", lc["row"])
+            if not self.wait_for(lambda: fr.locator(lc["row"]).count() > before, timeout=6):
+                break
+        out = []
+        for r in fr.evaluate(self._JS_ROWS, [lc["row"], self._row_data_inner(), cc["icon"]]):
+            try:
+                data = json.loads(unquote(r["data"]))
+            except ValueError:
+                continue
+            out.append(row_summary(data, r["icon"]))
+        return out
+
+    def find_statements(self, day: str, client: str | None = None, total: int | None = None,
+                        end: str | None = None) -> list[dict] | StepResult:
+        """매출거래명세표 목록에서 날짜(~end)·거래처(이름 또는 사업자번호)·합계로 찾기.
+        → [{no(명세표번호=TRANS_STAT_SEQ), date, client, reg_no, total, color, color_label, manager, …}]
+        실패하면 StepResult(ok=False)."""
+        from gyeongri.statements import match_row, norm_date
+        day = norm_date(day)
+        end = norm_date(end) if end else day
+        res = self.open_statement_list()
+        if not res.ok:
+            return res
+        res = self.set_list_dates(day, end)
+        if not res.ok:
+            return res
+        rows = self.read_list()
+        return [r for r in rows if match_row(r, None, client, total) and day <= r["date"] <= end]
+
+    def _row_index(self, fr, no: str) -> int:
+        from urllib.parse import unquote
+        lc = self.cfg["list"]
+        vals = fr.evaluate(self._JS_ROWS, [lc["row"], self._row_data_inner(), self.cfg["color"]["icon"]])
+        for i, r in enumerate(vals):
+            try:
+                if str(json.loads(unquote(r["data"])).get("TRANS_STAT_SEQ", "")).strip() == no:
+                    return i
+            except ValueError:
+                continue
+        return -1
+
+    def locate(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict] | StepResult:
+        """명세표번호들을 목록에 띄워 찾는다. dates={번호: 거래일}이 있으면 그 날짜로, 없으면 최근 90일로 조회.
+        → {번호: 줄 요약} (못 찾은 번호는 빠짐)."""
+        from datetime import date as _d, timedelta
+        found: dict[str, dict] = {}
+        groups: dict[tuple, list[str]] = {}
+        today = _d.today()
+        for no in nos:
+            d = (dates or {}).get(no)
+            key = (d, d) if d else ((today - timedelta(days=90)).isoformat(), today.isoformat())
+            groups.setdefault(key, []).append(no)
+        for (a, b), group in groups.items():
+            rows = self.find_statements(a, end=b)
+            if isinstance(rows, StepResult):
+                return rows
+            for r in rows:
+                if r["no"] in group:
+                    found[r["no"]] = r
+        return found
+
+    # ================================================================== 색 (메모 색)
+    def _open_memo(self, fr, idx: int):
+        cc = self.cfg["color"]
+        icon = fr.locator(self.cfg["list"]["row"]).nth(idx).locator(cc["icon"])
+        self.pause()
+        icon.click(timeout=5000)
+        box = self.wait_for(lambda: fr.locator(f"{cc['box']}:visible").count() > 0, timeout=8)
+        return bool(box)
+
+    def _close_memo(self, fr) -> None:
+        """저장하지 않고 메모 팝업 닫기 — 팝업 밖(목록 아래 빈 곳)을 누른다."""
+        cc = self.cfg["color"]
+        box = fr.locator(f"{cc['box']}:visible")
+        if not box.count():
+            return
+        vp = self.page.viewport_size or {"width": 1900, "height": 900}
+        self.page.mouse.click(int(vp["width"] * 0.45), int(vp["height"] * 0.9))
+        self.wait_for(lambda: not fr.locator(f"{cc['box']}:visible").count(), timeout=3)
+
+    def color_ui(self) -> StepResult:
+        """색 지정 UI 탐색만: 목록 첫 줄 메모 아이콘 → 팝업의 색 선택지·현재 선택 읽고 저장 없이 닫음."""
+        cc = self.cfg["color"]
+        res = self.open_statement_list()
+        if not res.ok:
+            return res
+        fr = self._list_frame()
+        if not fr.locator(self.cfg["list"]["row"]).count():
+            return self._fail("color_ui", "목록에 줄이 없음")
+        if not self._open_memo(fr, 0):
+            return self._fail("color_ui", "메모 아이콘을 눌러도 색 팝업이 안 뜸")
+        info = fr.evaluate(r"""([box, save, del_]) => ({
+            options: [...document.querySelectorAll(box + ' li')].map(li => ({cls: li.className.trim(),
+                       title: (li.querySelector('a') || {}).title || ''})),
+            save: !!document.querySelector(save), del: !!document.querySelector(del_) })""",
+                           [cc["box"], cc["save"], "#memoDelBtn"])
+        shot = self.screenshot("color_ui")
+        self._close_memo(fr)
+        return StepResult(True, "색 선택지 " + ", ".join(o["title"] for o in info["options"]), shot, data=info)
+
+    def set_color(self, nos: list[str], color: str, dates: dict[str, str] | None = None) -> list[dict] | StepResult:
+        """명세표번호들의 메모 색을 바꾼다: 목록에서 줄 찾기 → 메모 아이콘 → 색 → 저장(#memoSetBtn) → 아이콘 색 확인.
+        기존 메모 글자는 팝업이 서버에서 다시 받아 채운 그대로 둔다(메모가 있는데 입력칸이 비어 있으면 저장 안 함)."""
+        from gyeongri.statements import color_code, icon_color
+        code = color_code(color, self.cfg.get("colors"))
+        cc = self.cfg["color"]
+        found = self.locate(nos, dates)
+        if isinstance(found, StepResult):
+            return found
+        out = []
+        for no in nos:
+            if no not in found:
+                out.append({"no": no, "ok": False, "note": "목록에서 못 찾음"})
+                continue
+            fr = self._list_frame()
+            idx = self._row_index(fr, no)
+            if idx < 0:
+                out.append({"no": no, "ok": False, "note": "목록 줄 위치 못 찾음"})
+                continue
+            row = fr.locator(self.cfg["list"]["row"]).nth(idx)
+            if icon_color(row.locator(cc["icon"]).get_attribute("class") or "") == code:
+                out.append({"no": no, "ok": True, "note": f"이미 {code}"})
+                continue
+            if not self._open_memo(fr, idx):
+                r = self._fail("set_color", f"{no} 메모 팝업이 안 뜸")
+                out.append({"no": no, "ok": False, "note": r.note, "screenshot": r.screenshot})
+                continue
+            memo = fr.evaluate("([a, b]) => [(document.querySelector(a) || {}).value || '', "
+                               "((document.querySelector(b) || {}).innerText || '').trim()]",
+                               [cc["memo_input"], cc["memo_text"]])
+            if memo[1] and not memo[0].strip():
+                self._close_memo(fr)
+                r = self._fail("set_color", f"{no} 메모가 있는데 입력칸이 비어 있음 — 저장하면 메모가 지워질 수 있어 안 바꿈")
+                out.append({"no": no, "ok": False, "note": r.note, "screenshot": r.screenshot})
+                continue
+            self.pause()
+            fr.locator(cc["option"].format(code=code)).locator("a").click(timeout=4000)
+            self.pause()
+            fr.locator(cc["save"]).click(timeout=4000)
+            ok = self.wait_for(lambda: icon_color(fr.locator(self.cfg["list"]["row"]).nth(idx).locator(cc["icon"])
+                                                  .get_attribute("class") or "") == code, timeout=8)
+            self._close_memo(fr)
+            if ok:
+                out.append({"no": no, "ok": True, "note": f"색 {code}"})
+            else:
+                r = self._fail("set_color", f"{no} 저장 뒤 아이콘 색이 {code} 로 안 바뀜")
+                out.append({"no": no, "ok": False, "note": r.note, "screenshot": r.screenshot})
+        return out
+
+    # ================================================================== 담당자
+    def list_users(self) -> list[str] | StepResult:
+        """기초정보 → 사용자관리 의 성명 목록 (읽기만)."""
+        res = self.run_paths(self.cfg["users"]["path"])
+        if not res.ok:
+            return self._fail("users", "사용자관리 메뉴 못 찾음: " + res.note)
+
+        def names():
+            for fr in self._frames():
+                try:
+                    # 머리 '성명'은 colspan=2(사진+이름) — 이름은 그 범위의 마지막 칸. 이름 칸 div[title] 우선
+                    got = fr.evaluate(r"""() => { let col = 0, at = -1;
+                        for (const th of document.querySelectorAll('thead th')) { const span = th.colSpan || 1;
+                          if (th.innerText.trim() === '성명') { at = col + span - 1; break; } col += span; }
+                        if (at < 0) return null;
+                        return [...document.querySelectorAll('tbody tr')].filter(tr => tr.children.length > at).map(tr => {
+                          const td = tr.children[at]; const d = td.querySelector('[title]');
+                          return ((d && d.getAttribute('title')) || td.innerText || '').trim(); }).filter(Boolean); }""")
+                except Exception:  # noqa: BLE001
+                    continue
+                if got:
+                    return got
+            return None
+        got = self.wait_for(names, timeout=10)
+        return got if got else self._fail("users", "사용자 표(성명 열)를 못 읽음")
+
+    def set_manager(self, nos: list[str], name: str, dates: dict[str, str] | None = None) -> StepResult:
+        """공급자 담당자 바꾸기. 경리나라 웹에서 담당자(SELR_CHRG_NM)는 명세표를 등록한 사용자 이름이 자동으로 들어가고
+        수정 화면에 바꾸는 칸이 없다(2026-11-29 탐색). 그래서: 이름이 사용자 목록에 없으면 '사용자 등록 필요',
+        있어도 바꾸는 화면이 없으므로 바꾸지 않고 사유를 돌려준다."""
+        from gyeongri.statements import manager_available
+        users = self.list_users()
+        if isinstance(users, StepResult):
+            return users
+        if not manager_available(name, users):
+            return StepResult(False, f"담당자 {name} 없음 — 경리나라 사용자 등록 필요 (지금 사용자: {', '.join(users)})",
+                              data={"step": "manager", "users": users})
+        return StepResult(False, f"담당자 {name} 은(는) 사용자 목록에 있지만, 등록된 명세표의 담당자를 바꾸는 화면이 없음 "
+                                 f"(담당자 = 등록한 사용자 — '{name}' 계정으로 로그인해 올리면 그 이름이 들어감)",
+                          data={"step": "manager", "users": users})
+
+    # ================================================================== 업로드
+    def _upload_frame(self):
+        for fr in self._frames():
+            if fr.locator(self.cfg["upload"]["file_open"]).count():
+                return fr
+        return None
+
+    def _grid_cells(self, fr) -> list[list[dict]]:
+        return fr.evaluate(r"""(sel) => [...document.querySelectorAll(sel)].map(tr => [...tr.querySelectorAll('td')]
+            .map(td => ({t: (td.innerText || '').trim(), e: td.classList.contains('excel_err') ? (td.title || '오류') : ''})))""",
+                           self.cfg["upload"]["grid_rows"])
+
+    def _clear_grid(self, fr) -> None:
+        """화면에 읽힌 파일을 비움(파일삭제 — 화면만 비우고 서버 호출 없음)."""
+        try:
+            if fr.locator(self.cfg["upload"]["grid_rows"]).count():
+                self.pause()
+                fr.locator(self.cfg["upload"]["clear"]).click(timeout=4000)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def load_upload_file(self, path: str | Path) -> StepResult:
+        """엑셀일괄등록 화면 → 파일열기 → 새 창 input#ATTFILE 에 파일 → 확인 → 본창 표에 읽힐 때까지.
+        data: {'cells': 표 칸, 'dialogs': 그 사이 알림}."""
+        uc = self.cfg["upload"]
+        res = self.goto_excel_upload()
+        if not res.ok:
+            return res
+        fr = self.wait_for(self._upload_frame, timeout=15)
+        if fr is None:
+            return self._fail("upload", "엑셀일괄등록 화면(파일열기 버튼)이 안 보임")
+        self._clear_grid(fr)
+        work = self.page
+        n_dialogs = len(self.dialogs)
+
+        def file_popups():
+            out = []
+            for pg in self.context.pages:
+                if pg is work or pg.is_closed():
+                    continue
+                try:
+                    if "fileupload" in pg.url or pg.locator(uc["file_input"]).count():
+                        out.append(pg)
+                except Exception:  # noqa: BLE001
+                    continue
+            return out
+
+        for stale in file_popups():   # 전에 남은 업로드 창 — 같은 이름(win)이라 새로 안 뜨고 재사용된다
+            try:
+                stale.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            fr.wait_for_load_state("load", timeout=10000)   # 화면 스크립트가 버튼에 동작을 붙인 뒤 누르기
+        except Exception:  # noqa: BLE001
+            pass
+        self._settle()
+        pop = None
+        for _ in range(2):   # 안 뜨면 한 번 더
+            self.pause()
+            fr.locator(uc["file_open"]).click(timeout=5000)
+            pop = self.wait_for(file_popups, timeout=6)
+            if pop:
+                break
+        if not pop:
+            return self._fail("upload", "파일열기 새 창이 안 뜸")
+        for extra in pop[:-1]:
+            try:
+                extra.close()
+            except Exception:  # noqa: BLE001
+                pass
+        pop = pop[-1]
+        try:
+            pop.wait_for_load_state("domcontentloaded", timeout=10000)
+            pop.locator(uc["file_input"]).wait_for(state="attached", timeout=10000)
+            self.pause()
+            pop.locator(uc["file_input"]).set_input_files(str(path))
+            self.pause()
+            pop.locator(uc["confirm"]).click(timeout=5000)
+        except Exception as e:  # noqa: BLE001
+            try:
+                pop.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.page = work
+            return self._fail("upload", f"파일 넣기 실패: {type(e).__name__}: {str(e)[:120]}")
+        self.wait_for(lambda: pop.is_closed(), timeout=15)
+        self.page = work
+        rows = self.wait_for(lambda: fr.locator(uc["grid_rows"]).count() or len(self.dialogs) > n_dialogs, timeout=30)
+        self._settle()
+        msgs = [d["message"] for d in self.dialogs[n_dialogs:]]
+        cells = self._grid_cells(fr)
+        if not cells:
+            return self._fail("upload", "파일이 화면에 안 읽힘" + (f" (알림: {' / '.join(msgs)})" if msgs else "")
+                              + ("" if rows else " — 30초 넘음"))
+        return StepResult(True, f"화면에 {len(cells)}줄 읽힘", self.screenshot("upload_grid"),
+                          data={"cells": cells, "dialogs": msgs})
+
+    def upload_file(self, path: str | Path, dry_run: bool = False) -> dict:
+        """우리 엑셀일괄등록 파일 업로드. 순서: 파일 읽기 → 로그인 확인 → 중복 확인(같은 날짜·거래처·합계가 목록에 있으면
+        중단 '이미 등록됨') → 엑셀일괄등록 → 파일 넣기 → 화면에 읽힌 내용 대조(다르면 등록 안 함) →
+        dry_run 이면 여기서 화면 비우고 끝 → 저장 → 알림 해석 + 목록 재조회로 새 명세표 확인.
+        결과를 못 읽으면 '불명'으로 끝낸다(재시도 없음).
+        → {'status': 성공|실패|불명|이미 등록됨|dry-run 일치, 'step', 'note', 'screenshot', 'ours', 'grid', 'nos', …}"""
+        from gyeongri.statements import (compare_upload, final_upload_status, find_duplicates, grid_statements,
+                                         interpret_save_result, read_xls_statements)
+        path = Path(path)
+
+        def fail(step, note, shot="", **kw):
+            return {"status": "실패", "step": step, "note": note, "screenshot": shot, **kw}
+
+        try:
+            ours = read_xls_statements(path)
+        except Exception as e:  # noqa: BLE001
+            return fail("read_file", f"파일 읽기 실패: {e}")
+        if not ours:
+            return fail("read_file", "파일에 명세표가 없음")
+        res = self.open()
+        if not res.ok:
+            return fail("open", res.note)
+        res = self.ensure_logged_in()
+        if not res.ok:
+            return fail("login", res.note, res.screenshot)
+        # ---- 중복 확인 (날짜별로 목록 조회)
+        listed_before: list[dict] = []
+        for day in sorted({s["date"] for s in ours}):
+            got = self.find_statements(day)
+            if isinstance(got, StepResult):
+                return fail(got.data.get("step", "find"), "중복 확인 실패: " + got.note, got.screenshot)
+            listed_before += got
+        dups = find_duplicates(ours, listed_before)
+        if dups:
+            return {"status": "이미 등록됨", "step": "duplicate", "ours": ours,
+                    "note": "; ".join(f"{s['date']} {s['client']} {s['total']:,} → 명세표번호 {r['no']}" for s, r in dups),
+                    "nos": [r["no"] for _, r in dups], "duplicates": dups}
+        # ---- 파일 넣기 → 대조
+        res = self.load_upload_file(path)
+        if not res.ok:
+            return fail(res.data.get("step", "upload"), res.note, res.screenshot, ours=ours)
+        grid, errs = grid_statements(res.data["cells"])
+        problems = compare_upload(ours, grid, errs)
+        fr = self._upload_frame()
+        base = {"ours": ours, "grid": grid, "grid_errors": errs, "screenshot": res.screenshot,
+                "dialogs": res.data["dialogs"]}
+        if problems:
+            self._clear_grid(fr)
+            return {**base, "status": "실패", "step": "compare", "note": "대조 불일치 — 등록 안 함: " + "; ".join(problems),
+                    "problems": problems}
+        if dry_run:
+            self._clear_grid(fr)
+            return {**base, "status": "dry-run 일치", "step": "compare",
+                    "note": f"화면에 읽힌 {len(grid)}장이 파일과 일치 — 저장 안 누름(화면 비움)"}
+        # ---- 저장 (한 번만)
+        uc = self.cfg["upload"]
+        n_dialogs = len(self.dialogs)
+        save = fr.locator(f"{uc['save']}:visible", has_text="저장")
+        if not save.count():
+            return {**base, "status": "실패", "step": "save", "note": "저장 버튼 못 찾음"}
+        self.pause()
+        save.first.click(timeout=5000)
+        self.wait_for(lambda: len(self.dialogs) > n_dialogs or not fr.locator(uc["grid_rows"]).count(), timeout=60)
+        self._settle()
+        if len(self.dialogs) == n_dialogs:  # 알림이 늦게 뜨는 경우
+            self.wait_for(lambda: len(self.dialogs) > n_dialogs, timeout=3)
+        msgs = [d["message"] for d in self.dialogs[n_dialogs:]]
+        msg = interpret_save_result(msgs)
+        shot = self.screenshot("upload_saved")
+        # ---- 목록 재조회로 확인
+        before_nos = {r["no"] for r in listed_before}
+        new_rows = []
+        for day in sorted({s["date"] for s in ours}):
+            got = self.find_statements(day)
+            if isinstance(got, StepResult):
+                return {**base, "status": "불명", "step": "verify", "note": f"저장 뒤 목록 확인 실패 ({got.note}) — "
+                        f"알림: {' / '.join(msgs) or '없음'}", "message": msg, "screenshot": shot}
+            new_rows += [r for r in got if r["no"] not in before_nos]
+        matched = find_duplicates(ours, new_rows)
+        status = final_upload_status(msg, len(ours), len(matched))
+        return {**base, "status": status, "step": "save", "message": msg, "screenshot": shot,
+                "nos": [r["no"] for _, r in matched], "matched": matched,
+                "note": f"알림: {' / '.join(msgs) or '없음'} · 목록에서 새로 확인 {len(matched)}/{len(ours)}장"}

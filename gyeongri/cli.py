@@ -1,0 +1,218 @@
+"""agent.py gyeongri upload / find / color / manager / status — 에이전트와 무관한 단독 명령.
+
+데스크톱 세션(크롬이 보이는 곳)에서 실행. SSH라면 일회성 예약 작업(/IT)으로.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROBE_DIR = ROOT / "data" / "probe"
+
+
+def _db() -> sqlite3.Connection:
+    from config.settings import settings
+    path = Path(settings.DB_PATH)
+    return sqlite3.connect(path if path.is_absolute() else ROOT / path)
+
+
+def _cfg() -> dict:
+    import watcher
+    return watcher.load_config()
+
+
+def _ai(cfg: dict) -> str:
+    return cfg["common"].get("author_ai_value", "AI")
+
+
+def _save_json(name: str, data) -> Path:
+    PROBE_DIR.mkdir(parents=True, exist_ok=True)
+    path = PROBE_DIR / f"{name}_{datetime.now():%Y%m%d_%H%M%S}.json"
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    return path
+
+
+def _stmt_line(s: dict) -> str:
+    return f"{s['date']}  {s['client']:<20} {s['reg_no']:<13} 품목 {s['n_items']}  합계 {s['total']:>12,}"
+
+
+def statement_dates(con: sqlite3.Connection, nos: list[str]) -> dict[str, str]:
+    """명세표번호 → 거래일 (우리가 올린 것만 DB에 있음). 없으면 빈 dict 항목 → 최근 90일 조회."""
+    out = {}
+    try:
+        for no in nos:
+            r = con.execute("SELECT block_date FROM issue_file_blocks WHERE statement_no=?", (no,)).fetchone()
+            if r and r[0]:
+                out[no] = r[0]
+    except sqlite3.OperationalError:
+        pass
+    return out
+
+
+# ---------------------------------------------------------------- upload
+def cmd_upload(xls: str, dry_run: bool = False) -> int:
+    from gyeongri import record
+    from gyeongri.web import GyeongriWeb
+    path = Path(xls)
+    if not path.is_absolute():
+        path = (Path.cwd() / path) if (Path.cwd() / path).exists() else ROOT / path
+    if not path.exists():
+        print(f"파일 없음: {path}")
+        return 2
+    web = GyeongriWeb()
+    try:
+        res = web.upload_file(path, dry_run=dry_run)
+    finally:
+        web.detach()   # 크롬은 열어 둔 채
+    print(f"파일: {path.name}{'  (dry-run)' if dry_run else ''}")
+    for s in res.get("ours") or []:
+        print("  우리 파일  " + _stmt_line(s))
+    for s in res.get("grid") or []:
+        print("  화면 읽힘  " + _stmt_line(s))
+    for e in res.get("grid_errors") or []:
+        print("  화면 오류  " + e)
+    print(f"결과: {res['status']}  [{res.get('step', '')}]  {res.get('note', '')}")
+    if res.get("screenshot"):
+        print(f"스크린샷: {res['screenshot']}")
+    print(f"기록: {_save_json('upload', res)}")
+    if res["status"] != "성공" or dry_run:
+        return 0 if res["status"] in ("dry-run 일치",) else 1
+    # ---- 성공 → DB·시트·파일
+    cfg = _cfg()
+    con = _db()
+    record.ensure_upload_columns(con)
+    blocks = record.file_blocks(con, path.name)
+    assigned, missing = record.match_blocks(blocks, res.get("matched") or [])
+    if not blocks:
+        print(f"경고: DB issue_file_blocks 에 {path.name} 묶음이 없음 — 시트·DB 기록 건너뜀 (파일은 옮김)")
+    record.record_upload_db(con, path.name, assigned, _ai(cfg))
+    for b in missing:
+        print(f"경고: 묶음 {b['block_id']} {b['client']} {b['block_date']} 명세표번호 못 짝지음 — 시트 확인 필요")
+    try:
+        wrote = record.write_sheets(con, cfg, assigned, _ai(cfg))
+        print("시트 쓰기: " + ", ".join(f"{k} {v}칸" for k, v in wrote.items()) if wrote else "시트 쓰기 없음")
+    except Exception as e:  # noqa: BLE001
+        print(f"경고: 시트 쓰기 실패 {type(e).__name__}: {e} — DB엔 기록됨, 시트는 사람이 확인")
+    dest = record.move_uploaded(con, path, ROOT / "data" / "outbox")
+    print(f"파일 이동: {dest}")
+    for b in assigned:
+        print(f"  {b['client']} {b['block_date']} → 명세표번호 {b['no']}")
+    return 0
+
+
+# ---------------------------------------------------------------- find
+def format_rows(rows: list[dict]) -> list[str]:
+    out = []
+    for r in rows:
+        out.append(f"{r['no']}  {r['date']}  {r['client'][:18]:<18} {r['reg_no']:<10} 합계 {r['total']:>11,}  "
+                   f"색 {r['color_label'] or '-'}  담당 {r['manager'] or '-'}  {r['item'][:24]}")
+    return out
+
+
+def cmd_find(day: str, client: str | None = None, total: int | None = None) -> int:
+    from gyeongri.web import GyeongriWeb, StepResult
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        rows = web.find_statements(day, client=client, total=total)
+    finally:
+        web.detach()
+    if isinstance(rows, StepResult):
+        print(f"실패 [{rows.data.get('step', '')}] {rows.note} {rows.screenshot}")
+        return 1
+    print(f"{day}{' ' + client if client else ''}: {len(rows)}건")
+    for line in format_rows(rows):
+        print("  " + line)
+    return 0
+
+
+# ---------------------------------------------------------------- color / manager
+def cmd_color(nos: list[str], color: str) -> int:
+    from gyeongri.statements import color_code
+    from gyeongri.web import GyeongriWeb, StepResult
+    cfg_colors = _cfg().get("gyeongri", {}).get("colors")
+    try:
+        code = color_code(color, cfg_colors)
+    except ValueError as e:
+        print(e)
+        return 2
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        out = web.set_color(nos, code, statement_dates(_db(), nos))
+    finally:
+        web.detach()
+    if isinstance(out, StepResult):
+        print(f"실패 [{out.data.get('step', '')}] {out.note} {out.screenshot}")
+        return 1
+    for r in out:
+        print(f"  {r['no']}  {'성공' if r['ok'] else '실패'}  {r['note']}  {r.get('screenshot', '')}")
+    return 0 if all(r["ok"] for r in out) else 1
+
+
+def cmd_manager(nos: list[str], name: str) -> int:
+    from gyeongri.web import GyeongriWeb
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if res.ok:
+            res = web.set_manager(nos, name, statement_dates(_db(), nos))
+    finally:
+        web.detach()
+    print(("성공 " if res.ok else "실패 ") + res.note + (f" {res.screenshot}" if res.screenshot else ""))
+    return 0 if res.ok else 1
+
+
+# ---------------------------------------------------------------- status
+def uploads_today(con: sqlite3.Connection, today: date | None = None) -> tuple[int, int]:
+    """오늘 업로드한 (파일 수, 명세표 수)."""
+    day = (today or date.today()).isoformat()
+    try:
+        rows = con.execute("SELECT statement_nos FROM issue_files WHERE substr(uploaded_at, 1, 10)=?", (day,)).fetchall()
+    except sqlite3.OperationalError:
+        return 0, 0
+    return len(rows), sum(len(json.loads(r[0] or "[]")) for r in rows)
+
+
+def cmd_status() -> int:
+    from gyeongri.web import GyeongriWeb, load_config, login_state, profile_prefs_ok
+    cfg = load_config()
+    web = GyeongriWeb(cfg)
+    port = int(cfg["cdp_port"])
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        alive = s.connect_ex(("127.0.0.1", port)) == 0
+    print(f"크롬(전용 프로필, 포트 {port}): {'살아 있음' if alive else '꺼져 있음'}")
+    print(f"비밀번호 저장 제안 끄기: {'적용됨' if profile_prefs_ok(web.profile_dir()) else '미적용 (다음 열기 때 적용)'}")
+    if alive:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:   # 붙어서 주소만 본다 — 이동·로그인 안 함
+            b = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+            states = []
+            for pg in (b.contexts[0].pages if b.contexts else []):
+                st = login_state(pg.url, cfg["main_url"], cfg["login_url"], False)
+                if st == "unknown" and "serp.co.kr" in pg.url and "wserp_0001_01" in pg.url:
+                    st = "logged_in"
+                states.append((st, pg.url))
+        word = {"logged_in": "로그인됨", "login": "로그인 화면(풀림)", "unknown": "알 수 없음"}
+        best = next((s for s in states if s[0] == "logged_in"), states[0] if states else ("unknown", "(창 없음)"))
+        print(f"로그인: {word[best[0]]}  ({best[1][:80]})")
+    files, stmts = uploads_today(_db())
+    print(f"오늘 업로드: 파일 {files}개 · 명세표 {stmts}장")
+    return 0

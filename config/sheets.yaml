@@ -233,5 +233,38 @@ gyeongri:
     path:
       - [기능버튼, 인쇄, 거래명세표 인쇄, "전체@#layer_print_1"]
     row_checkbox: "tr#dataOneRow input[type=checkbox]"
-  list:
-    row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON (COLOR_NM 색 · SELR_CHRG_NM 공급자 담당자 …)
+  list:                              # 매출거래명세표 목록 (2026-11-29 탐색)
+    row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON: TRANS_STAT_SEQ(=명세표번호) · REGS_DATE · BUYR_CORP_NO ·
+                                           #   SUM_AMT · DTL_CNT(품목 줄 수) · COLOR_NM · SELR_CHRG_NM(공급자 담당자) …
+    row: "tr#dataOneRow"
+    start: "#txtSrcStartDt"          # 기간: 기간 선택(a.btn_combo) → '직접입력' → 시작·끝 입력 → 달력 닫으면 자동 조회
+    end: "#txtSrcEndDt"
+    period_combo: "a.btn_combo"
+    direct: 직접입력
+    search: "#btnSrc"                # 자동 조회가 안 되면 검색 버튼
+    search_api: trgm_0000_01_r001    # 목록 조회 응답 — 오면 바로 진행
+  upload:                            # 엑셀일괄등록 화면
+    file_open: "#file_open"          # 파일열기 → 새 창 fileupload_0001_04.act
+    file_input: "#ATTFILE"           # 새 창의 파일 칸
+    confirm: "#confirmBtn"           # 새 창 '확인' → 본창 표(#scrollTable)에 읽힘, 오류 칸은 td.excel_err[title]
+    grid_rows: "#scrollTable tbody tr"
+    clear: "#file_delete"            # 파일삭제 = 화면만 비움(서버 호출 없음)
+    save: a.btn_style1_b             # '저장' (tcmc_0001_01_i_mult.jsp 로 등록)
+  color:                             # 색 = 목록 줄 끝 메모 아이콘(a.ico_memo color_<코드>) → 메모 팝업
+    icon: a.ico_memo
+    box: "#memo_bg"                  # 색 6개 li.color_<코드> — 누르면 선택만, 저장(#memoSetBtn)해야 반영
+    option: "#memo_bg li.color_{code}"
+    save: "#memoSetBtn"              # (옆의 #memoDelBtn '삭제'는 메모 삭제 — 쓰지 않음)
+    memo_input: "#memo_update"       # 메모 글자 — 팝업이 서버에서 현재 메모를 받아 채움(저장 때 그대로 보냄)
+    memo_text: "#memo_text"
+  colors:                            # 색 이름 → 경리나라 코드 (기본표: 파랑·초록·노랑·주황·빨강·하양과 '…색' 표기)
+    노랑: yellow
+    초록: green
+    파랑: blue
+    주황: orange
+    빨강: red
+    하양: white
+  users:                             # 담당자 확인용 사용자 목록 (기초정보 → 사용자관리, 2026-11-29: 송홍조 1명)
+    path:
+      - [기초정보, 사용자관리]
+  pace: [0.4, 1.5]                   # 사람 속도: 클릭·입력 사이 무작위 초
