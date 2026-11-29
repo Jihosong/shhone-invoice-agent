@@ -54,9 +54,13 @@ def statement_dates(con: sqlite3.Connection, nos: list[str]) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------- upload
-def cmd_upload(xls: str, dry_run: bool = False) -> int:
+def cmd_upload(xls: str, dry_run: bool = False, color: str | None = None) -> int:
+    """업로드 → (성공이면) DB·시트·파일 이동 → (color 주면) 그 명세표들 메모 색. 단계별 소요 시간 출력."""
+    import time
+
     from gyeongri import record
-    from gyeongri.web import GyeongriWeb
+    from gyeongri.web import GyeongriWeb, StepResult
+    t0 = time.time()
     path = Path(xls)
     if not path.is_absolute():
         path = (Path.cwd() / path) if (Path.cwd() / path).exists() else ROOT / path
@@ -66,42 +70,71 @@ def cmd_upload(xls: str, dry_run: bool = False) -> int:
     web = GyeongriWeb()
     try:
         res = web.upload_file(path, dry_run=dry_run)
+        t_up = time.time() - t0
+        print(f"파일: {path.name}{'  (dry-run)' if dry_run else ''}")
+        for s in res.get("ours") or []:
+            print("  우리 파일  " + _stmt_line(s))
+        for s in res.get("grid") or []:
+            print("  화면 읽힘  " + _stmt_line(s))
+        for e in res.get("grid_errors") or []:
+            print("  화면 오류  " + e)
+        msg = res.get("message") or {}
+        if "messages" in msg:
+            print("저장 알림 원문: " + (" | ".join(repr(m) for m in msg["messages"]) or "(없음)"))
+        print(f"결과: {res['status']}  [{res.get('step', '')}]  {res.get('note', '')}")
+        if res.get("nos"):
+            print("명세표번호: " + ", ".join(res["nos"]))
+        if res.get("screenshot"):
+            print(f"스크린샷: {res['screenshot']}")
+        print(f"업로드 소요: {t_up:.1f}초")
+        res["elapsed_upload_s"] = round(t_up, 1)
+        if res["status"] != "성공" or dry_run:
+            print(f"기록: {_save_json('upload', res)}")
+            return 0 if res["status"] in ("dry-run 일치",) else 1
+        # ---- 성공 → DB·시트·파일
+        t1 = time.time()
+        cfg = _cfg()
+        con = _db()
+        record.ensure_upload_columns(con)
+        blocks = record.file_blocks(con, path.name)
+        assigned, missing = record.match_blocks(blocks, res.get("matched") or [])
+        if not blocks:
+            print(f"경고: DB issue_file_blocks 에 {path.name} 묶음이 없음 — 시트·DB 기록 건너뜀 (파일은 옮김)")
+        record.record_upload_db(con, path.name, assigned, _ai(cfg))
+        print(f"DB 기록: issue_files.uploaded_at·statement_nos, 묶음 {len(assigned)}개")
+        for b in missing:
+            print(f"경고: 묶음 {b['block_id']} {b['client']} {b['block_date']} 명세표번호 못 짝지음 — 시트 확인 필요")
+        res["sheet_cells"] = {}
+        try:
+            wrote = record.write_sheets(con, cfg, assigned, _ai(cfg))
+            res["sheet_cells"] = wrote
+            for sheet, cells in wrote.items():
+                print(f"시트 {sheet}: " + (", ".join(f"{a1}={v}" for a1, v in cells) or "쓴 셀 없음"))
+        except Exception as e:  # noqa: BLE001
+            print(f"경고: 시트 쓰기 실패 {type(e).__name__}: {e} — DB엔 기록됨, 시트는 사람이 확인")
+        dest = record.move_uploaded(con, path, ROOT / "data" / "outbox")
+        print(f"파일 이동: {dest}")
+        for b in assigned:
+            print(f"  {b['client']} {b['block_date']} → 명세표번호 {b['no']}")
+        print(f"기록 소요: {time.time() - t1:.1f}초")
+        # ---- 색
+        if color and res.get("nos"):
+            t2 = time.time()
+            dates = {b["no"]: b["block_date"] for b in assigned}
+            out = web.set_color(res["nos"], color, dates)
+            if isinstance(out, StepResult):
+                print(f"색 실패 [{out.data.get('step', '')}] {out.note} {out.screenshot}")
+                res["color"] = {"ok": False, "note": out.note, "screenshot": out.screenshot}
+            else:
+                for r in out:
+                    print(f"색 {r['no']}: {'성공' if r['ok'] else '실패'} {r['note']} {r.get('screenshot', '')}")
+                res["color"] = out
+            print(f"색 소요: {time.time() - t2:.1f}초")
+        print(f"전체 소요: {time.time() - t0:.1f}초")
+        print(f"기록: {_save_json('upload', res)}")
+        return 0
     finally:
         web.detach()   # 크롬은 열어 둔 채
-    print(f"파일: {path.name}{'  (dry-run)' if dry_run else ''}")
-    for s in res.get("ours") or []:
-        print("  우리 파일  " + _stmt_line(s))
-    for s in res.get("grid") or []:
-        print("  화면 읽힘  " + _stmt_line(s))
-    for e in res.get("grid_errors") or []:
-        print("  화면 오류  " + e)
-    print(f"결과: {res['status']}  [{res.get('step', '')}]  {res.get('note', '')}")
-    if res.get("screenshot"):
-        print(f"스크린샷: {res['screenshot']}")
-    print(f"기록: {_save_json('upload', res)}")
-    if res["status"] != "성공" or dry_run:
-        return 0 if res["status"] in ("dry-run 일치",) else 1
-    # ---- 성공 → DB·시트·파일
-    cfg = _cfg()
-    con = _db()
-    record.ensure_upload_columns(con)
-    blocks = record.file_blocks(con, path.name)
-    assigned, missing = record.match_blocks(blocks, res.get("matched") or [])
-    if not blocks:
-        print(f"경고: DB issue_file_blocks 에 {path.name} 묶음이 없음 — 시트·DB 기록 건너뜀 (파일은 옮김)")
-    record.record_upload_db(con, path.name, assigned, _ai(cfg))
-    for b in missing:
-        print(f"경고: 묶음 {b['block_id']} {b['client']} {b['block_date']} 명세표번호 못 짝지음 — 시트 확인 필요")
-    try:
-        wrote = record.write_sheets(con, cfg, assigned, _ai(cfg))
-        print("시트 쓰기: " + ", ".join(f"{k} {v}칸" for k, v in wrote.items()) if wrote else "시트 쓰기 없음")
-    except Exception as e:  # noqa: BLE001
-        print(f"경고: 시트 쓰기 실패 {type(e).__name__}: {e} — DB엔 기록됨, 시트는 사람이 확인")
-    dest = record.move_uploaded(con, path, ROOT / "data" / "outbox")
-    print(f"파일 이동: {dest}")
-    for b in assigned:
-        print(f"  {b['client']} {b['block_date']} → 명세표번호 {b['no']}")
-    return 0
 
 
 # ---------------------------------------------------------------- find

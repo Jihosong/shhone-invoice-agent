@@ -65,6 +65,12 @@ common:
 #   outbox_dir/YYYYMMDD_HHMM.xls로. 업로드 후 작성자를 AI로 → 묶음 전체 명세표발행완료(AI).
 #   파일에 담긴 뒤·발행완료 뒤 단가 칸 변경 → 발행후수정-확인 (WARNING, S 등 단가와 무관한 칸은 표시만).
 issue:
+  # file: outbox 파일만 만듦(1단계 — 사람이 업로드 후 작성자 AI) / web: 파일을 만들면 바로 경리나라 웹에 자동 업로드
+  #   (issuer/web_mode.py — 성공: 명세표발행완료(AI)·명세표번호·작성자 AI·색 web_color, 실패·불명: 파일·상태 그대로 + 산출근거
+  #   '[자동업로드 실패: 단계]' + 오류 문자, 같은 파일 자동 재시도 없음). 재시작해야 반영.
+  mode: web
+  web_color: 노랑                 # 자동 등록한 명세표 메모 색 = 인쇄 대기 표시
+  print_wait_days: 31             # 일일 요약 '인쇄 대기(노랑)' — 목록 최근 이 날수에서 노랑 개수
   outbox_dir: data/outbox
   bundle_interval_min: 3
   bundle_grace_min: 1             # 명세표발행대기 → 파일 담기 유예 (분). 시트 설정 bundle_grace_min이 우선

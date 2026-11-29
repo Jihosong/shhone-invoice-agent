@@ -71,6 +71,22 @@ class Issuer:
         self.today = today
         self.icfg = cfg.get("issue") or {}
         self.ai = cfg["common"].get("author_ai_value", "AI")
+        from issuer import web_mode
+        self.mode = web_mode.mode(cfg)
+        self._mode_logged = False
+        self.web_uploader_factory = None   # 테스트용 (None = 브라우저)
+        self.web_headless = None           # 테스트용 (None = 실제 세션 판정)
+
+    def log_mode_once(self) -> None:
+        """첫 바퀴에 모드 한 줄 (agent.log)."""
+        if self._mode_logged:
+            return
+        self._mode_logged = True
+        if self.mode == "web":
+            logger.info("issuer 모드: web — outbox 파일을 만들면 바로 경리나라 웹에 자동 업로드 (성공 시 명세표발행완료(AI)·"
+                        "명세표번호·작성자 AI·색 {}, 실패 시 파일·상태 그대로 1단계로 후퇴)", self.icfg.get("web_color") or "노랑")
+        else:
+            logger.info("issuer 모드: file — outbox 파일만 만듦 (업로드는 사람)")
 
     # ------------------------------------------------------------------ 설정
     @property
@@ -94,6 +110,7 @@ class Issuer:
 
     # ------------------------------------------------------------------ 바퀴
     def run_once(self, snapshots: dict[str, dict], bundle: bool = False, out_dir: Path | None = None) -> Path | None:
+        self.log_mode_once()
         for key, scfg in self.cfg["sheets"].items():
             if key not in snapshots:
                 continue
@@ -392,13 +409,22 @@ class Issuer:
                 logger.exception("issuer 파일 {} 만들기 실패 → 기록 되돌림 (같은 묶음이 이미 다른 파일에 있을 수 있음)", name)
                 return None
             self._mark_basis(snapshots, cands, name)
-            notifier.file_created(name, statements)  # 문자 알림 1번 (즉시, 근무 외면 모았다가)
+            if self.mode != "web":
+                notifier.file_created(name, statements)  # 문자 알림 1번 (즉시, 근무 외면 모았다가)
         for c in cands:
             s = c.statement
             logger.info("issuer {} ← {} {} {} {}줄 공급가 {:,} 세액 {:,} (묶음 {})", name, c.sheet, s.client,
                         s.day.isoformat(), len(s.lines), s.supply, s.tax, s.block_id)
         logger.info("issuer 파일 {}: 명세표 {}장 {}줄 합계 {:,}{}", path, len(cands), n_lines, total,
-                    " (dry-run: 시트·DB 안 건드림)" if self.dry_run else " — 경리나라 엑셀일괄등록으로 올린 뒤 작성자를 AI로")
+                    " (dry-run: 시트·DB 안 건드림)" if self.dry_run else
+                    (" — web 모드: 바로 자동 업로드" if self.mode == "web" else " — 경리나라 엑셀일괄등록으로 올린 뒤 작성자를 AI로"))
+        if self.mode == "web" and not self.dry_run:
+            from issuer import web_mode
+            try:
+                web_mode.handle_new_file(self, path, cands, snapshots, self.web_uploader_factory, self.web_headless)
+            except Exception:
+                logger.exception("issuer web 모드: {} 처리 중 예외 — 파일은 outbox에 그대로, 직접 업로드 필요", name)
+                notifier.upload_failed(web_mode.failure_message("예외", name))
         return path
 
     def _mark_basis(self, snapshots, cands: list[Candidate], name: str) -> None:

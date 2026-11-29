@@ -805,9 +805,11 @@ class SheetWriter:
 
     def flush(self, ws, dry_run: bool = False) -> int:
         """쓰기 직전 다시 읽고 row_id 기준으로 옮겨 batch_update. 실제 쓴 건수 반환."""
+        self.last_updates = []
         if not self.items or dry_run:
             return 0
         updates, _ = self.resolve(ws.get_all_values())
+        self.last_updates = updates   # 실제 쓴 셀 [{range, values}] — 보고용 (gyeongri 업로드 기록)
         if updates:
             ws.batch_update(updates, value_input_option="RAW")
             # 상태 칸을 쓴 직후 → 문자 알림 (확인 필요 상태면 10분 묶음 큐, 일일 요약용 기록)

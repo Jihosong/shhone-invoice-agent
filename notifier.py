@@ -155,11 +155,13 @@ def check_message(items: list[tuple[str, str]]) -> str:
     return f"{PREFIX} 확인 {n}건: {parts} — 시트 상태 칸 확인"
 
 
-def combined_message(files: list[str], checks: list[tuple[str, str]]) -> str:
-    """조용 시간(·holidays)에 모인 1·2번 → quiet_end 뒤 한 통."""
+def combined_message(files: list[str], checks: list[tuple[str, str]], webs: list[str] = ()) -> str:
+    """조용 시간(·holidays)에 모인 1·2번 → quiet_end 뒤 한 통. webs = web 모드 등록 문구(접두 없이)."""
     out = [f"{PREFIX} 근무 외 시간 알림"]
     if files:
         out.append(f"명세표 파일 {len(files)}개: " + ", ".join(files) + " → 업로드·인쇄 후 작성자 AI")
+    for w in webs:
+        out.append(w.replace(PREFIX, "").strip())
     if checks:
         n, parts = check_parts(checks)
         out.append(f"확인 {n}건: {parts} — 시트 상태 칸 확인")
@@ -173,9 +175,34 @@ def summary_text(day: date, st: dict) -> str:
     if pend:
         pend_txt += "(" + "·".join(f"{k} {v}" for k, v in pend.items()) + ")"
     err = f"오류 {st['errors']}" + (f"·경고 {st['warnings']}" if st.get("warnings") else "")
+    web = st.get("web")
+    web_txt = ""
+    if web is not None:  # issue.mode: web
+        yellow = "?" if web.get("yellow") is None else web["yellow"]
+        web_txt = f" / 자동 등록 {web['ok']}건 / 실패 {web['fail']}건 / 인쇄 대기(노랑) {yellow}건"
     return (f"{PREFIX} {day.month}/{day.day} 요약: 견적 {q['자동'] + q['확인'] + q['수정']}"
             f"(자동 {q['자동']}·확인 {q['확인']}·수정 {q['수정']}) / 명세표 파일 {st['files']}개 {st['sheets']}장"
-            f" / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
+            f"{web_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
+
+
+def web_stats(con: sqlite3.Connection | None, day: date) -> dict:
+    """web 모드 자동 업로드 집계: 성공(이미 등록됨 포함) 명세표 장 수, 실패(실패·불명·보류) 파일 수."""
+    out = {"ok": 0, "fail": 0}
+    if con is None:
+        return out
+    try:
+        for status, nos in con.execute("SELECT auto_status, statement_nos FROM issue_files WHERE auto_at LIKE ?",
+                                       (day.isoformat() + "%",)):
+            if status in ("성공", "이미 등록됨"):
+                try:
+                    out["ok"] += len(json.loads(nos or "[]")) or 1
+                except ValueError:
+                    out["ok"] += 1
+            elif status:
+                out["fail"] += 1
+    except sqlite3.OperationalError:  # 컬럼 없음 (web 모드 전 DB)
+        pass
+    return out
 
 
 def _hm(text) -> dtime:
@@ -223,6 +250,8 @@ class Notifier:
         self.summary_at = _hm(self.opts["summary_time"])
         self.holidays = {d for d in map(_day, self.opts.get("holidays") or []) if d}
         self._unsaved: list[tuple] = []   # 아직 DB에 안 쓴 sms_log
+        self.web_mode = str(((cfg or {}).get("issue") or {}).get("mode") or "file").lower() == "web"
+        self.print_wait_counter = None    # web 모드: 인쇄 대기(노랑) 수를 세는 함수 (agent.py run 이 넣음)
         if con is not None:
             ensure_tables(con)
             con.commit()
@@ -336,6 +365,19 @@ class Notifier:
                          (self.now().isoformat(timespec="seconds"), "file", name, "", file_line(name, statements)))
         self.tick(summary=False)
 
+    def uploaded(self, text: str) -> None:
+        """web 모드 등록 성공 문자(1번 자리) — 접두 포함 완성 문구. 파일 생성 문자와 같은 한도·조용 시간 규칙."""
+        if not self.on("file_created") or self.con is None:
+            return
+        self.con.execute("INSERT INTO notify_queue(at, kind, ref, status, text) VALUES(?,?,?,?,?)",
+                         (self.now().isoformat(timespec="seconds"), "web", "", "", text))
+        self.tick(summary=False)
+
+    def upload_failed(self, text: str) -> None:
+        """web 모드 자동 업로드 실패·보류 — 4번 오류처럼 즉시 (한도·조용 시간 무시). 접두 포함 완성 문구."""
+        if self.on("errors"):
+            self.send("error", text)
+
     # ------------------------------------------------------------ 2. 확인 필요
     def status_written(self, row_id: str, status: str, client: str = "", detail: str = "",
                        check: bool = True) -> None:
@@ -399,14 +441,18 @@ class Notifier:
             self._dequeue(stale)
             items = [i for i in items if i not in stale]
         files = [i for i in items if i[2] == "file"]
+        webs = [i for i in items if i[2] == "web"]
         checks = [i for i in items if i[2] == "check"]
         if any(self.off_hours(datetime.fromisoformat(i[1])) for i in items):  # 근무 외에 쌓인 것 → 한 통
-            self.send("file" if files and not checks else "check",
-                      combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks]))
+            self.send("file" if (files or webs) and not checks else "check",
+                      combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks], [i[5] for i in webs]))
             self._dequeue(items)
             return
         for i in files:
             self.send("file", file_message(i[5]))
+            self._dequeue([i])
+        for i in webs:
+            self.send("file", i[5])
             self._dequeue([i])
         if checks:
             oldest = min(datetime.fromisoformat(i[1]) for i in checks)
@@ -463,6 +509,14 @@ class Notifier:
                 st["pending"] = {s: cnt[s] for s in CHECK_STATUSES if cnt.get(s)}
             except sqlite3.OperationalError:
                 pass
+        if self.web_mode:
+            st["web"] = web_stats(con, day)
+            st["web"]["yellow"] = None
+            if self.print_wait_counter is not None:
+                try:
+                    st["web"]["yellow"] = self.print_wait_counter()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("인쇄 대기(노랑) 세기 실패: {}", e)
         st["ai_calls"], st["ai_cost"] = ai_usage(self.ai_log, day)
         st["warnings"], st["errors"] = log_counts(self.log_dir, day)
         return st
@@ -562,6 +616,25 @@ def file_created(name: str, statements) -> None:
             _inst.file_created(name, statements)
         except Exception as e:  # noqa: BLE001
             logger.warning("파일 생성 알림 실패: {}", e)
+
+
+def uploaded(text: str) -> None:
+    sent.append(text)
+    if _inst is not None:
+        try:
+            _inst.uploaded(text)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("등록 알림 실패: {}", e)
+    else:
+        logger.info("등록 알림(notifier 미설정): {}", text)
+
+
+def upload_failed(text: str) -> None:
+    sent.append(text)
+    if _inst is not None:
+        _inst.upload_failed(text)
+    else:
+        logger.info("업로드 실패 알림(notifier 미설정): {}", text)
 
 
 def status_written(row_id: str, status: str, client: str = "", detail: str = "", check: bool = True) -> None:

@@ -58,7 +58,10 @@ def _pipeline(dry_run: bool):
     w = watcher.Watcher(cfg, dry_run=dry_run)
     w.defer_flush = True  # watcher+pricer 쓰기를 한 번에 (사람 확인 행은 같은 바퀴에 견적완료(사람확인/사람수정)까지)
     if not dry_run:  # 문자 알림 — watcher와 같은 DB 연결 (dry-run이면 문자 없음)
-        notifier.setup(cfg, w.con)
+        inst = notifier.setup(cfg, w.con)
+        if str((cfg.get("issue") or {}).get("mode") or "file").lower() == "web":
+            from issuer import web_mode
+            inst.print_wait_counter = lambda: web_mode.count_print_waiting(cfg)   # 일일 요약 '인쇄 대기(노랑)'
     return cfg, w, pricer.Pricer(cfg, w.con, dry_run=dry_run), Issuer(cfg, w.con, dry_run=dry_run)
 
 
@@ -449,7 +452,7 @@ def cmd_gyeongri_upload(args: argparse.Namespace) -> None:
 
     from gyeongri import cli
 
-    sys.exit(cli.cmd_upload(args.xls, dry_run=args.dry_run))
+    sys.exit(cli.cmd_upload(args.xls, dry_run=args.dry_run, color=args.color))
 
 
 def cmd_gyeongri_find(args: argparse.Namespace) -> None:
@@ -564,6 +567,7 @@ def main() -> None:
     p_gyu = p_gy.add_parser("upload", help="엑셀일괄등록 업로드 (중복 확인 → 대조 → 저장 → 기록)")
     p_gyu.add_argument("xls")
     p_gyu.add_argument("--dry-run", action="store_true", help="파일 읽힘 화면·대조까지만 (저장 안 누름)")
+    p_gyu.add_argument("--color", help="성공하면 그 명세표 메모 색 (예: 노랑)")
     p_gyu.set_defaults(func=cmd_gyeongri_upload)
     p_gyf = p_gy.add_parser("find", help="매출거래명세표 목록에서 날짜·거래처·합계로 찾기")
     p_gyf.add_argument("--date", required=True, help="YYYY-MM-DD")

@@ -95,6 +95,22 @@ def _merge(dst: dict, src: dict) -> bool:
     return changed
 
 
+def headless_session(env=None, session_id=None) -> bool:
+    """SSH 세션(환경 변수 SSH_CONNECTION/SSH_CLIENT) 또는 Windows 세션 0 이면 True."""
+    env = os.environ if env is None else env
+    if env.get("SSH_CONNECTION") or env.get("SSH_CLIENT"):
+        return True
+    if session_id is None:
+        try:
+            import ctypes
+            sid = ctypes.c_ulong()
+            if ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid)):
+                session_id = sid.value
+        except Exception:  # noqa: BLE001 — 윈도가 아니면 판단 안 함
+            session_id = None
+    return session_id == 0
+
+
 def prefs_path(profile_dir) -> Path:
     return Path(profile_dir) / "Default" / "Preferences"
 
@@ -550,8 +566,9 @@ class GyeongriWeb:
 
     @staticmethod
     def remote_session() -> bool:
-        """SSH 등 화면 없는 세션인가. 여기서 띄운 크롬은 데스크톱에 안 보이고 화면이 1024×768 로 작다."""
-        return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT"))
+        """화면 없는 세션인가 (SSH, 또는 Windows 세션 0 = 서비스). 여기서 띄운 크롬은 데스크톱에 안 보이고
+        화면이 1024×768 로 작다 → 크롬을 띄우지 않고, 에이전트 web 모드는 업로드를 보류한다."""
+        return headless_session()
 
     def _launch_chrome(self) -> None:
         if self.remote_session():

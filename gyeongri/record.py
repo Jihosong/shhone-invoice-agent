@@ -21,7 +21,9 @@ from loguru import logger
 
 from gyeongri.statements import norm_reg
 
-UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT"}
+# uploaded_at·statement_nos: 업로드 성공 / auto_*: 에이전트 web 모드 자동 업로드 결과(성공·실패·불명·이미 등록됨·보류)
+UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT", "auto_status": "TEXT", "auto_step": "TEXT",
+                       "auto_at": "TEXT"}
 UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT"}
 SKIP_STATES = ("", None, "제외-월말일괄")
 
@@ -90,12 +92,23 @@ def record_upload_db(con: sqlite3.Connection, file_name: str, assigned: list[dic
     con.commit()
 
 
-def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: str = "AI", gc=None) -> dict[str, int]:
-    """시트 쓰기: 묶음 행 상태·명세표번호, 첫 행 작성자. row_id 기준으로 옮겨 씀(SheetWriter). → {시트: 쓴 칸 수}"""
-    import gspread
+def set_auto_status(con: sqlite3.Connection, file_name: str, status: str, step: str = "",
+                    now: str | None = None) -> None:
+    ensure_upload_columns(con)
+    con.execute("UPDATE issue_files SET auto_status=?, auto_step=?, auto_at=? WHERE file_name=?",
+                (status, step, now or datetime.now().isoformat(timespec="seconds"), file_name))
+    con.commit()
 
+
+def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: str = "AI", gc=None,
+                 wss: dict | None = None) -> dict[str, list]:
+    """시트 쓰기: 묶음 행 상태·명세표번호, 첫 행 작성자 — SheetWriter(flush: 쓰기 직전 다시 읽고 row_id로 옮겨 씀).
+    wss={시트키: 워크시트} 를 주면 그걸 쓰고(에이전트 바퀴의 스냅숏), 없으면 서비스 계정으로 연다.
+    → {'시트/탭': [(셀 A1, 값), …]} (실제 쓴 셀). 읽은 뒤 행이 삭제·이동·수정돼 못 쓴 것은 빠짐(로그)."""
     from watcher import ST_ISSUED, SheetWriter
-    gc = gc or gspread.service_account(filename=cfg["common"]["credentials_file"])
+    if gc is None and not wss:
+        import gspread
+        gc = gspread.service_account(filename=cfg["common"]["credentials_file"])
     out: dict[str, int] = {}
     by_sheet: dict[tuple, list[dict]] = {}
     for b in assigned:
@@ -118,9 +131,17 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
                     writer.add(rownum, "statement_no", b["no"], [], row_id=rid)
                 if i == 0:
                     writer.add(rownum, "author", ai, [], row_id=rid)
-        sh = gc.open_by_key(scfg["spreadsheet_id"])
-        ws = sh.get_worksheet_by_id(int(gid)) if gid else sh.worksheet(tab)
-        out[key] = writer.flush(ws)
+        ws = (wss or {}).get(key)
+        if ws is None or getattr(ws, "title", tab) != tab:
+            if gc is None:
+                import gspread
+                gc = gspread.service_account(filename=cfg["common"]["credentials_file"])
+            sh = gc.open_by_key(scfg["spreadsheet_id"])
+            ws = sh.get_worksheet_by_id(int(gid)) if gid else sh.worksheet(tab)
+        n = writer.flush(ws)
+        if n < len(writer.items):
+            logger.warning("sheet={} 쓰기 {}건 중 {}건만 (나머지는 행 삭제·이동·수정으로 보류)", key, len(writer.items), n)
+        out[f"{key}/{getattr(ws, 'title', tab)}"] = [(u["range"], u["values"][0][0]) for u in writer.last_updates]
     return out
 
 
