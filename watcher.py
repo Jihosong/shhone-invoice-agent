@@ -746,6 +746,26 @@ class ClientMaster:
         return res.name, res.note
 
 
+PROTECTED_ALERT = "[삼화AI] 시트 보호 범위에 막힘 — 서비스계정 편집 권한 확인(열 V~Z, O)"
+_protect_alerted: set[str] = set()   # 보호 범위 문자를 보낸 시트 — 그 시트 쓰기가 한 번 성공하면 다시 알림 가능
+
+
+def is_protected_error(exc: BaseException) -> bool:
+    return "protected cell" in str(exc).lower()
+
+
+def sheet_write_failed(label: str, exc: BaseException) -> None:
+    """시트 쓰기 실패 기록. 보호 범위(서비스 계정 편집 권한 없음)면 ERROR + 4번 문자 (시트마다 한 번 — 매 바퀴 재시도라
+    15초마다 문자 나가지 않게, 쓰기가 다시 성공하면 초기화)."""
+    if not is_protected_error(exc):
+        return
+    logger.error("sheet={} 시트 보호 범위에 막혀 쓰기 실패 — 서비스계정 편집 권한 확인(열 V~Z, O). "
+                 "이번 묶음은 버리고 다음 바퀴에 다시 씀: {}", label, str(exc)[:160])
+    if label not in _protect_alerted:
+        _protect_alerted.add(label)
+        notifier.error(PROTECTED_ALERT, plain=True)
+
+
 class SheetWriter:
     """시트 쓰기 모음 — 행 번호가 아니라 row_id로 묶어 두었다가, 쓰기 직전 시트를 다시 읽어
     현재 행 번호로 옮겨 쓴다.
@@ -830,7 +850,15 @@ class SheetWriter:
         updates, _ = self.resolve(ws.get_all_values())
         self.last_updates = updates   # 실제 쓴 셀 [{range, values}] — 보고용 (gyeongri 업로드 기록)
         if updates:
-            ws.batch_update(updates, value_input_option="RAW")
+            # 잠금·트랜잭션 없음: 실패하면 예외만 위로 (호출한 쪽이 이 묶음을 버리고 다음 바퀴에 다시 판단·쓰기)
+            label = self.label or getattr(ws, "title", "")
+            try:
+                ws.batch_update(updates, value_input_option="RAW")
+            except Exception as e:
+                self.last_updates = []
+                sheet_write_failed(label, e)
+                raise
+            _protect_alerted.discard(label)
             # 상태 칸을 쓴 직후 → 문자 알림 (확인 필요 상태면 10분 묶음 큐, 일일 요약용 기록)
             for row_id, status, snap_row in self.landed_status.values():
                 notifier.status_written(row_id, status, *notifier.row_label(snap_row, self.cols),
@@ -1644,8 +1672,13 @@ class Watcher:
                 continue
             try:
                 written = writer.flush(snap["ws"], self.dry_run)
-            except Exception:
-                logger.exception("sheet={} 쓰기 실패", snap.get("label", key))
+            except Exception as e:
+                # 이 묶음(이번 바퀴 쓰기)은 버림 — writer는 위에서 이미 꺼냈고 잠금·열린 트랜잭션 없음 (DB는 watcher·pricer가
+                # 이미 commit). 다음 바퀴에 watcher·pricer가 시트를 다시 읽고 판단해 다시 씀.
+                if is_protected_error(e):   # ERROR·문자는 SheetWriter.flush(sheet_write_failed)가 남김
+                    logger.warning("sheet={} 쓰기 {}건 버림 (보호 범위) → 다음 바퀴에 다시", snap.get("label", key), len(writer))
+                else:
+                    logger.exception("sheet={} 쓰기 실패 — {}건 버림, 다음 바퀴에 다시", snap.get("label", key), len(writer))
                 continue
             total += written
             if len(writer) and not self.dry_run:

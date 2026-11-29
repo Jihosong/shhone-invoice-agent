@@ -528,10 +528,11 @@ class Notifier:
         return st
 
     # ------------------------------------------------------------ 4. 오류
-    def error(self, msg: str) -> None:
+    def error(self, msg: str, plain: bool = False) -> None:
+        """plain=True면 '오류:' 없이 문구 그대로 (머리 [삼화AI]만 붙음)."""
         if self.on("errors"):
             # 기록은 다음 tick/fatal에서 저장 (지금 commit하면 watcher 바퀴 중간 기록까지 확정되므로)
-            self.send("error", f"{PREFIX} 오류: {msg}")
+            self.send("error", msg if plain else f"{PREFIX} 오류: {msg}")
 
     def fatal(self, reason: str) -> None:
         self.send("error", f"{PREFIX} 오류: 에이전트 종료 — {reason}")
@@ -607,11 +608,11 @@ def notify(msg: str) -> None:
     logger.debug("알림(문자 대상 아님): {}", msg)
 
 
-def error(msg: str) -> None:
-    """4번 오류 — 즉시 문자 (한도·조용 시간 무시)."""
+def error(msg: str, plain: bool = False) -> None:
+    """4번 오류 — 즉시 문자 (한도·조용 시간 무시). plain=True면 문구 그대로 ('오류:' 없이)."""
     sent.append(msg)
     if _inst is not None:
-        _inst.error(msg)
+        _inst.error(msg, plain=plain)
     else:
         logger.debug("오류 알림(notifier 미설정): {}", msg)
 
