@@ -9,6 +9,9 @@ Issuer.bundle 이 파일을 만든 직후 handle_new_file() 을 부른다(파일
   (업로드는 파일을 만든 직후 한 번뿐) — 사람이 agent.py gyeongri upload <파일> 로 재시도하거나 직접 올리고 작성자 AI(1단계 마감).
 - 중복 의심(명세표 일자=발행일 목록에 같은 거래처·같은 합계가 있는데 우리가 기록한 명세표번호가 아님): 업로드 안 함,
   파일·상태 그대로 + 산출근거 "[자동업로드 실패: 중복 의심 — 확인]", 문자 "[삼화AI] 자동 업로드 중단(중복 의심 — 확인): 파일명 …".
+- issue.auto_print: true 면 성공 직후 그 명세표들을 바로 인쇄(gyeongri/print_flow.py): 인쇄 성공 → 색 초록·명세표인쇄완료(AI)·
+  printed_at, 문자 "[삼화AI] 명세표 등록·인쇄 완료: (주)선기산업 525,800 외 N장" / 인쇄 실패 → 노랑·명세표발행완료(AI) 그대로,
+  등록 문자 + "[삼화AI] 인쇄 실패(사유) — 직접 인쇄: 거래처 금액".
 - 화면 없음(SSH·세션 0): 업로드를 시도하지 않고 파일은 outbox에, 산출근거 "[자동업로드 보류: 화면 없음]", 문자 4번.
 """
 from __future__ import annotations
@@ -37,6 +40,11 @@ STEP_LABELS = {  # upload_file 단계 → 사람이 읽을 단계명
 def mode(cfg: dict) -> str:
     m = str((cfg.get("issue") or {}).get("mode") or "file").strip().lower()
     return m if m in ("file", "web") else "file"
+
+
+def auto_print(cfg: dict) -> bool:
+    """issue.auto_print: true 면 업로드 성공 직후 바로 인쇄까지."""
+    return bool((cfg.get("issue") or {}).get("auto_print", False))
 
 
 def step_label(step: str) -> str:
@@ -80,9 +88,11 @@ def hold_message(file_name: str) -> str:
 class BrowserUploader:
     """GyeongriWeb 하나로 업로드 → (성공이면) 색까지. 크롬은 열어 둔 채 연결만 끊는다."""
 
-    def __init__(self, color: str = "노랑"):
+    def __init__(self, color: str = "노랑", con=None, cfg: dict | None = None):
         self.color = color
         self.web = None
+        self.con = con            # 인쇄 뒤처리(DB)용 — 발행기와 같은 연결
+        self.cfg_all = cfg or {}  # sheets.yaml 전체 (인쇄 뒤 시트 쓰기·print_color)
 
     def upload(self, path: Path, known_nos=()) -> dict:
         from gyeongri.web import GyeongriWeb
@@ -108,6 +118,41 @@ class BrowserUploader:
         for r in out:
             (logger.info if r["ok"] else logger.warning)("색 {} {} {}", r["no"], r["note"], r.get("screenshot", ""))
         return all(r["ok"] for r in out)
+
+    def print(self, nos: list[str], snapshots: dict | None = None) -> dict | None:
+        """업로드 직후 바로 인쇄 → 뒤처리(초록·명세표인쇄완료(AI)·printed_at / 실패 문자). 예외면 실패로 문자 후 dict."""
+        import sqlite3
+
+        import hangwatch
+        from gyeongri import print_flow, record
+        from gyeongri.web import StepResult
+        con = self.con if self.con is not None else sqlite3.connect(":memory:")
+        blocks = record.blocks_by_numbers(con, nos)
+        wss = {k: v["ws"] for k, v in (snapshots or {}).items() if isinstance(v, dict) and v.get("ws") is not None}
+        try:
+            self.web.print_progress = hangwatch.progress
+            with self.web.limit(150 * max(1, len(nos)) + 120):   # 장마다 최대 약 2분 반 + 크롬 재시작
+                self.web.begin_step("print")
+                results = self.web.print_statements(nos, {n: b["block_date"] for n, b in blocks.items()})
+            if isinstance(results, StepResult):
+                results = print_flow.step_failure(results, nos, blocks)
+        except Exception as e:  # noqa: BLE001 — StepTimeout 포함
+            logger.warning("자동 인쇄 예외: {}", e)
+            results = [{"no": n, "ok": False, "reason": "시간 초과" if "Timeout" in type(e).__name__
+                        else f"예외 {type(e).__name__}", "seconds": 0.0} for n in nos]
+            try:
+                self.web.close_viewers()
+            except Exception:  # noqa: BLE001
+                pass
+        for r in results:
+            (logger.info if r["ok"] else logger.warning)("자동 인쇄 {} {} {}초 {}", r["no"],
+                                                       "성공" if r["ok"] else f"실패({r.get('reason')})",
+                                                       r.get("seconds", 0), r.get("queue", ""))
+        try:
+            return print_flow.finish(con, self.cfg_all, self.web, results, blocks, wss=wss)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("자동 인쇄 뒤처리 실패: {}", e)
+            return None
 
     def close(self) -> None:
         if self.web is not None:
@@ -201,7 +246,7 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
         notifier.upload_failed(hold_message(name))
         return "보류"
     color = (issuer.icfg.get("web_color") or "노랑")
-    up = (uploader_factory or (lambda: BrowserUploader(color)))()
+    up = (uploader_factory or (lambda: BrowserUploader(color, con=con, cfg=issuer.cfg)))()
     try:
         logger.info("issuer web 모드: {} 자동 업로드 시작 (명세표 {}장)", name, len(cands))
         import hangwatch
@@ -221,6 +266,16 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
             color_ok = up.set_color([b["no"] for b in assigned], {b["no"]: b["block_date"] for b in assigned}) \
                 if assigned else False
             record.set_auto_status(con, name, "성공", "" if color_ok else "색 실패")
+            if assigned and auto_print(issuer.cfg):
+                from gyeongri import print_flow
+                hangwatch.progress("인쇄 시작")
+                pr = up.print([b["no"] for b in assigned], snapshots)
+                hangwatch.progress("인쇄 끝")
+                if pr is not None and not pr["fail"]:
+                    notifier.uploaded(print_flow.done_message(first_label(ours)))
+                else:   # 인쇄 실패 문자는 print_flow.finish 가 이미 보냄 (4번, 즉시)
+                    notifier.uploaded(success_message(ours, color_ok=color_ok))
+                return "성공"
             notifier.uploaded(success_message(ours, color_ok=color_ok))
             return "성공"
         # 실패·불명·중복 의심 → 1단계로 후퇴 (파일·상태 그대로)

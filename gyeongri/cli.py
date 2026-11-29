@@ -213,6 +213,103 @@ def cmd_manager(nos: list[str], name: str) -> int:
     return 0 if res.ok else 1
 
 
+# ---------------------------------------------------------------- print
+def run_print(web, con: sqlite3.Connection, cfg: dict, nos: list[str], progress=None) -> dict:
+    """열린(로그인된) web 으로 번호들 인쇄 → 뒤처리(초록·DB·시트·실패 문자). → print_flow.finish 결과 + results."""
+    from gyeongri import print_flow, record
+    from gyeongri.web import StepResult
+    blocks = record.blocks_by_numbers(con, nos)
+    dates = {n: b["block_date"] for n, b in blocks.items()}
+    if progress is not None:
+        web.print_progress = progress
+    results = web.print_statements(nos, dates)
+    if isinstance(results, StepResult):
+        results = print_flow.step_failure(results, nos, blocks)
+    out = print_flow.finish(con, cfg, web, results, blocks)
+    out["results"] = results
+    out["blocks"] = blocks
+    return out
+
+
+def cmd_print(nos: list[str]) -> int:
+    """명세표번호들 인쇄 (한 장씩, 대기열 확인) → 성공: 초록·명세표인쇄완료(AI)·printed_at / 실패: 노랑 그대로 + 문자."""
+    import time
+
+    import notifier
+    from gyeongri.web import GyeongriWeb, headless_session
+    if headless_session():
+        print("화면 없음(SSH·세션 0) — 데스크톱 세션에서 실행 (일회성 예약 작업 /IT)")
+        return 1
+    cfg, con = _cfg(), _db()
+    notifier.setup(cfg, con)
+    t0 = time.monotonic()
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        out = run_print(web, con, cfg, nos)
+    finally:
+        web.detach()
+        notifier.tick(summary=False)
+        notifier.close()
+    for r in out["results"]:
+        b = out["blocks"].get(r["no"], {})
+        who = f"{b.get('client', '?')} {b.get('total', 0):,}" if b else "(DB에 없는 번호)"
+        print(f"  {r['no']}  {who}  {'성공' if r['ok'] else '실패(' + r.get('reason', '') + ')'}  "
+              f"{r.get('seconds', 0)}초  {r.get('queue', '')}")
+    if out["ok"]:
+        print(f"색 {'초록' if out['color_ok'] else '초록 실패(직접)'} · 상태 명세표인쇄완료(AI) {len(out['ok'])}장")
+    for m in out["messages"]:
+        print("문자: " + m)
+    print(f"전체 {time.monotonic() - t0:.1f}초")
+    return 0 if not out["fail"] else 1
+
+
+def cmd_print_pending(days: int = 31) -> int:
+    """우리가 올린 것 중 아직 노랑(인쇄 대기)인 명세표 전부 인쇄 + 초록. 인쇄 기록 없는 번호를 목록에서 색으로 다시 거른다."""
+    from datetime import timedelta
+
+    from gyeongri import record
+    from gyeongri.web import GyeongriWeb, StepResult, headless_session
+    if headless_session():
+        print("화면 없음(SSH·세션 0) — 데스크톱 세션에서 실행 (일회성 예약 작업 /IT)")
+        return 1
+    con = _db()
+    cand = record.unprinted_numbers(con, (date.today() - timedelta(days=days)).isoformat())
+    if not cand:
+        print(f"인쇄 안 한 명세표 없음 (최근 {days}일, 우리가 올린 것)")
+        return 0
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        blocks = record.blocks_by_numbers(con, cand)
+        found = web.locate(cand, {n: b["block_date"] for n, b in blocks.items()})
+    finally:
+        web.detach()
+    if isinstance(found, StepResult):
+        print(f"실패 [{found.data.get('step', '')}] {found.note} {found.screenshot}")
+        return 1
+    yellow = [n for n in cand if (found.get(n) or {}).get("color") == "yellow"]
+    skipped = [n for n in cand if n not in yellow]
+    if skipped:
+        print(f"노랑 아님·목록에 없음 → 건너뜀 {len(skipped)}장: " + ", ".join(
+            f"{n}({(found.get(n) or {}).get('color_label') or (found.get(n) or {}).get('color') or '없음'})" for n in skipped))
+    if not yellow:
+        print("인쇄할 노랑 명세표 없음")
+        return 0
+    print(f"노랑 {len(yellow)}장 인쇄")
+    return cmd_print(yellow)
+
+
 # ---------------------------------------------------------------- sync (번호로 지금 값 다시 읽기)
 def cmd_sync(days: int = 62, quiet: bool = False) -> int:
     """우리가 올린 명세표(issue_file_blocks.statement_no)를 번호로 경리나라 목록에서 찾아 지금 거래일·합계를 기록(gy_*).

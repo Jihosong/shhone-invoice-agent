@@ -73,6 +73,10 @@ issue:
   #   입고일은 issue_file_blocks.intake_date·issue_files.intake_dates 에만 기록. 재시작해야 반영.
   statement_date: issue
   web_color: 노랑                 # 자동 등록한 명세표 메모 색 = 인쇄 대기 표시
+  # 업로드 성공 직후 바로 인쇄(기본 프린터, 크롬 --kiosk-printing·대기열 확인). 성공 → 색 print_color·명세표인쇄완료(AI),
+  #   실패 → 노랑·명세표발행완료(AI) 그대로 + 문자 '인쇄 실패(사유) — 직접 인쇄'. 재시작해야 반영.
+  auto_print: true
+  print_color: 초록
   print_wait_days: 31             # 일일 요약 '인쇄 대기(노랑)' — 목록 최근 이 날수에서 노랑 개수
   outbox_dir: data/outbox
   bundle_interval_min: 3

@@ -28,6 +28,8 @@
     python agent.py gyeongri manager <명세표번호…> <이름>  # 공급자 담당자 (웹에 바꾸는 화면 없음 — 사유 반환)
     python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
     python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
+    python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
+    python agent.py gyeongri print-pending  # 우리가 올린 것 중 노랑 전부 인쇄 + 초록
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
@@ -520,6 +522,22 @@ def cmd_gyeongri_sync(args: argparse.Namespace) -> None:
     sys.exit(cli.cmd_sync(args.days))
 
 
+def cmd_gyeongri_print(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_print(args.nos))
+
+
+def cmd_gyeongri_print_pending(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_print_pending(args.days))
+
+
 def cmd_gyeongri_status(args: argparse.Namespace) -> None:
     import sys
 
@@ -630,6 +648,12 @@ def main() -> None:
     p_gym.add_argument("items", nargs="+")
     p_gym.set_defaults(func=cmd_gyeongri_manager)
     p_gy.add_parser("status", help="크롬·로그인·오늘 업로드 건수").set_defaults(func=cmd_gyeongri_status)
+    p_gyp = p_gy.add_parser("print", help="명세표 인쇄(기본 프린터, 대기열 확인) → 초록·명세표인쇄완료(AI): print <번호…>")
+    p_gyp.add_argument("nos", nargs="+", help="명세표번호(TRANS_STAT_SEQ)")
+    p_gyp.set_defaults(func=cmd_gyeongri_print)
+    p_gypp = p_gy.add_parser("print-pending", help="우리가 올린 것 중 노랑(인쇄 대기) 전부 인쇄 + 초록")
+    p_gypp.add_argument("--days", type=int, default=31, help="최근 며칠 안에 올린 것 (기본 31)")
+    p_gypp.set_defaults(func=cmd_gyeongri_print_pending)
     p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")
     p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
     p_gys.set_defaults(func=cmd_gyeongri_sync)

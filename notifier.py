@@ -194,7 +194,7 @@ def summary_text(day: date, st: dict) -> str:
     web_txt = ""
     if web is not None:  # issue.mode: web
         yellow = "?" if web.get("yellow") is None else web["yellow"]
-        web_txt = f" / 자동 등록 {web['ok']}건 / 실패 {web['fail']}건 / 인쇄 대기(노랑) {yellow}건"
+        web_txt = f" / 자동 등록 {web['ok']}건 / 실패 {web['fail']}건 / 인쇄 {web.get('printed', 0)}건"                   f" / 인쇄 대기(노랑) {yellow}건"
     return (f"{PREFIX} {day.month}/{day.day} 요약: 견적 {q['자동'] + q['확인'] + q['수정']}"
             f"(자동 {q['자동']}·확인 {q['확인']}·수정 {q['수정']}) / 명세표 파일 {st['files']}개 {st['sheets']}장"
             f"{web_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
@@ -204,11 +204,16 @@ AUTO_FAIL_STATES = ("실패", "불명", "중복 의심", "보류")
 
 
 def web_stats(con: sqlite3.Connection | None, day: date) -> dict:
-    """web 모드 자동 업로드 집계: 성공 명세표 장 수, 실패(실패·불명·중복 의심·보류) 파일 수.
+    """web 모드 자동 업로드 집계: 성공 명세표 장 수, 실패(실패·불명·중복 의심·보류) 파일 수, 인쇄 확인 장 수.
     '사람 업로드'(agent.py outbox archive) 같은 다른 표시는 세지 않는다."""
-    out = {"ok": 0, "fail": 0}
+    out = {"ok": 0, "fail": 0, "printed": 0}
     if con is None:
         return out
+    try:   # 인쇄 확인된 명세표 장 수 (gyeongri print·자동 인쇄)
+        out["printed"] = con.execute("SELECT COUNT(*) FROM issue_file_blocks WHERE printed_at LIKE ?",
+                                     (day.isoformat() + "%",)).fetchone()[0]
+    except sqlite3.OperationalError:
+        pass
     try:
         for status, nos in con.execute("SELECT auto_status, statement_nos FROM issue_files WHERE auto_at LIKE ?",
                                        (day.isoformat() + "%",)):

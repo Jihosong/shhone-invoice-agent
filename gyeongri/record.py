@@ -23,11 +23,11 @@ from gyeongri.statements import norm_reg
 
 # uploaded_at·statement_nos: 업로드 성공 / auto_*: 에이전트 web 모드 자동 업로드 결과(성공·실패·불명·중복 의심·보류·사람 업로드)
 UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT", "auto_status": "TEXT", "auto_step": "TEXT",
-                       "auto_at": "TEXT"}
+                       "auto_at": "TEXT", "printed_at": "TEXT"}   # printed_at: 파일의 명세표가 다 인쇄된 시각
 # statement_no: 경리나라 명세표번호 / gy_*: 그 번호로 경리나라 목록에서 다시 읽은 지금 값(agent.py gyeongri sync) —
 # 사람이 거래일·금액을 바꿔도 따라감. gy_status: 있음 | 못 찾음(지워졌거나 범위 밖 — 오류 아님)
 UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT", "gy_date": "TEXT", "gy_total": "INTEGER", "gy_status": "TEXT",
-                        "gy_checked_at": "TEXT"}
+                        "gy_checked_at": "TEXT", "printed_at": "TEXT"}   # printed_at: 그 명세표 인쇄 확인 시각
 SKIP_STATES = ("", None, "제외-월말일괄")
 
 
@@ -107,11 +107,14 @@ def set_auto_status(con: sqlite3.Connection, file_name: str, status: str, step: 
 
 
 def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: str = "AI", gc=None,
-                 wss: dict | None = None) -> dict[str, list]:
+                 wss: dict | None = None, status: str | None = None, only_states=None) -> dict[str, list]:
     """시트 쓰기: 묶음 행 상태·명세표번호, 첫 행 작성자 — SheetWriter(flush: 쓰기 직전 다시 읽고 row_id로 옮겨 씀).
     wss={시트키: 워크시트} 를 주면 그걸 쓰고(에이전트 바퀴의 스냅숏), 없으면 서비스 계정으로 연다.
-    → {'시트/탭': [(셀 A1, 값), …]} (실제 쓴 셀). 읽은 뒤 행이 삭제·이동·수정돼 못 쓴 것은 빠짐(로그)."""
+    → {'시트/탭': [(셀 A1, 값), …]} (실제 쓴 셀). 읽은 뒤 행이 삭제·이동·수정돼 못 쓴 것은 빠짐(로그).
+    status 를 주면(인쇄 완료) 상태 칸만 그 값으로 — 명세표번호·작성자는 안 씀. only_states 면 DB 상태가 그중인 행만."""
     from watcher import ST_ISSUED, SheetWriter
+    issue = status is None
+    status = status or ST_ISSUED
     if gc is None and not wss:
         from watcher import sheets_client
         gc = sheets_client(cfg["common"]["credentials_file"])
@@ -131,12 +134,16 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
                 r = con.execute("SELECT row_number, status, tab_gid FROM rows WHERE row_id=?", (rid,)).fetchone()
                 if r is None:
                     continue
-                rownum, _status, gid = r[0], r[1], r[2] or gid
-                writer.add(rownum, "status", ST_ISSUED, [], row_id=rid)
-                if "statement_no" in cols:
+                rownum, cur, gid = r[0], r[1], r[2] or gid
+                if only_states is not None and cur not in only_states:
+                    continue
+                writer.add(rownum, "status", status, [], row_id=rid)
+                if issue and "statement_no" in cols:
                     writer.add(rownum, "statement_no", b["no"], [], row_id=rid)
-                if i == 0:
+                if issue and i == 0:
                     writer.add(rownum, "author", ai, [], row_id=rid)
+        if not writer.items:
+            continue
         ws = (wss or {}).get(key)
         if ws is None or getattr(ws, "title", tab) != tab:
             if gc is None:
@@ -200,3 +207,55 @@ def move_uploaded(con: sqlite3.Connection, path: Path, outbox: Path) -> Path:
     con.execute("UPDATE issue_files SET path=? WHERE file_name=?", (str(dest), path.name))
     con.commit()
     return dest
+
+
+# ---------------------------------------------------------------- 인쇄
+def blocks_by_numbers(con: sqlite3.Connection, nos: list[str]) -> dict[str, dict]:
+    """명세표번호 → 묶음 {no, block_id, file_name, sheet, tab, client, block_date, total, row_ids, printed_at}.
+    우리가 올린 것만 (DB에 없는 번호는 빠짐)."""
+    ensure_upload_columns(con)
+    out = {}
+    for no in nos:
+        r = con.execute("SELECT block_id, file_name, sheet, tab, client, block_date, COALESCE(supply,0)+COALESCE(tax,0),"
+                        " row_ids, printed_at FROM issue_file_blocks WHERE statement_no=? AND removed_at IS NULL"
+                        " ORDER BY rowid DESC LIMIT 1", (str(no),)).fetchone()
+        if r:
+            out[str(no)] = {"no": str(no), "block_id": r[0], "file_name": r[1], "sheet": r[2], "tab": r[3],
+                            "client": r[4], "block_date": r[5], "total": int(r[6] or 0),
+                            "row_ids": json.loads(r[7] or "[]"), "printed_at": r[8]}
+    return out
+
+
+def unprinted_numbers(con: sqlite3.Connection, since: str | None = None) -> list[str]:
+    """우리가 올린(명세표번호 있는) 것 중 아직 인쇄 기록이 없는 번호 (since=YYYY-MM-DD 이후 업로드)."""
+    ensure_upload_columns(con)
+    sql = ("SELECT b.statement_no FROM issue_file_blocks b JOIN issue_files f ON f.file_name=b.file_name"
+           " WHERE b.statement_no IS NOT NULL AND b.removed_at IS NULL AND b.printed_at IS NULL")
+    args: tuple = ()
+    if since:
+        sql += " AND COALESCE(f.uploaded_at, f.created_at) >= ?"
+        args = (since,)
+    return [r[0] for r in con.execute(sql + " ORDER BY b.rowid", args)]
+
+
+def record_printed(con: sqlite3.Connection, nos: list[str], now: str | None = None) -> list[str]:
+    """인쇄 확인된 번호: issue_file_blocks.printed_at, 묶음 행 상태 명세표발행완료(AI) → 명세표인쇄완료(AI),
+    파일의 명세표가 다 인쇄됐으면 issue_files.printed_at. (commit 포함) → 상태를 바꾼 row_id 목록."""
+    from watcher import ST_ISSUED, ST_PRINTED
+    ts = now or datetime.now().isoformat(timespec="seconds")
+    ensure_upload_columns(con)
+    changed, files = [], set()
+    for no, b in blocks_by_numbers(con, nos).items():
+        con.execute("UPDATE issue_file_blocks SET printed_at=COALESCE(printed_at, ?) WHERE block_id=?", (ts, b["block_id"]))
+        files.add(b["file_name"])
+        for rid in b["row_ids"]:
+            cur = con.execute("UPDATE rows SET status=? WHERE row_id=? AND status=?", (ST_PRINTED, rid, ST_ISSUED))
+            if cur.rowcount:
+                changed.append(rid)
+    for f in files:
+        left = con.execute("SELECT COUNT(*) FROM issue_file_blocks WHERE file_name=? AND removed_at IS NULL"
+                           " AND statement_no IS NOT NULL AND printed_at IS NULL", (f,)).fetchone()[0]
+        if not left:
+            con.execute("UPDATE issue_files SET printed_at=COALESCE(printed_at, ?) WHERE file_name=?", (ts, f))
+    con.commit()
+    return changed

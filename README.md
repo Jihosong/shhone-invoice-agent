@@ -296,7 +296,18 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 
 ```bash
 python agent.py gyeongri check    # 데스크톱 세션에서 (SSH면 일회성 예약 작업 /IT 로)
+python agent.py gyeongri print <명세표번호…>   # 인쇄 → 초록·명세표인쇄완료(AI)·printed_at (실패면 노랑 그대로 + 문자)
+python agent.py gyeongri print-pending         # 우리가 올린 것 중 노랑(인쇄 대기) 전부
 ```
+
+- **인쇄**(`print_statements`, 2026-11-29 확인): 목록에서 그 줄만 체크 → ☰ → 인쇄 → 거래명세표 인쇄 → 전체 → 새 창
+  `trgm_print.jsp`(OZ HTML5 뷰어, 1장 = 공급자·공급받는자 반지 1쪽) → 툴바 `input.btnPRINT` → **OZ 자체 대화상자**(인쇄 범위)
+  '확인' → 서버가 PDF(`/oz70/server?requestServerPrint`)를 숨은 blob iframe에 넣고 **크롬 인쇄 대화상자**를 띄움.
+  그래서 전용 크롬을 `--kiosk-printing`으로 띄운다(없이 떠 있으면 인쇄 전에 닫고 다시 띄움 — 데스크톱 세션만) → 대화상자 없이
+  윈도우 기본 프린터(삼성 SL-M2030)로. 확인: 인쇄 전 프린터 상태(오프라인·용지 없음·걸림·토너 없음 … 이면 인쇄 안 하고 실패),
+  인쇄 뒤 기본 프린터 대기열에 새 작업이 들어왔다 빠지는지 최대 60초(`gyeongri/printer.py`). 1쪽 작업은 0.1초 관찰 사이에
+  지나가 버릴 수 있어 스풀러 누적 `TotalJobsPrinted`가 늘었는지도 본다. 60초 안에 안 빠지면 실패 + 그 작업을 대기열에서 지움.
+  자동 인쇄: `issue.auto_print: true`면 web 모드 업로드 성공 직후 바로 (문자 '명세표 등록·인쇄 완료' 또는 등록 + '인쇄 실패').
 
 - **크롬**: NUC에 설치된 크롬을 전용 프로필 `data/chrome-profile`(git 제외)로 `--remote-debugging-port=9333`(127.0.0.1) 띄우고
   playwright가 CDP로 붙는다(`gyeongri.cdp_port`). 사람이 쓰는 크롬 프로필은 건드리지 않는다. 파이썬이 끝나도 크롬 창은 남고
