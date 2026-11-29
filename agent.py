@@ -107,6 +107,9 @@ def _start_checks(args: argparse.Namespace) -> None:
     if args.dry_run:
         return
     try:
+        if ops.consume_planned_restart():
+            logger.info("{} 후 시작 — 재시작 반복 감지에서 셈하지 않음", ops.PLANNED_LOG)
+            return
         n = ops.record_start()
     except OSError as e:
         logger.warning("재시작 기록 실패: {}", e)
@@ -184,7 +187,14 @@ def _run_loop(args: argparse.Namespace) -> None:
         if args.once and cycles >= 2:  # 첫 바퀴는 보호 모드라 --once는 보호 바퀴 + 평소 한 바퀴
             return
         if ops.wait_or_stop(interval - (time.monotonic() - started)):  # agent_ctl stop → 정상 종료
-            logger.info("중지 요청(data/agent.stop) → 정상 종료")
+            if ops.stop_reason() == ops.STOP_REASON_RESTART:   # agent_ctl restart (매일 06:00 작업 등)
+                logger.info("중지 요청(data/agent.stop) → {}", ops.PLANNED_LOG)
+                try:
+                    ops.mark_planned_restart()   # 다음 시작은 재시작 반복 감지에서 셈하지 않음
+                except OSError as e:
+                    logger.warning("계획된 재시작 표시 실패: {}", e)
+            else:
+                logger.info("중지 요청(data/agent.stop) → 정상 종료")
             notifier.tick(summary=False)
             return
 

@@ -6,6 +6,9 @@
   프로세스에는 CTRL_BREAK를 보낼 수 없고 taskkill(/F 없이)은 콘솔 프로그램을 못 끄므로 파일로 신호.
 - 재시작 기록 data/restarts.json: 최근 시작 시각들. 10분 안에 3회 이상이면 오류 문자 1통 (반복이 끝날 때까지 다시 안 보냄,
   그동안 '치명적 종료' 문자도 보내지 않음 — 1분마다 재시작하며 문자 수백 통 나가는 것 방지).
+- 일일 재시작: 작업 스케줄러 "ShhoneInvoiceAgent-DailyRestart"가 매일 06:00 `agent_ctl.bat restart`. restart는 중지 파일
+  2줄에 사유 'restart'를 적고, run 루프는 그 사유를 보면 로그 '일일 재시작(계획)' + restarts.json에 planned_at 표시
+  → 다음 시작은 재시작 반복 감지에서 셈하지 않음 (정상 종료라 종료 문자도 없음). 5초 안에 안 끝나 강제 종료되면 ctl이 표시.
 
 사용 (scripts/agent_ctl.bat 이 부름):
     python ops.py ctl start|stop|restart|status
@@ -27,6 +30,10 @@ LOCK_PATH = DATA / "agent.lock"
 STOP_PATH = DATA / "agent.stop"
 RESTARTS_PATH = DATA / "restarts.json"
 TASK_NAME = "ShhoneInvoiceAgent"
+RESTART_TASK_NAME = "ShhoneInvoiceAgent-DailyRestart"   # scripts/install_task.ps1 이 같이 등록
+RESTART_AT = "06:00"
+STOP_REASON_RESTART = "restart"   # agent_ctl restart가 중지 파일에 적는 사유 → 일일 재시작(계획)
+PLANNED_LOG = "일일 재시작(계획)"
 ROTATE_BYTES = 10 * 1024 * 1024
 STORM_WINDOW = timedelta(minutes=10)
 STORM_COUNT = 3
@@ -154,10 +161,20 @@ def clear_stop(path: Path | None = None) -> None:
         pass
 
 
-def request_stop(path: Path | None = None) -> None:
+def request_stop(path: Path | None = None, reason: str = "") -> None:
+    """중지 파일: 1줄 요청 시각, 2줄 사유 (agent_ctl restart → 'restart', stop → 빈칸)."""
     path = path or STOP_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(datetime.now().isoformat(timespec="seconds"), encoding="ascii")
+    path.write_text(datetime.now().isoformat(timespec="seconds") + "\n" + reason, encoding="ascii")
+
+
+def stop_reason(path: Path | None = None) -> str:
+    """중지 파일 2줄의 사유 (없거나 옛 1줄 형식이면 '')."""
+    try:
+        lines = (path or STOP_PATH).read_text(encoding="ascii", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return lines[1].strip() if len(lines) > 1 else ""
 
 
 def wait_or_stop(seconds: float, path: Path | None = None, step: float = 0.5, sleep=time.sleep,
@@ -225,6 +242,31 @@ def record_start(path: Path | None = None, now: datetime | None = None, window: 
     return alert
 
 
+def mark_planned_restart(path: Path | None = None, now: datetime | None = None) -> None:
+    """계획된 재시작(agent_ctl restart)으로 내려감 → 다음 시작 한 번은 재시작 반복 감지에서 셈하지 않음."""
+    path = path or RESTARTS_PATH
+    d = _load_restarts(path)
+    d["planned_at"] = (now or datetime.now()).isoformat(timespec="seconds")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+
+def consume_planned_restart(path: Path | None = None, now: datetime | None = None,
+                            window: timedelta = STORM_WINDOW) -> bool:
+    """시작 시: window 안에 계획된 재시작 표시가 있으면 지우고 True (이번 시작은 record_start 안 함).
+    오래된 표시는 지우기만 하고 False (평소처럼 셈)."""
+    path = path or RESTARTS_PATH
+    d = _load_restarts(path)
+    planned = d.pop("planned_at", None)
+    if planned is None:
+        return False
+    path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    try:
+        return (now or datetime.now()) - datetime.fromisoformat(planned) < window
+    except (TypeError, ValueError):
+        return False
+
+
 def storm_alerted(path: Path | None = None) -> bool:
     """재시작 반복 문자를 이미 보낸 반복 중인지 (그동안 치명적 종료 문자는 생략)."""
     return bool(_load_restarts(path or RESTARTS_PATH).get("alerted_at"))
@@ -240,10 +282,20 @@ def git_version(root: Path = ROOT) -> str:
 
 
 # ---------------------------------------------------------------- agent_ctl
+def _decode(b: bytes) -> str:
+    """schtasks 출력: 콘솔 코드 페이지에 따라 UTF-8(65001) 또는 CP949 — UTF-8 먼저, 안 되면 CP949, 그래도 안 되면 대체 문자."""
+    for enc in ("utf-8", "cp949"):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return b.decode("utf-8", errors="replace")
+
+
 def _schtasks(*args: str) -> tuple[int, str]:
     try:
-        r = subprocess.run(["schtasks", *args], capture_output=True, text=True, timeout=30)
-        return r.returncode, (r.stdout + r.stderr).strip()
+        r = subprocess.run(["schtasks", *args], capture_output=True, timeout=30)
+        return r.returncode, (_decode(r.stdout or b"") + _decode(r.stderr or b"")).strip()
     except (OSError, subprocess.SubprocessError) as e:
         return 1, str(e)
 
@@ -265,6 +317,17 @@ def outbox_today(outbox: Path, today: date | None = None) -> int:
     return sum(1 for p in Path(outbox).glob(f"{today:%Y%m%d}_*") if p.is_file())
 
 
+def next_daily_restart(now: datetime | None = None, at: str = RESTART_AT) -> str:
+    """다음 일일 재시작 시각 '오늘 06:00' / '내일 06:00'."""
+    now = now or datetime.now()
+    h, m = (int(x) for x in at.split(":"))
+    return f"{'오늘' if (now.hour, now.minute) < (h, m) else '내일'} {at}"
+
+
+def task_registered(name: str) -> bool:
+    return _schtasks("/Query", "/TN", name)[0] == 0
+
+
 def ctl_status() -> int:
     lock = RunLock()
     cur = read_lock()
@@ -280,17 +343,19 @@ def ctl_status() -> int:
               None)
     print(f"작업 스케줄러 {TASK_NAME}: " + (st or "상태 알 수 없음") if code == 0 else
           f"작업 스케줄러 {TASK_NAME}: 등록 안 됨 (scripts\\install_task.ps1)")
+    print(f"다음 일일 재시작: {next_daily_restart()} ({'등록됨' if task_registered(RESTART_TASK_NAME) else '안 됨'})")
     print("마지막 로그: " + (last_line(ROOT / "logs" / "agent.log") or "(없음)"))
     print(f"오늘 outbox 파일: {outbox_today(DATA / 'outbox')}개")
     return 0 if pid else 1
 
 
-def ctl_stop() -> int:
-    """중지 요청 파일 → 최대 5초 정상 종료 대기 → schtasks /End(재시작 막기) → 아직 살아 있으면 강제 종료."""
+def ctl_stop(reason: str = "") -> int:
+    """중지 요청 파일(사유 포함) → 최대 5초 정상 종료 대기 → schtasks /End(재시작 막기) → 아직 살아 있으면 강제 종료.
+    reason='restart'(agent_ctl restart)로 강제 종료까지 갔으면 run 루프가 표시를 못 남기므로 여기서 계획된 재시작 표시."""
     lock = RunLock()
     pid = lock.holder()
     if pid:
-        request_stop()
+        request_stop(reason=reason)
         print(f"정상 종료 요청 (PID {pid}) …")
         deadline = time.monotonic() + STOP_WAIT_SEC
         while time.monotonic() < deadline and lock.holder():
@@ -300,6 +365,8 @@ def ctl_stop() -> int:
         print(f"{STOP_WAIT_SEC}초 안에 안 끝남 → 강제 종료 (PID {pid})")
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
         time.sleep(1)
+        if reason == STOP_REASON_RESTART:
+            mark_planned_restart()
     clear_stop()
     if lock.holder():
         print("중지 실패: 아직 실행 중")
@@ -336,7 +403,7 @@ def main(argv: list[str]) -> int:
         if cmd == "start":
             return ctl_start()
         if cmd == "restart":
-            ctl_stop()
+            ctl_stop(STOP_REASON_RESTART)
             return ctl_start()
     print("사용: python ops.py ctl start|stop|restart|status  |  python ops.py rotate <파일> [최대바이트]")
     return 2

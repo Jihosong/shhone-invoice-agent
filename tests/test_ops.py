@@ -330,3 +330,141 @@ def test_run_stops_on_stop_file(run_env, monkeypatch):
     agent.cmd_run(args(once=False))
     assert not (tmp / "agent.lock").exists() and not (tmp / "agent.stop").exists()
     assert fatals == []
+
+
+# ---------------------------------------------------------------- 일일 재시작 (agent_ctl restart, 매일 06:00 작업)
+def test_stop_file_reason(tmp_path):
+    path = tmp_path / "agent.stop"
+    assert ops.stop_reason(path) == ""                            # 파일 없음
+    ops.request_stop(path)
+    assert ops.stop_reason(path) == ""                            # agent_ctl stop
+    ops.request_stop(path, reason=ops.STOP_REASON_RESTART)
+    assert ops.stop_reason(path) == "restart"
+    assert ops.wait_or_stop(0, path) is True                      # 사유가 있어도 중지 요청은 같음
+    path.write_text("2026-11-29T06:00:00", encoding="ascii")      # 옛 1줄 형식
+    assert ops.stop_reason(path) == ""
+
+
+def test_planned_restart_not_counted_as_storm(tmp_path):
+    path = tmp_path / "restarts.json"
+    t0 = datetime(2026, 11, 30, 6, 0)
+    assert ops.record_start(path, now=t0) is None
+    assert ops.record_start(path, now=t0 + timedelta(minutes=1)) is None
+    ops.mark_planned_restart(path, now=t0 + timedelta(minutes=2))
+    assert ops.consume_planned_restart(path, now=t0 + timedelta(minutes=2, seconds=5)) is True
+    assert ops.consume_planned_restart(path, now=t0 + timedelta(minutes=3)) is False   # 한 번만
+    # 3번째 시작이 계획된 재시작이면 record_start를 안 부르므로 반복 아님 → 그다음 진짜 재시작이 3번째
+    assert ops.record_start(path, now=t0 + timedelta(minutes=4)) == 3
+
+
+def test_stale_planned_mark_is_dropped(tmp_path):
+    path = tmp_path / "restarts.json"
+    ops.mark_planned_restart(path, now=datetime(2026, 11, 30, 6, 0))
+    assert ops.consume_planned_restart(path, now=datetime(2026, 11, 30, 6, 30)) is False
+    assert "planned_at" not in ops._load_restarts(path)
+
+
+@pytest.mark.parametrize("now,want", [(datetime(2026, 11, 30, 5, 59), "오늘 06:00"),
+                                      (datetime(2026, 11, 30, 6, 0), "내일 06:00"),
+                                      (datetime(2026, 11, 30, 17, 0), "내일 06:00")])
+def test_next_daily_restart(now, want):
+    assert ops.next_daily_restart(now) == want
+
+
+@pytest.mark.parametrize("registered,word", [(True, "등록됨"), (False, "안 됨")])
+def test_status_shows_daily_restart_line(tmp_path, monkeypatch, capsys, registered, word):
+    monkeypatch.setattr(ops, "LOCK_PATH", tmp_path / "agent.lock")
+    monkeypatch.setattr(ops, "DATA", tmp_path)
+
+    def fake(*a):
+        if a[:3] == ("/Query", "/TN", ops.RESTART_TASK_NAME):
+            return (0, "") if registered else (1, "오류: 지정된 파일을 찾을 수 없습니다.")
+        return 0, "상태: 준비"
+
+    monkeypatch.setattr(ops, "_schtasks", fake)
+    monkeypatch.setattr(ops, "next_daily_restart", lambda: "내일 06:00")
+    ops.ctl_status()
+    assert f"다음 일일 재시작: 내일 06:00 ({word})" in capsys.readouterr().out.splitlines()
+
+
+def test_ctl_restart_writes_reason_and_marks_on_force_kill(tmp_path, monkeypatch):
+    """restart: 중지 파일에 'restart'. 5초 안에 안 끝나 강제 종료되면 ctl이 계획된 재시작 표시."""
+    monkeypatch.setattr(ops, "STOP_PATH", tmp_path / "agent.stop")
+    monkeypatch.setattr(ops, "RESTARTS_PATH", tmp_path / "restarts.json")
+    monkeypatch.setattr(ops, "STOP_WAIT_SEC", 0)
+    monkeypatch.setattr(ops.time, "sleep", lambda s: None)
+    calls, seen = [], []
+    monkeypatch.setattr(ops, "_schtasks", lambda *a: calls.append(a) or (0, ""))
+    alive = {"pid": 4321}
+
+    class Lock:
+        def holder(self):
+            return alive["pid"]
+
+    def kill(cmd, **kw):
+        seen.append(ops.stop_reason())
+        alive["pid"] = None
+
+    monkeypatch.setattr(ops, "RunLock", Lock)
+    monkeypatch.setattr(ops.subprocess, "run", kill)
+    assert ops.main(["ctl", "restart"]) == 0
+    assert seen == ["restart"]
+    assert ops.consume_planned_restart() is True
+    assert ("/End", "/TN", ops.TASK_NAME) in calls and ("/Run", "/TN", ops.TASK_NAME) in calls
+    # stop은 사유 없음, 강제 종료돼도 표시 안 함
+    alive["pid"], seen[:] = 4321, []
+    ops.main(["ctl", "stop"])
+    assert seen == [""] and ops.consume_planned_restart() is False
+
+
+def _loop_env(agent, monkeypatch, reason):
+    class W:
+        snapshots = {}
+
+        class api:
+            @staticmethod
+            def report():
+                pass
+
+    class Iss:
+        def run_once(self, snaps, bundle):
+            ops.request_stop(reason=reason)
+
+    cfg = {"common": {"poll_interval_sec": 15}, "issue": {}}
+    monkeypatch.setattr(agent, "_pipeline", lambda dry: (cfg, W(), None, Iss()))
+    monkeypatch.setattr(agent, "_guarded", lambda fn: None)
+
+
+def test_run_planned_restart_logged_and_next_start_not_counted(run_env, monkeypatch):
+    from loguru import logger
+
+    agent, tmp, alerts, fatals = run_env
+    msgs = []
+    hid = logger.add(lambda m: msgs.append(m.record["message"]), level="INFO")
+    try:
+        _loop_env(agent, monkeypatch, ops.STOP_REASON_RESTART)
+        for _ in range(5):                                   # 매번 restart로 내려감 → 10분 안 5회여도 반복 아님
+            agent.cmd_run(args(once=False))
+    finally:
+        logger.remove(hid)
+    assert "중지 요청(data/agent.stop) → 일일 재시작(계획)" in msgs
+    assert sum("일일 재시작(계획) 후 시작" in m for m in msgs) == 4
+    assert alerts == [] and fatals == []
+    assert not (tmp / "agent.stop").exists()
+
+
+def test_run_plain_stop_still_counted(run_env, monkeypatch):
+    agent, tmp, alerts, fatals = run_env
+    _loop_env(agent, monkeypatch, "")
+    for _ in range(3):
+        agent.cmd_run(args(once=False))
+    assert len(alerts) == 1 and "10분 안에 3회 재시작" in alerts[0]   # 계획 아닌 stop/start는 지금처럼 셈
+    assert fatals == []
+
+
+def test_schtasks_output_decodes_utf8_or_cp949():
+    """콘솔이 65001이면 schtasks가 UTF-8로 출력 ('오전 6:00:00') — cp949로만 읽으면 터졌음."""
+    s = "다음 실행 시간: 2026-11-30 오전 6:00:00"
+    assert ops._decode(s.encode("utf-8")) == s
+    assert ops._decode(s.encode("cp949")) == s
+    assert ops._decode(b"\xff\xfe ok").endswith(" ok")

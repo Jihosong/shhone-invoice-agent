@@ -2,8 +2,10 @@
 rem scripts\agent_ctl.bat start^|stop^|restart^|status
 rem   stop    : stop request (data\agent.stop) -> wait 5s -> schtasks /End -> force kill if still alive
 rem   start   : schtasks /Run ShhoneInvoiceAgent
-rem   restart : stop + start
-rem   status  : lock PID alive?, task state, last line of logs\agent.log, today's outbox file count
+rem   restart : stop (reason "restart" in data\agent.stop: logged as planned daily restart, not counted
+rem             by the restart-storm check) + start. Task ShhoneInvoiceAgent-DailyRestart runs this at 06:00
+rem   status  : lock PID alive?, task state, next daily restart (registered?), last line of logs\agent.log,
+rem             today's outbox file count
 setlocal
 cd /d "%~dp0.."
 set PYTHONIOENCODING=utf-8

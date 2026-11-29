@@ -103,10 +103,10 @@ NUC가 켜지고 ss243으로 로그인되면 VS Code 없이 `agent.py run`이 �
 
 | 파일 | 하는 일 |
 |---|---|
-| `scripts\install_task.ps1` | 작업 `ShhoneInvoiceAgent` 등록: 로그온 30초 뒤 `run_agent.bat`, 실패 시 1분 후 재시작(999회), 배터리 무관, 중복 실행 안 함, 시간 제한 없음, 로그온했을 때만(창 보임) |
-| `scripts\uninstall_task.ps1` | 에이전트 중지 + 작업 삭제 |
+| `scripts\install_task.ps1` | 작업 `ShhoneInvoiceAgent` 등록: 로그온 30초 뒤 `run_agent.bat`, 실패 시 1분 후 재시작(999회), 배터리 무관, 중복 실행 안 함, 시간 제한 없음, 로그온했을 때만(창 보임). 작업 `ShhoneInvoiceAgent-DailyRestart`도 같이 등록: 매일 06:00 `agent_ctl.bat restart`(같은 계정·대화형, 놓친 06:00은 안 따라 돌림). 다시 돌리면 둘 다 덮어씀(/F) |
+| `scripts\uninstall_task.ps1` | 에이전트 중지 + 두 작업 삭제 (없는 작업은 경고만) |
 | `scripts\run_agent.bat` | 저장소로 cd → `.venv` 활성화 → `python agent.py run` (출력은 `logs\run_stdout.log`에 덧붙임, 10MB 넘으면 `.1`로). 비정상 종료면 60초 뒤 다시 실행. 종료 코드 0(중지 요청)·2(이미 실행 중)·3(대량 재견적 가드)이면 끝냄 |
-| `scripts\agent_ctl.bat start/stop/restart/status` | 시작(`schtasks /Run`) / 중지 / 재시작 / 상태(잠금 PID 생존·작업 상태·`logs\agent.log` 마지막 줄·오늘 outbox 파일 수) |
+| `scripts\agent_ctl.bat start/stop/restart/status` | 시작(`schtasks /Run`) / 중지 / 재시작 / 상태(잠금 PID 생존·작업 상태·`다음 일일 재시작: 내일 06:00 (등록됨/안 됨)`·`logs\agent.log` 마지막 줄·오늘 outbox 파일 수) |
 
 - **이중 실행 방지**: `agent.py run`은 시작할 때 `data\agent.lock`에 PID를 쓴다. 살아 있는 PID가 쥐고 있으면
   `이미 실행 중(PID n)` + 종료 코드 2. 죽은 PID의 잠금은 덮어씀(PID가 재사용돼도 프로세스 생성 시각으로 구분). 정상 종료·Ctrl+C면 지움.
@@ -116,6 +116,10 @@ NUC가 켜지고 ss243으로 로그인되면 VS Code 없이 `agent.py run`이 �
   `schtasks /End`는 항상 같이 불러서 다시 뜨지 않게 함.
 - **시작 로그·재시작 반복**: 시작마다 `에이전트 시작 (PID n, 버전 abc1234)`. 10분 안에 3회 이상 시작되면 오류 문자 1통
   (`data\restarts.json`). 반복이 멈출 때까지 추가 문자는 없고, 그동안 '에이전트 종료' 문자도 생략.
+- **일일 재시작(06:00)**: `agent_ctl restart`는 `data\agent.stop` 2줄에 사유 `restart`를 적는다. 루프는 그걸 보고 로그
+  `중지 요청(data/agent.stop) → 일일 재시작(계획)` + `restarts.json`에 `planned_at` → 다음 시작(10분 안)은
+  `일일 재시작(계획) 후 시작 — 재시작 반복 감지에서 셈하지 않음`. 정상 종료라 종료 문자도 없음. 5초 안에 안 끝나 강제 종료되면
+  `agent_ctl`이 대신 표시. 재시작 후 첫 바퀴는 평소처럼 재시작 보호 모드. 손으로 `agent_ctl restart`해도 같은 취급(`stop`+`start`는 셈).
 - 창은 보이지만 출력이 `run_stdout.log`로 가서 거의 비어 있다. 콘솔 출력은 경고 이상만(자세한 건 `logs\agent.log`).
 - 작업 스케줄러의 "실패 시 재시작"은 실행된 프로그램의 종료 코드로는 동작하지 않아서, 비정상 종료 재시작은 `run_agent.bat`이 직접 한다.
 
