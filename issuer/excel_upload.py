@@ -224,11 +224,13 @@ def job_lines(get, ctx: LineCtx) -> list[Line]:
     품목명은 그 품목 머리말·글 기준). 단가 '40000/25000'은 품목별, 단가 하나면 모든 줄 같은 단가. 수량은 품목별
     (pricer_job.item_qtys — D에서 나눈 행은 E 수량 보충). 구경(Ø)이 없으면 한 줄: 이력 표기(품목명 글 일치) 또는
     품목명 = 원문에서 수량만 뺀 글, 규격 비움. 한 품목 행의 수량이 없으면 1 (경고 로그).
-    보류(LineError): 단가 개수가 1도 품목 수도 아님 / 다품목 4개 이상·품목 수량 모름 (pricer_job.multi_problem)."""
+    보류(LineError): 단가 개수가 1도 품목 수도 아님 / 다품목 4개 이상·품목 수량 모름 (pricer_job.multi_problem).
+    단, 품목 수량 모름 + 단가 숫자 하나 = 한 부품에 구경 여럿인 한 품목 (pricer_job.merged_qty) → 한 줄:
+    규격은 품목 조각 규격을 ' + '로 이어 붙인 전체, 수량은 줄에 적힌 그 하나."""
     from loguru import logger
 
     from job_parse import RAW_FIELDS, item_segments, norm, parse_dias, parse_qty
-    from pricer_job import item_qtys, multi_problem
+    from pricer_job import item_qtys, merged_qty, multi_problem
 
     d, e = norm(get("main_msg")), norm(get("spec_qty"))
     src = e if parse_dias(e) else d
@@ -245,6 +247,9 @@ def job_lines(get, ctx: LineCtx) -> list[Line]:
         qtys = [parse_qty(e) or parse_qty(d)]
     else:
         raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
+        if qty := merged_qty(raw, get("unit_price")):   # 갯수 불명 + 사람 단가 하나 → 한 품목 (구경 여럿)
+            spec = " + ".join(job_spec(seg, prefix) for prefix, seg in items)
+            return [Line(job_name(f"{d} {e}"), spec, qty, prices[0])]
         if problem := multi_problem(raw):
             raise LineError(problem)
         qtys = item_qtys(raw)

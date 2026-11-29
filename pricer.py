@@ -59,6 +59,11 @@ def mismatch_note(n_items: int, n_prices: int) -> str:
     return f"[단가 개수 불일치: 품목 {n_items}, 단가 {n_prices}]"
 
 
+def merged_note(n_items: int, merged: bool) -> str:
+    """갯수 불명 다품목을 사람 단가 하나로 한 품목 처리했을 때 산출근거 표시."""
+    return f"한 품목(구경 {n_items}개) | " if merged else ""
+
+
 def price_count_ok(price: str, n_items: int) -> bool:
     """사람 단가 칸: 숫자 하나(모든 품목 같은 단가) 또는 '/'로 품목 수만큼."""
     return len(price.split("/")) in (1, n_items)
@@ -727,7 +732,7 @@ class Pricer:
         임가공은 아직 발행기 미연결."""
         from datetime import date, timedelta
 
-        from pricer_job import JobInput, item_count, multi_problem
+        from pricer_job import JobInput, item_count, merged_qty, multi_problem
 
         cols = dict(scfg["columns"])
         cols.setdefault("pre_size", cols.get("stock_removal"))  # 시트 H 연마량/치대 = 정답지 pre_size
@@ -795,6 +800,10 @@ class Pricer:
             raw_in = JobInput.from_sheet_row(row, cols, "", "").raw if human_edit else None
             n_items = item_count(raw_in) if human_edit else 1
             problem = multi_problem(raw_in) if human_edit else None
+            # 갯수 불명 + 사람 단가 숫자 하나 → 한 부품에 구경 여럿인 한 품목 (명세표 한 줄, 학습도 한 품목)
+            merged = bool(problem) and merged_qty(raw_in, human_price) is not None
+            if merged:
+                problem = None
             if not problem and human_edit and not price_count_ok(human_price, n_items):
                 problem = mismatch_note(n_items, len(human_price.split("/")))
             unreg_done = (status == ST_CONFIRMED and same_fp and body.startswith(UNREG_TAG)
@@ -837,7 +846,7 @@ class Pricer:
                 if prev is None or not human_price or human_price == (prev[0] or ""):
                     continue
                 new_status = ST_QUOTED_EDIT
-                basis = f"사람 수정 {price_cell} (에이전트 {prev[0] or '없음'}) | {_job_body(body)}"
+                basis = f"사람 수정 {price_cell} (에이전트 {prev[0] or '없음'}) | {merged_note(n_items, merged)}{_job_body(body)}"
                 set_basis(basis)
                 self.job_quote_human(r["row_id"], human_price, r.get("fp"), "사람수정", basis,
                                      spec_sig("job", row, cols))
@@ -849,8 +858,8 @@ class Pricer:
                 # 단가도 고쳤으면 사람수정, 상태 칸만 비웠으면 사람확인
                 same = human_price == prev[0]
                 new_status = ST_QUOTED_OK if same else ST_QUOTED_EDIT
-                who = "사람 확인" if same else f"사람 수정 {price_cell} (에이전트 {prev[0]})"
-                basis = f"{who} | {_job_body(body)}"
+                who = "사람 확인" if same else f"사람 수정 {price_cell} (에이전트 {prev[0] or '없음'})"
+                basis = f"{who} | {merged_note(n_items, merged)}{_job_body(body)}"
                 set_basis(basis)
                 self.job_quote_human(r["row_id"], human_price, r.get("fp"), "사람확인" if same else "사람수정", basis,
                                      spec_sig("job", row, cols))

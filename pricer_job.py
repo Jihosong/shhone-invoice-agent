@@ -571,6 +571,21 @@ def multi_problem(raw: dict) -> str | None:
     return MULTI_QTY_UNKNOWN if any(not q for q in item_qtys(raw)) else None
 
 
+def merged_qty(raw: dict, price) -> int | None:
+    """'[다품목 갯수 불명]' 행에 사람 단가가 숫자 하나('/' 없음)면 한 부품에 구경이 여러 개인 **한 품목**으로 본다
+    → 그 품목의 수량 (줄에 적힌 수량 표기 하나: E 칸, 또는 품목 조각 중 수량 있는 하나). 해당 없으면 None
+    (갯수 불명 아님 / 단가 없음·'/'로 여러 개 / 수량 표기가 없거나 둘 이상 → 여전히 갯수 불명)."""
+    from job_parse import parse_qty
+
+    price = re.sub(r"\s+", "", str(price or ""))
+    if not price or "/" in price or multi_problem(raw) != MULTI_QTY_UNKNOWN:
+        return None
+    qs = [q for q in item_qtys(raw) if q]
+    if _item_src_field(raw) == "main_msg" and (eq := parse_qty(raw.get("spec_qty", ""))):
+        qs.append(eq)
+    return qs[0] if len(qs) == 1 else None
+
+
 def _per_item_tokens(text: str, n: int, ok) -> list[str] | None:
     """'A / B / C'가 품목 수 n과 같은 개수로 나뉘고 조각마다 ok(조각)면 조각 목록, 아니면 None (줄 전체에 하나)."""
     tokens = [t.strip() for t in norm(text).split("/")]

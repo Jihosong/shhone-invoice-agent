@@ -10,8 +10,8 @@ import pricer
 import sheet_lines
 from cases import LineIndex
 from issuer.excel_upload import Line, LineError, job_lines
-from pricer_job import (MULTI_QTY_UNKNOWN, MULTI_TOO_MANY, JobInput, item_qtys, multi_problem, quote_ladder,
-                        split_items)
+from pricer_job import (MULTI_QTY_UNKNOWN, MULTI_TOO_MANY, JobInput, item_qtys, merged_qty, multi_problem,
+                        quote_ladder, split_items)
 from tests.test_issuer import assert_like_fixture
 from tests.test_issuer_job import JOB, MEMO, REG, con_db, ctx, get, issuer, job_row, snap
 from tests.test_pricer_ai import job, ln, mk_pricer
@@ -251,3 +251,104 @@ def test_issue_holds_and_releases_lock(monkeypatch, tmp_path):
     monkeypatch.setattr(agent, "_guarded", lambda f: None)
     agent.cmd_issue(SimpleNamespace(dry_run=True))
     assert seen == [True] and not path.exists()
+
+
+# ---------------------------------------------------------------- 갯수 불명 + 사람 단가 하나 = 한 품목 (구경 여럿)
+ONE = "SUS Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400 / 2개"   # 한 부품에 구경 셋, 수량 표기는 끝에 하나
+
+
+@pytest.mark.parametrize("raw,price,want", [
+    ({"spec_qty": ONE}, "5000", 2),                                          # 마지막 조각의 수량
+    ({"spec_qty": ONE}, "5,000원", 2),
+    ({"main_msg": "Ø50 / 300 + Ø60 / 400", "spec_qty": "4개"}, "9000", 4),    # D에서 나눔 → E 수량
+    ({"spec_qty": ONE}, "5000/4000/3000", None),                             # '/' 여러 단가 → 여전히 갯수 불명
+    ({"spec_qty": ONE}, "", None),
+    ({"spec_qty": "Ø67 / 1개 + Ø45 + Ø25 / 3개"}, "1", None),                 # 수량 표기 둘 → 어느 것인지 모름
+    ({"spec_qty": EX3 + " + 800L / 1개"}, "1", None),                        # 3개 초과는 단가와 무관
+    ({"spec_qty": EX3}, "1", None),                                          # 갯수 아는 다품목은 해당 없음
+])
+def test_merged_qty(raw, price, want):
+    assert merged_qty(raw, price) == want
+
+
+def test_statement_merged_one_line():
+    assert job_lines(get(ONE, price="5,000"), ctx()) == [
+        Line("SUS 시린더호닝", "Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400", 2, 5000)]
+    assert job_lines(get("4개", d="Ø50 / 300 + Ø60 / 400", price="9000"), ctx()) == [
+        Line("시린더호닝", "Ø50 / 300 + Ø60 / 400", 4, 9000)]
+    with pytest.raises(LineError, match="갯수 불명"):
+        job_lines(get(ONE, price="5000/4000/3000"), ctx())
+
+
+@pytest.fixture
+def human_env(monkeypatch):
+    from tests.test_pricer_ai import COLS, FakeWriter
+
+    monkeypatch.setattr(pricer, "SheetWriter", FakeWriter)
+    con = con_db()
+    p = pricer.Pricer({}, con)
+    p._ai = False
+    return p, {"columns": COLS, "data_start_row": 3, "hash_columns": ["client", "main_msg", "spec_qty"]}, con
+
+
+def _unknown_row(p, scfg):
+    from tests.test_pricer_ai import FakeWriter, sheet_row
+    from tests.test_sheet_lines import row_snap
+
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=ONE), "확정")))
+    w = FakeWriter.last.writes
+    assert (w[(5, "unit_price")], w[(5, "status")]) == ("", pricer.ST_CHECK)
+    assert w[(5, "basis")].startswith(f"{MULTI_QTY_UNKNOWN} | 다품목 3품목")
+    return w[(5, "basis")]
+
+
+@pytest.mark.parametrize("status,snap_st", [("견적확인필요", "견적확인필요"), ("", "확정")])   # 단가만 / 상태 칸도 비움
+def test_human_single_price_on_unknown_row_is_one_item(human_env, status, snap_st):
+    from tests.test_pricer_ai import FakeWriter, sheet_row
+    from tests.test_sheet_lines import row_snap, sheet_rows
+
+    p, scfg, con = human_env
+    basis = _unknown_row(p, scfg)
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=ONE, status=status, price="5,000", basis=basis),
+                                               snap_st)))
+    w = FakeWriter.last.writes
+    assert w[(5, "status")] == pricer.ST_QUOTED_EDIT
+    assert w[(5, "basis")] == f"사람 수정 5,000 (에이전트 없음) | 한 품목(구경 3개) | 다품목 3품목: {ONE}"
+    # 즉시 학습: 한 품목(합친 규격) 한 줄
+    assert [(r[4], r[5], r[6], r[7]) for r in sheet_rows(con)] == [
+        ("SUS 시린더호닝", "Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400", 2.0, 5000)]
+    assert con.execute("SELECT human_price, method FROM job_quotes").fetchone() == ("5000", "사람수정")
+
+
+def test_human_slash_prices_on_unknown_row_stays_unknown(human_env):
+    from tests.test_pricer_ai import FakeWriter, sheet_row
+    from tests.test_sheet_lines import row_snap, sheet_rows
+
+    p, scfg, con = human_env
+    basis = _unknown_row(p, scfg)
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=ONE, status="견적확인필요", price="5000/4000/3000",
+                                                               basis=basis), "견적확인필요")))
+    assert FakeWriter.last.writes == {}   # 같은 표시 그대로 — 견적확인필요 유지
+    assert sheet_rows(con) == []
+
+
+def test_human_single_price_on_too_many_row_still_blocked(human_env):
+    from tests.test_pricer_ai import FakeWriter, sheet_row
+    from tests.test_sheet_lines import row_snap
+
+    p, scfg, con = human_env
+    e = EX3 + " + 800L / 1개"
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=e), "확정")))
+    basis = FakeWriter.last.writes[(5, "basis")]
+    assert basis.startswith(MULTI_TOO_MANY)
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=e, status="견적확인필요", price="5000", basis=basis),
+                                               "견적확인필요")))
+    assert FakeWriter.last.writes == {}
+
+
+def test_statement_file_merged_one_line(tmp_path):
+    iss = issuer(con_db(), {"imgagong": JOB})
+    path = iss.bundle({"imgagong": snap([job_row(ONE, "5000")], "가사", REG)}, out_dir=tmp_path)
+    sh = xlrd.open_workbook(str(path)).sheet_by_index(0)
+    got = [[sh.cell_value(r, c) for c in (9, 10, 11, 13, 14)] for r in range(1, sh.nrows)]
+    assert got == [["SUS 시린더호닝", "Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400", 2, 5000, 10000]]
