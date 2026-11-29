@@ -213,6 +213,46 @@ def cmd_manager(nos: list[str], name: str) -> int:
     return 0 if res.ok else 1
 
 
+# ---------------------------------------------------------------- sync (번호로 지금 값 다시 읽기)
+def cmd_sync(days: int = 62, quiet: bool = False) -> int:
+    """우리가 올린 명세표(issue_file_blocks.statement_no)를 번호로 경리나라 목록에서 찾아 지금 거래일·합계를 기록(gy_*).
+    날짜로 맞추지 않으므로 사람이 거래일을 바꿔도 따라간다. 못 찾은 번호는 '못 찾음'으로 남길 뿐 오류 아님."""
+    from datetime import timedelta
+
+    from gyeongri import record
+    from gyeongri.web import GyeongriWeb, StepResult, headless_session
+    con = _db()
+    since = (date.today() - timedelta(days=days)).isoformat()
+    blocks = record.numbered_blocks(con, since)
+    if not blocks:
+        print(f"번호로 확인할 명세표 없음 (최근 {days}일)")
+        return 0
+    if headless_session():
+        print("화면 없음 — 번호 확인 건너뜀 (데스크톱 세션에서 실행)")
+        return 1
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        hints = {b["statement_no"]: b["gy_date"] or b["block_date"] for b in blocks}
+        found = web.lookup_numbers([b["statement_no"] for b in blocks], hints)
+    finally:
+        web.detach()
+    if isinstance(found, StepResult):
+        print(f"실패 [{found.data.get('step', '')}] {found.note} {found.screenshot}")
+        return 1
+    notes = record.apply_lookup(con, blocks, found)
+    n_ok = sum(1 for v in found.values() if v)
+    print(f"명세표번호로 확인: {n_ok}/{len(found)}장 찾음" + (f", 못 찾음 {len(found) - n_ok}" if n_ok < len(found) else ""))
+    for line in notes:
+        print("  " + line)
+    return 0
+
+
 # ---------------------------------------------------------------- status
 def uploads_today(con: sqlite3.Connection, today: date | None = None) -> tuple[int, int]:
     """오늘 업로드한 (파일 수, 명세표 수)."""

@@ -260,6 +260,52 @@ def find_duplicates(ours: list[dict], listed: list[dict], exclude_nos=()) -> lis
     return out
 
 
+def seq_day(no: str):
+    """명세표번호 앞 8자리 = 경리나라에 등록한 날(TRANS_STAT_SEQ 'YYYYMMDDhhmmss…'). 형식 아니면 None.
+    거래일과 달리 사람이 바꿀 수 없다."""
+    from datetime import date as _d
+    s = str(no or "")
+    if len(s) < 8 or not s[:8].isdigit():
+        return None
+    try:
+        return _d(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    except ValueError:
+        return None
+
+
+def locate_ranges(nos: list[str], hints: dict[str, str], today=None, back_days: int = 92, ahead_days: int = 31):
+    """번호로 찾을 때 조회할 기간들, 좁은 것부터 → [(시작, 끝, [번호…])].
+    ① 힌트 날짜(우리 기록의 명세표 일자) 하루 ② 등록일(번호 앞 8자리) 하루 ③ 넓게: 가장 이른 등록일 back_days 전 ~
+    max(오늘, 가장 늦은 등록일) + ahead_days (사람이 거래일을 앞뒤로 바꾼 경우)."""
+    from datetime import date as _d, timedelta
+    today = today or _d.today()
+    out: list[tuple[str, str, list[str]]] = []
+
+    def add(a, b, n):
+        for i, (x, y, g) in enumerate(out):
+            if (x, y) == (a, b):
+                if n not in g:
+                    g.append(n)
+                return
+        out.append((a, b, [n]))
+
+    regs = []
+    for n in nos:
+        h = hints.get(n)
+        if h:
+            add(norm_date(h), norm_date(h), n)
+    for n in nos:
+        r = seq_day(n)
+        if r:
+            regs.append(r)
+            add(r.isoformat(), r.isoformat(), n)
+    lo = (min(regs) if regs else today) - timedelta(days=back_days)
+    hi = max([today] + regs) + timedelta(days=ahead_days)
+    for n in nos:
+        add(lo.isoformat(), hi.isoformat(), n)
+    return out
+
+
 def known_statement_nos(con) -> set[str]:
     """우리가 올려 issue_files / issue_file_blocks 에 기록한 명세표번호 전부 (중복 판정 제외용)."""
     import json

@@ -459,8 +459,11 @@ class Pricer:
     def _job_quotes_table(self) -> None:
         if getattr(self, "_jq_ready", False):
             return
-        self.con.execute("CREATE TABLE IF NOT EXISTS job_quotes (row_id TEXT PRIMARY KEY, price TEXT, fp TEXT,"
-                         " method TEXT, confidence TEXT, basis TEXT, quoted_at TEXT)")
+        import dbmigrate
+        create = ("CREATE TABLE IF NOT EXISTS job_quotes (row_id TEXT PRIMARY KEY, price TEXT, fp TEXT,"
+                  " method TEXT, confidence TEXT, basis TEXT, quoted_at TEXT)")
+        dbmigrate.before_migration(self.con, create, {"job_quotes": self.JOB_QUOTES_EXTRA})   # 바뀔 게 있으면 먼저 백업
+        self.con.execute(create)
         have = {r[1] for r in self.con.execute("PRAGMA table_info(job_quotes)")}
         new = [c for c in self.JOB_QUOTES_EXTRA if c not in have]
         for c in new:

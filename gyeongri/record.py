@@ -24,13 +24,19 @@ from gyeongri.statements import norm_reg
 # uploaded_at·statement_nos: 업로드 성공 / auto_*: 에이전트 web 모드 자동 업로드 결과(성공·실패·불명·중복 의심·보류·사람 업로드)
 UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT", "auto_status": "TEXT", "auto_step": "TEXT",
                        "auto_at": "TEXT"}
-UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT"}
+# statement_no: 경리나라 명세표번호 / gy_*: 그 번호로 경리나라 목록에서 다시 읽은 지금 값(agent.py gyeongri sync) —
+# 사람이 거래일·금액을 바꿔도 따라감. gy_status: 있음 | 못 찾음(지워졌거나 범위 밖 — 오류 아님)
+UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT", "gy_date": "TEXT", "gy_total": "INTEGER", "gy_status": "TEXT",
+                        "gy_checked_at": "TEXT"}
 SKIP_STATES = ("", None, "제외-월말일괄")
 
 
 def ensure_upload_columns(con: sqlite3.Connection) -> None:
+    import dbmigrate
     import watcher
     watcher.ensure_columns(con)
+    dbmigrate.before_migration(con, None, {"issue_files": UPLOAD_FILE_COLUMNS,
+                                           "issue_file_blocks": UPLOAD_BLOCK_COLUMNS})   # 바뀔 게 있으면 먼저 백업
     for table, cols in (("issue_files", UPLOAD_FILE_COLUMNS), ("issue_file_blocks", UPLOAD_BLOCK_COLUMNS)):
         have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
         for name, typ in cols.items():
@@ -143,6 +149,47 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
             logger.warning("sheet={} 쓰기 {}건 중 {}건만 (나머지는 행 삭제·이동·수정으로 보류)", key, len(writer.items), n)
         out[f"{key}/{getattr(ws, 'title', tab)}"] = [(u["range"], u["values"][0][0]) for u in writer.last_updates]
     return out
+
+
+def numbered_blocks(con: sqlite3.Connection, since: str | None = None) -> list[dict]:
+    """명세표번호가 기록된 묶음 (since=YYYY-MM-DD 이후 파일만). → [{block_id, statement_no, block_date, total, gy_date, …}]"""
+    ensure_upload_columns(con)
+    sql = ("SELECT b.block_id, b.statement_no, b.block_date, COALESCE(b.supply,0)+COALESCE(b.tax,0), b.gy_date, b.gy_total,"
+           " b.gy_status, b.client FROM issue_file_blocks b JOIN issue_files f ON f.file_name=b.file_name"
+           " WHERE b.statement_no IS NOT NULL AND b.removed_at IS NULL")
+    args: tuple = ()
+    if since:
+        sql += " AND COALESCE(f.uploaded_at, f.created_at) >= ?"
+        args = (since,)
+    keys = ("block_id", "statement_no", "block_date", "total", "gy_date", "gy_total", "gy_status", "client")
+    return [dict(zip(keys, r)) for r in con.execute(sql + " ORDER BY b.rowid", args)]
+
+
+def apply_lookup(con: sqlite3.Connection, blocks: list[dict], found: dict, now: str | None = None) -> list[str]:
+    """번호로 읽은 지금 값을 gy_* 에 기록. found = {번호: 줄 요약 | None}. → 바뀐 점 설명 목록 (거래일·합계 변경, 못 찾음)."""
+    ts = now or datetime.now().isoformat(timespec="seconds")
+    notes = []
+    for b in blocks:
+        no = b["statement_no"]
+        if no not in found:
+            continue
+        r = found[no]
+        if r is None:
+            con.execute("UPDATE issue_file_blocks SET gy_status='못 찾음', gy_checked_at=? WHERE block_id=?",
+                        (ts, b["block_id"]))
+            if b.get("gy_status") != "못 찾음":
+                notes.append(f"{no} {b['client']}: 경리나라 목록에서 못 찾음 (지워졌거나 조회 범위 밖)")
+            continue
+        con.execute("UPDATE issue_file_blocks SET gy_date=?, gy_total=?, gy_status='있음', gy_checked_at=? WHERE block_id=?",
+                    (r["date"], r["total"], ts, b["block_id"]))
+        prev_date = b.get("gy_date") or b["block_date"]
+        prev_total = b.get("gy_total") if b.get("gy_total") is not None else b["total"]
+        if r["date"] != prev_date:
+            notes.append(f"{no} {b['client']}: 거래일 {prev_date} → {r['date']}")
+        if r["total"] != prev_total:
+            notes.append(f"{no} {b['client']}: 합계 {prev_total:,} → {r['total']:,}")
+    con.commit()
+    return notes
 
 
 def move_uploaded(con: sqlite3.Connection, path: Path, outbox: Path) -> Path:

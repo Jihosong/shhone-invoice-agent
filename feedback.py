@@ -266,6 +266,9 @@ KEEP_SOURCES = ("manual", "list")  # 명세표 import가 지우지 않는 등록
 
 
 def ensure_columns(con):
+    import dbmigrate
+    dbmigrate.before_migration(con, SCHEMA, {"lines": LINES_EXTRA, "clients": CLIENTS_EXTRA,
+                                             "statements": STATEMENTS_EXTRA})   # 바뀔 게 있으면 먼저 백업
     con.executescript(SCHEMA)
     have = {r[1] for r in con.execute("PRAGMA table_info(lines)")}
     for name, typ in LINES_EXTRA.items():
@@ -414,7 +417,9 @@ def write_master(con, out_path):
 
 def link_issued(con) -> tuple[int, int]:
     """import한 AI 명세표(issued_by='AI') ↔ 우리 발행 기록 issue_file_blocks 짝짓기 → statements.intake_date·statement_no·block_id.
-    짝: 명세표 일자(statements.date) = 묶음 block_date(명세표 일자 — 발행일) · 사업자번호(숫자) · 합계(공급가액+세액).
+    경리나라 내려받기 파일에는 명세표번호 칸이 없다 → 짝: 명세표 일자(statements.date) = 묶음의 지금 거래일 · 사업자번호(숫자) ·
+    합계. '지금 거래일·합계'는 agent.py gyeongri sync 가 명세표번호로 경리나라 목록에서 다시 읽어 둔 값(gy_date·gy_total),
+    없으면 우리가 올린 값(block_date·supply+tax). 못 짝지어도 오류 아님(개수만 출력).
     같은 날 같은 거래처·같은 합계가 여럿이면 묶음 하나는 명세표 하나에만 (먼저 온 순서). 시트 행은 block_id → row_ids 로 찾는다
     (입고일로 맞추지 않음). → (연결 수, AI 명세표 수)"""
     import re as _re
@@ -427,7 +432,11 @@ def link_issued(con) -> tuple[int, int]:
         return 0, 0
     intake = "intake_date" if "intake_date" in have else "NULL"
     stno = "statement_no" if "statement_no" in have else "NULL"
-    blocks = con.execute(f"SELECT block_id, block_date, reg_no, COALESCE(supply,0)+COALESCE(tax,0), {intake}, {stno}"
+    # 명세표번호로 경리나라에서 다시 읽은 지금 거래일·합계(gy_date·gy_total — agent.py gyeongri sync)가 있으면 그걸로 맞춘다
+    # (사람이 거래일·금액을 바꾼 명세표도 연결). 없으면 우리가 올린 값.
+    gd = "COALESCE(gy_date, block_date)" if "gy_date" in have else "block_date"
+    gt = "COALESCE(gy_total, COALESCE(supply,0)+COALESCE(tax,0))" if "gy_total" in have else "COALESCE(supply,0)+COALESCE(tax,0)"
+    blocks = con.execute(f"SELECT block_id, {gd}, reg_no, {gt}, {intake}, {stno}"
                          " FROM issue_file_blocks WHERE removed_at IS NULL ORDER BY rowid").fetchall()
     digits = lambda v: _re.sub(r"\D", "", str(v or ""))  # noqa: E731
     pool: dict[tuple, list] = {}

@@ -27,6 +27,7 @@
     python agent.py gyeongri color <명세표번호…> <색>   # 메모 색 (노랑·초록·파랑·주황·빨강·하양)
     python agent.py gyeongri manager <명세표번호…> <이름>  # 공급자 담당자 (웹에 바꾸는 화면 없음 — 사유 반환)
     python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
+    python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
 import argparse
@@ -273,6 +274,13 @@ def cmd_import(args: argparse.Namespace) -> None:
         return
     if len(files) != 2:
         raise SystemExit("사용: python agent.py import <매출거래명세표목록.xls> <품목별판매현황.xls>")
+    if not getattr(args, "no_sync", False):
+        # 월말 대조 전: 우리가 올린 명세표를 번호로 경리나라에서 다시 읽어 지금 거래일·합계를 기록 (화면 없으면 건너뜀, 실패해도 계속)
+        try:
+            from gyeongri import cli as gcli
+            gcli.cmd_sync()
+        except Exception as e:  # noqa: BLE001
+            print(f"번호 확인 건너뜀: {type(e).__name__}: {e}")
     feedback.main(files[0], files[1], settings.DB_PATH)
 
 
@@ -493,6 +501,14 @@ def cmd_gyeongri_manager(args: argparse.Namespace) -> None:
     sys.exit(cli.cmd_manager(args.items[:-1], args.items[-1]))
 
 
+def cmd_gyeongri_sync(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_sync(args.days))
+
+
 def cmd_gyeongri_status(args: argparse.Namespace) -> None:
     import sys
 
@@ -515,6 +531,7 @@ def main() -> None:
     p_imp = sub.add_parser("import", help="경리나라 내려받기 DB 적재 (명세표목록 품목별판매현황 | clients 거래처목록)")
     p_imp.add_argument("files", nargs="+", metavar="FILE",
                        help="<매출거래명세표목록.xls> <품목별판매현황.xls>  또는  clients <거래처목록.xls>")
+    p_imp.add_argument("--no-sync", action="store_true", help="import 전 명세표번호 확인(gyeongri sync) 건너뜀")
     p_imp.set_defaults(func=cmd_import)
     sub.add_parser("blocks", help="현재 월 탭 묶음 목록 출력 (dry-run)").set_defaults(func=cmd_blocks)
     p_iss = sub.add_parser("issue", help="명세표발행대기 묶음 → data/outbox/YYYYMMDD_HHMM.xls (경리나라 엑셀일괄등록)")
@@ -594,6 +611,9 @@ def main() -> None:
     p_gym.add_argument("items", nargs="+")
     p_gym.set_defaults(func=cmd_gyeongri_manager)
     p_gy.add_parser("status", help="크롬·로그인·오늘 업로드 건수").set_defaults(func=cmd_gyeongri_status)
+    p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")
+    p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
+    p_gys.set_defaults(func=cmd_gyeongri_sync)
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
     args.func(args)

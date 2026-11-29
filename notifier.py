@@ -235,6 +235,8 @@ def load_creds() -> dict:
 
 
 def ensure_tables(con: sqlite3.Connection) -> None:
+    import dbmigrate
+    dbmigrate.before_migration(con, SCHEMA)   # 새 표가 생기면 먼저 백업
     con.executescript(SCHEMA)
 
 

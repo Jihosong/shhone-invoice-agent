@@ -11,6 +11,7 @@ shhone-invoice-agent/
 ├── watcher.py            # 구글시트 감시
 ├── pricer.py             # 단가 산출
 ├── notifier.py           # SMS 알림 (NCP SENS: 파일 생성·확인 필요·일일 요약·오류 — sheets.yaml notify:)
+├── dbmigrate.py          # DB 스키마 마이그레이션 전 자동 백업 (data/backups/, 30개 유지)
 ├── ops.py                # 운영: 실행 잠금·중지 요청·재시작 반복 감지·로그 회전·agent_ctl
 ├── scripts/              # run_agent.bat · agent_ctl.bat · install_task.ps1 · uninstall_task.ps1 (작업 스케줄러)
 │                         #   probe_gyeongri.py · record_steps.py (데스크톱 앱 조사 도구 — 웹 방식 전환 후 보조용)
@@ -263,6 +264,20 @@ python agent.py outbox            # 파일별 포함 묶음·상태
   맞추지 않음). 시트 학습 줄 대체(`sheet_lines.replace_by_official`)도 파일에 담긴 행은 그 묶음의 명세표 일자로 공식 줄과 맞춘다.
 - `agent.py outbox archive <파일…>`: 사람이 1단계로 이미 올린 파일 → `data/outbox/uploaded/manual_<파일>`, `issue_files.auto_status='사람 업로드'`
   (시트·상태는 안 건드림). 2026-11-29 11-26~11-27 파일 7개 정리.
+
+## 명세표번호 기준 추적 · DB 백업
+
+- 발행 뒤 경리나라를 다시 찾을 때(색 지정·월말 대조)는 항상 **명세표번호(TRANS_STAT_SEQ)** 로 찾는다 — 날짜·거래처·합계로
+  맞추지 않는다. 조회 기간은 좁은 것부터 넓혀 간다: ① 우리 기록의 명세표 일자 ② 번호 앞 8자리 = 등록일(사람이 못 바꿈)
+  ③ 등록일 92일 전 ~ max(오늘, 등록일)+31일. 사람이 거래일을 바꿔도 따라가고, 못 찾으면 '못 찾음'으로 남길 뿐 오류가 아니다.
+- `agent.py gyeongri sync [--days 62]`: 최근 올린 명세표를 번호로 찾아 지금 거래일·합계를 `issue_file_blocks.gy_date·gy_total·gy_status`
+  에 기록(바뀐 점 출력). `agent.py import`가 대조 전에 자동으로 부른다(화면 없거나 실패하면 건너뜀, `--no-sync`). 경리나라 내려받기
+  파일엔 번호 칸이 없어서 `link_issued`는 '번호로 다시 읽은 지금 거래일·합계'(없으면 올린 값)·사업자번호로 짝짓는다.
+  일일 요약의 '인쇄 대기(노랑)'만 날짜 범위(최근 31일)를 쓴다.
+- **DB 마이그레이션 자동 백업**(`dbmigrate.py`): 스키마를 바꾸는 곳(watcher·feedback·notifier·gyeongri.record·pricer)은 만들 표·더할 칸이
+  실제로 있을 때 먼저 `data/backups/agent_<YYYYmmdd_HHMMSS>_<사유>.db`(sqlite backup API)를 만든 뒤 진행. 30개 넘으면 오래된 것부터 삭제,
+  메모리·빈 DB는 제외, 한 프로세스에서 10분 안 연속 변경은 백업 한 번. `data/backups/`는 git 제외.
+  (2026-11-29: `agent_20261129_before_dates.db` = 일자 규칙 변경 전 수동 백업)
 
 ## 2단계: 경리나라 웹(크롬) 자동화
 

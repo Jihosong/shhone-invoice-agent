@@ -1473,24 +1473,35 @@ class GyeongriWeb:
         return -1
 
     def locate(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict] | StepResult:
-        """명세표번호들을 목록에 띄워 찾는다. dates={번호: 거래일}이 있으면 그 날짜로, 없으면 최근 90일로 조회.
-        → {번호: 줄 요약} (못 찾은 번호는 빠짐)."""
-        from datetime import date as _d, timedelta
+        """명세표번호(TRANS_STAT_SEQ)로 목록 줄 찾기 — 날짜·거래처·합계로 맞추지 않는다. 사람이 거래일을 바꿔도 따라가도록
+        조회 기간을 넓혀 가며(locate_ranges) 번호가 다 나올 때까지. → {번호: 줄 요약}. 못 찾은 번호는 빠질 뿐 오류 아님
+        (지워졌거나 범위 밖). 화면 조작 자체가 실패하면 StepResult."""
+        from gyeongri.statements import locate_ranges
         found: dict[str, dict] = {}
-        groups: dict[tuple, list[str]] = {}
-        today = _d.today()
-        for no in nos:
-            d = (dates or {}).get(no)
-            key = (d, d) if d else ((today - timedelta(days=90)).isoformat(), today.isoformat())
-            groups.setdefault(key, []).append(no)
-        for (a, b), group in groups.items():
+        pending = [str(n) for n in nos]
+        for a, b, group in locate_ranges(pending, dates or {}):
+            want = [n for n in group if n not in found]
+            if not want:
+                continue
             rows = self.find_statements(a, end=b)
             if isinstance(rows, StepResult):
                 return rows
             for r in rows:
-                if r["no"] in group:
+                if r["no"] in want:
                     found[r["no"]] = r
+            if all(n in found for n in pending):
+                break
+        missing = [n for n in pending if n not in found]
+        if missing:
+            logger.info("명세표번호 {}개 목록에서 못 찾음(지워졌거나 범위 밖): {}", len(missing), ", ".join(missing))
         return found
+
+    def lookup_numbers(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict | None] | StepResult:
+        """번호마다 지금 경리나라 목록 값(없으면 None)."""
+        found = self.locate(nos, dates)
+        if isinstance(found, StepResult):
+            return found
+        return {str(n): found.get(str(n)) for n in nos}
 
     # ================================================================== 색 (메모 색)
     def _open_memo(self, fr, idx: int):

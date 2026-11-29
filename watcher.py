@@ -259,6 +259,9 @@ def known_states(status_values: list[str]) -> set[str]:
 
 
 def ensure_columns(con: sqlite3.Connection) -> None:
+    import dbmigrate
+    dbmigrate.before_migration(con, SCHEMA, {"rows": EXTRA_COLUMNS, "issue_file_blocks": FILE_BLOCK_EXTRA,
+                                             "issue_files": ISSUE_FILE_EXTRA})   # 바뀔 게 있으면 먼저 백업
     con.executescript(SCHEMA)
     have = {r[1] for r in con.execute("PRAGMA table_info(rows)")}
     for name, typ in EXTRA_COLUMNS.items():
