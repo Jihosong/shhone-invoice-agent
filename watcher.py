@@ -747,6 +747,7 @@ class SheetWriter:
         self.data_start_row = data_start_row
         self.hash_columns = hash_columns
         self.label = label
+        self.quote = False  # 임가공 '견적' 탭 writer → 확인 필요 문자 없음 (notifier.status_written check=False)
         self.width = max(cols.values())
         # (anchor_id, rownum, snapshot_row, col_name, value, expect_fp)
         self.items: list[tuple] = []
@@ -811,7 +812,8 @@ class SheetWriter:
             ws.batch_update(updates, value_input_option="RAW")
             # 상태 칸을 쓴 직후 → 문자 알림 (확인 필요 상태면 10분 묶음 큐, 일일 요약용 기록)
             for row_id, status, snap_row in self.landed_status.values():
-                notifier.status_written(row_id, status, *notifier.row_label(snap_row, self.cols))
+                notifier.status_written(row_id, status, *notifier.row_label(snap_row, self.cols),
+                                        check=not self.quote)
         return len(updates)
 
 
@@ -1056,6 +1058,7 @@ class Watcher:
             human_map[bid] = (hf, ha)  # 사람처리-명세표중복확인 표시한 때 / 사람이 확인(상태 칸 비움)한 때
 
         writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label)
+        writer.quote = quote
         stamp = f"{now.month}/{now.day} {now:%H:%M}"  # 변경 표시 '[변경 11/27 14:05: …]'
         known = known_states(self.common["status_values"])
         counts = Counter()

@@ -275,7 +275,9 @@ class Pricer:
         w = snap.get("writer")
         if w is not None:
             return w, True, len(w)
-        return SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label), False, 0
+        w = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label)
+        w.quote = bool(snap.get("quote"))
+        return w, False, 0
 
     def flush_own(self, writer, shared: bool, base: int, snap: dict) -> str:
         if shared:

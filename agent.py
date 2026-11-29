@@ -25,6 +25,7 @@ import argparse
 
 
 def _file_log() -> None:
+    import sys
     from pathlib import Path
 
     from loguru import logger
@@ -33,6 +34,11 @@ def _file_log() -> None:
     log_dir = Path(__file__).parent / "logs"
     log_dir.mkdir(exist_ok=True)
     logger.add(log_dir / "agent.log", rotation="10 MB", retention=14, encoding="utf-8", enqueue=True)
+    if not sys.stderr.isatty():
+        # 작업 스케줄러(run_agent.bat → logs/run_stdout.log): 같은 내용은 agent.log에 있으니 콘솔 출력은 경고 이상만
+        # (run_stdout.log는 재시작 때만 회전 — 커지지 않게)
+        logger.remove(0)
+        logger.add(sys.stderr, level="WARNING")
 
 
 def _pipeline(dry_run: bool):
@@ -60,41 +66,103 @@ def _quote_cycle(w, p) -> None:
         w.flush_writes()
 
 
+GUARD_EXIT = 3  # 대량 재견적 가드 — run_agent.bat이 다시 띄우지 않음 (사람이 원인 확인 후 시작). 2는 이중 실행.
+
+
+class GuardStop(SystemExit):
+    """종료 코드 GUARD_EXIT + 사유 문구 (str)."""
+
+    def __init__(self, msg: str):
+        super().__init__(GUARD_EXIT)
+        self.msg = msg
+
+    def __str__(self) -> str:
+        return self.msg
+
+
 def _guarded(fn):
-    """재시작 후 대량 재견적 감지(watcher.RestartGuardError) → 종료 코드 2 (시트·DB 그대로)."""
+    """재시작 후 대량 재견적 감지(watcher.RestartGuardError) → 종료 코드 3 (시트·DB 그대로)."""
+    import sys
+
     import watcher
 
     try:
         return fn()
     except watcher.RestartGuardError as e:
-        raise SystemExit(f"중단: {e}") from None
+        print(f"중단: {e}", file=sys.stderr)
+        raise GuardStop(f"중단: {e}") from None
+
+
+def _start_checks(args: argparse.Namespace) -> None:
+    """시작 로그 + 재시작 반복(10분 안 3회 이상) 감지 → 오류 문자 1통 (data/restarts.json)."""
+    import os
+
+    from loguru import logger
+
+    import notifier
+    import ops
+
+    logger.info("에이전트 시작 (PID {}, 버전 {}){}", os.getpid(), ops.git_version(), " [dry-run]" if args.dry_run else "")
+    if args.dry_run:
+        return
+    try:
+        n = ops.record_start()
+    except OSError as e:
+        logger.warning("재시작 기록 실패: {}", e)
+        return
+    if n:
+        logger.error("재시작 반복: 10분 안에 {}회 시작", n)
+        notifier.alert(f"에이전트가 10분 안에 {n}회 재시작됨 — logs/agent.log·run_stdout.log 확인"
+                       " (반복이 멈출 때까지 추가 문자 없음)")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    """감시 루프. 치명적 예외(대량 재견적 가드 포함)로 끝나면 마지막 오류 문자를 보내고 종료 (Ctrl+C는 문자 없음)."""
+    """감시 루프. 치명적 예외(대량 재견적 가드 포함)로 끝나면 마지막 오류 문자를 보내고 종료 (Ctrl+C는 문자 없음).
+    data/agent.lock으로 이중 실행 방지 (살아 있는 PID가 쥐고 있으면 종료 코드 2). data/agent.stop(agent_ctl stop)이
+    생기면 정상 종료."""
     import notifier
+    import ops
 
     _file_log()
-    try:
-        _run_loop(args)
-    except KeyboardInterrupt:
-        notifier.tick(summary=False)
-        raise
-    except BaseException as e:
-        from loguru import logger
+    from loguru import logger
 
-        reason = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
-        if not isinstance(e, SystemExit):
-            logger.exception("run 치명적 예외로 종료")
-        if not args.dry_run:
-            notifier.fatal(reason)
-        raise
+    lock = ops.RunLock()
+    try:
+        lock.acquire()
+    except ops.AlreadyRunning as e:
+        logger.warning("{} — 이번 실행은 종료", e)
+        print(str(e))
+        raise SystemExit(2) from None
+    try:
+        ops.clear_stop()
+        _start_checks(args)
+        try:
+            _run_loop(args)
+        except KeyboardInterrupt:
+            notifier.tick(summary=False)
+            raise
+        except BaseException as e:
+            reason = str(e) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+            if not isinstance(e, SystemExit):
+                logger.exception("run 치명적 예외로 종료")
+            if not args.dry_run:
+                if ops.storm_alerted():
+                    logger.warning("재시작 반복 중 — 종료 문자 생략: {}", reason)
+                else:
+                    notifier.fatal(reason)
+            raise
+    finally:
+        lock.release()
+        ops.clear_stop()
 
 
 def _run_loop(args: argparse.Namespace) -> None:
     import time
 
+    from loguru import logger
+
     import notifier
+    import ops
 
     cfg, w, p, iss = _pipeline(args.dry_run)
     interval = int(cfg["common"].get("poll_interval_sec", 15))
@@ -111,10 +179,13 @@ def _run_loop(args: argparse.Namespace) -> None:
         if due:
             last_bundle = started
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
-        notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·근무 외 이월·평일 일일 요약
+        notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약
         if args.once and cycles >= 2:  # 첫 바퀴는 보호 모드라 --once는 보호 바퀴 + 평소 한 바퀴
             return
-        time.sleep(max(0.0, interval - (time.monotonic() - started)))
+        if ops.wait_or_stop(interval - (time.monotonic() - started)):  # agent_ctl stop → 정상 종료
+            logger.info("중지 요청(data/agent.stop) → 정상 종료")
+            notifier.tick(summary=False)
+            return
 
 
 def cmd_issue(args: argparse.Namespace) -> None:

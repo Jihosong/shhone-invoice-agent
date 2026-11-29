@@ -11,6 +11,8 @@ shhone-invoice-agent/
 ├── watcher.py            # 구글시트 감시
 ├── pricer.py             # 단가 산출
 ├── notifier.py           # SMS 알림 (NCP SENS: 파일 생성·확인 필요·일일 요약·오류 — sheets.yaml notify:)
+├── ops.py                # 운영: 실행 잠금·중지 요청·재시작 반복 감지·로그 회전·agent_ctl
+├── scripts/              # run_agent.bat · agent_ctl.bat · install_task.ps1 · uninstall_task.ps1 (작업 스케줄러)
 ├── feedback.py           # 경리나라 내려받기 → SQLite 적재
 ├── issuer/
 │   ├── excel_upload.py   # 엑셀 업로드
@@ -41,7 +43,7 @@ python agent.py run
 원문 문자열만 — 열 번호·파서와 무관)이 DB와 같은 행은 어떤 경우에도 상태·단가·산출근거를 바꾸지 않는다(pricer·발행기도
 건너뜀, 다음 바퀴부터 평소대로). 꺼져 있는 동안 상태 칸이 DB와 달라진 행은 WARNING으로 목록만 남긴다.
 첫 바퀴에 견적 가진 행 중 다시 견적 단계(입력중/확정 → 재견적·AI 재호출)로 갈 행이 20%(`common.restart_requote_guard`)를
-넘고 3행 이상이면 ERROR `재시작 후 대량 재견적 감지` + 행 목록 + 중단(DB 되돌림, 시트 쓰기·AI 없음, 종료 코드 2).
+넘고 3행 이상이면 ERROR `재시작 후 대량 재견적 감지` + 행 목록 + 중단(DB 되돌림, 시트 쓰기·AI 없음, 종료 코드 3 — `run_agent.bat`도 다시 띄우지 않음).
 열 설정·시트 되돌리기·상태 칸 일괄 수정 같은 원인을 확인한 뒤 다시 켠다. `agent.py issue`·`run --once`는 보호 바퀴 + 평소 한 바퀴.
 
 ### 감시 탭 (시트마다 하나)
@@ -94,6 +96,42 @@ python agent.py run
 - 백테스트(`backtest.py build`)는 2행 헤더 이름으로 열을 찾으므로 옛 탭(T·U 있음)과 새 탭 모두 그대로 읽는다.
   S열 헤더는 탭마다 `호닝 전 매니저 노트` / `물품 세부 정보` / `Informasi Bagian` 중 하나로 찾는다.
   T·U(호닝 후 치수·노트)는 더 이상 읽지 않는다 — 견적 입력·`watch_vals`·AI 프롬프트 모두 D·E·F·H·S.
+
+## 운영 (NUC 자동 시작 — Windows 작업 스케줄러)
+
+NUC가 켜지고 ss243으로 로그인되면 VS Code 없이 `agent.py run`이 돌고, 죽으면 다시 뜬다.
+
+| 파일 | 하는 일 |
+|---|---|
+| `scripts\install_task.ps1` | 작업 `ShhoneInvoiceAgent` 등록: 로그온 30초 뒤 `run_agent.bat`, 실패 시 1분 후 재시작(999회), 배터리 무관, 중복 실행 안 함, 시간 제한 없음, 로그온했을 때만(창 보임) |
+| `scripts\uninstall_task.ps1` | 에이전트 중지 + 작업 삭제 |
+| `scripts\run_agent.bat` | 저장소로 cd → `.venv` 활성화 → `python agent.py run` (출력은 `logs\run_stdout.log`에 덧붙임, 10MB 넘으면 `.1`로). 비정상 종료면 60초 뒤 다시 실행. 종료 코드 0(중지 요청)·2(이미 실행 중)·3(대량 재견적 가드)이면 끝냄 |
+| `scripts\agent_ctl.bat start/stop/restart/status` | 시작(`schtasks /Run`) / 중지 / 재시작 / 상태(잠금 PID 생존·작업 상태·`logs\agent.log` 마지막 줄·오늘 outbox 파일 수) |
+
+- **이중 실행 방지**: `agent.py run`은 시작할 때 `data\agent.lock`에 PID를 쓴다. 살아 있는 PID가 쥐고 있으면
+  `이미 실행 중(PID n)` + 종료 코드 2. 죽은 PID의 잠금은 덮어씀(PID가 재사용돼도 프로세스 생성 시각으로 구분). 정상 종료·Ctrl+C면 지움.
+- **중지**: `agent_ctl stop` → `data\agent.stop` 생성 → 루프가 0.5초 안에 알아채고 정상 종료(다른 콘솔의 프로세스에는
+  CTRL_BREAK를 보낼 수 없어서 파일로 신호) → 5초 안에 안 끝나면 `schtasks /End` + 강제 종료(`taskkill /F`).
+  `schtasks /End`는 항상 같이 불러서 다시 뜨지 않게 함.
+- **시작 로그·재시작 반복**: 시작마다 `에이전트 시작 (PID n, 버전 abc1234)`. 10분 안에 3회 이상 시작되면 오류 문자 1통
+  (`data\restarts.json`). 반복이 멈출 때까지 추가 문자는 없고, 그동안 '에이전트 종료' 문자도 생략.
+- 창은 보이지만 출력이 `run_stdout.log`로 가서 거의 비어 있다. 콘솔 출력은 경고 이상만(자세한 건 `logs\agent.log`).
+- 작업 스케줄러의 "실패 시 재시작"은 실행된 프로그램의 종료 코드로는 동작하지 않아서, 비정상 종료 재시작은 `run_agent.bat`이 직접 한다.
+
+### 처음 등록 (한 번)
+```bat
+powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1
+scripts\agent_ctl.bat start
+scripts\agent_ctl.bat status
+```
+일반 PowerShell에서 실행한다(관리자 아님 — 그래야 ss243이 `agent_ctl`로 작업을 시작·중지할 수 있음).
+`액세스가 거부되었습니다`가 나올 때만 관리자 PowerShell에서 다시 실행.
+
+### 코드 수정 후 반영
+- `git pull` 또는 Claude Code 작업 완료 → `scripts\agent_ctl.bat restart`
+- **Claude Code로 개발할 때는 먼저 `scripts\agent_ctl.bat stop`, 끝나면 `scripts\agent_ctl.bat start`.**
+  (돌고 있는 에이전트와 개발 중 `agent.py run`이 겹치면 두 번째는 잠금 때문에 종료 코드 2로 끝난다.)
+- `config\sheets.yaml`에서 "재시작해야 반영" 항목을 고쳤을 때도 `restart`.
 
 ## 레이덱스 유사품 필터 (한 회사 전용)
 

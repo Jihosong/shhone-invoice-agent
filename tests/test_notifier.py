@@ -268,20 +268,89 @@ def test_quiet_hours_carry_over_one_message(tmp_path):
     assert len(post.calls) == 2
 
 
-def test_weekend_and_holiday_held(tmp_path):
-    sat = datetime(2026, 12, 5, 10, 0)
-    n, con, clock, post = make(tmp_path, now=sat, holidays=["2026-12-07", date(2026, 12, 8)])
+def test_weekend_sends_like_weekday(tmp_path):
+    sat = datetime(2026, 12, 5, 10, 0)   # 토요일 — 평일과 똑같이 보냄
+    n, con, clock, post = make(tmp_path, now=sat)
+    n.file_created("20261205_1000.xls", [St("가", 1000, 100)])
+    assert len(post.calls) == 1 and "20261205_1000.xls" in post.bodies[0]
+    n.status_written("r1", "견적확인필요", "가")
+    clock.add(minutes=10)
+    n.tick()
+    assert post.bodies[1] == "[삼화AI] 확인 1건: 견적확인필요 1(가) — 시트 상태 칸 확인"
+    clock.t = datetime(2026, 12, 6, 6, 0)  # 일요일 조용 시간은 여전히 이월
+    n.status_written("r2", "보류-미등록", "나")
+    n.tick()
+    assert len(post.calls) == 2
+    clock.t = datetime(2026, 12, 6, 7, 30)
+    n.tick()
+    assert post.bodies[2] == "[삼화AI] 근무 외 시간 알림 / 확인 1건: 보류-미등록 1(나) — 시트 상태 칸 확인"
+
+
+def test_holiday_listed_held(tmp_path):
+    """holidays는 기본 빈 목록. 날짜를 넣은 날만 그날 하루 이월."""
+    n, con, clock, post = make(tmp_path, now=datetime(2026, 12, 7, 10, 0), holidays=[date(2026, 12, 7)])
     n.status_written("r1", "견적확인필요", "가")
     clock.add(hours=3)
     n.tick()
-    clock.t = datetime(2026, 12, 7, 9, 0)   # 월요일이지만 공휴일
-    n.tick()
-    clock.t = datetime(2026, 12, 8, 9, 0)   # yaml 날짜형도 공휴일
-    n.tick()
     assert post.calls == []
-    clock.t = datetime(2026, 12, 9, 7, 31)
+    clock.t = datetime(2026, 12, 8, 7, 31)
     n.tick()
     assert post.bodies == ["[삼화AI] 근무 외 시간 알림 / 확인 1건: 견적확인필요 1(가) — 시트 상태 칸 확인"]
+
+
+def test_default_holidays_empty():
+    assert notifier.DEFAULTS["holidays"] == []
+    import watcher
+    assert (watcher.load_config().get("notify") or {}).get("holidays") in ([], None)
+
+
+def test_quote_tab_rows_not_alerted(tmp_path):
+    """견적 탭(check=False) 행은 확인 필요 문자 없음 — 일일 요약용 기록만. 당월 탭만 알림."""
+    n, con, clock, post = make(tmp_path)
+    n.status_written("q1", "견적확인필요", "가", check=False)
+    n.status_written("r1", "견적확인필요", "나")
+    clock.add(minutes=10)
+    n.tick()
+    assert post.bodies == ["[삼화AI] 확인 1건: 견적확인필요 1(나) — 시트 상태 칸 확인"]
+    assert ("q1", "견적확인필요") in con.execute("SELECT row_id, status FROM status_events").fetchall()
+
+
+def test_quote_tab_sheetwriter_skips_check(tmp_path):
+    n, con, clock, post = make(tmp_path)
+    cols = {"client": 1, "spec_qty": 2, "status": 3, "row_id": 4}
+
+    class WS:
+        rows = [["hdr"], ["선기산업", "Ø160", "", "aaaaaaaa"]]
+
+        def get_all_values(self):
+            return self.rows
+
+        def batch_update(self, updates, value_input_option=None):
+            pass
+
+    notifier._inst = n
+    try:
+        w = SheetWriter(cols, 2, ["client", "spec_qty"], "t")
+        w.quote = True
+        w.add(2, "status", "견적확인필요", WS.rows[1], row_id="aaaaaaaa")
+        assert w.flush(WS()) == 1
+    finally:
+        notifier.reset()
+    clock.add(minutes=10)
+    n.tick()
+    assert post.calls == []
+
+
+def test_notify_test_ignores_quiet_and_limit(tmp_path):
+    n, con, clock, post = make(tmp_path, now=datetime(2026, 12, 5, 23, 0), daily_limit=1)
+    n.file_created("a.xls", [St("가", 1, 0)])          # 조용 시간 → 큐
+    clock.t = datetime(2026, 12, 6, 9, 0)
+    n.tick()                                            # 한도 1통 사용
+    n.file_created("b.xls", [St("가", 1, 0)])          # 한도 초과
+    assert len(post.calls) == 1
+    clock.t = datetime(2026, 12, 6, 23, 0)
+    assert n.send("test", "시험") is True              # 조용 시간·한도 무관 즉시
+    assert len(post.calls) == 2
 
 
 def test_queue_survives_restart(tmp_path):
@@ -335,7 +404,7 @@ def test_summary_stats_from_db_and_logs(tmp_path):
                            " / 미처리 확인 3건(견적확인필요 2·보류-미등록 1) / AI 2회 $0.16 / 오류 1·경고 1")
 
 
-def test_daily_summary_once_per_weekday(tmp_path):
+def test_daily_summary_once_per_day(tmp_path):
     n, con, clock, post = make(tmp_path, now=datetime(2026, 11, 30, 17, 29))
     n.tick()
     assert post.calls == []
@@ -349,10 +418,10 @@ def test_daily_summary_once_per_weekday(tmp_path):
                            log_dir=tmp_path)
     n2.tick()
     assert post2.calls == []
-    # 토요일엔 없음
+    # 토요일에도 보냄 (주말 구분 없음)
     n2.now = Clock(datetime(2026, 12, 5, 18, 0))
     n2.tick()
-    assert post2.calls == []
+    assert len(post2.calls) == 1 and post2.bodies[0].startswith("[삼화AI] 12/5 요약")
 
 
 def test_summary_time_configurable(tmp_path):

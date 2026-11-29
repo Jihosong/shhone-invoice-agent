@@ -3,14 +3,16 @@
 알림 4종 (config/sheets.yaml notify: 에서 켜고 끔·시각):
   1. 파일 생성 (즉시)      issuer/outbox.py가 outbox에 .xls를 만든 직후 → file_created()
   2. 확인 필요 (묶음)      SheetWriter가 시트 상태 칸에 CHECK_STATUSES 중 하나를 쓴 직후 → status_written()
+                          당월 탭만 — 임가공 '견적' 탭 행은 사람이 직접 쓰고 결과를 바로 보므로 알리지 않음(check=False).
                           큐에 쌓고, 가장 오래된 건이 check_batch_min(10분) 지나면 한 통으로. 같은 행·같은 상태는
                           한 번만 (DB notified). 다른 상태로 바뀌면 기록을 지워 다시 들어오면 다시 알림.
                           보내기 전 이미 다른 상태로 바뀐 행은 뺌.
-  3. 일일 요약             평일 summary_time(17:30) 넘은 첫 tick() 한 번 (DB notify_daily — 재시작해도 한 번)
+  3. 일일 요약             매일(주말 포함) summary_time(17:30) 넘은 첫 tick() 한 번 (DB notify_daily — 재시작해도 한 번)
   4. 오류 (즉시)           당월 탭 중복·없음, 대량 재견적 가드, 시트 읽기 3회 연속 실패, 치명적 예외로 run 종료 → error()/fatal()
 
-제한: 1·2번은 하루 daily_limit(30)통까지 (3·4번·test는 제외). 조용 시간(quiet_start~quiet_end, 기본 19:00~07:30)과
-주말·holidays에는 1·2번을 큐에 두었다가 다음 근무 시작 뒤 첫 tick()에 한 통으로. 4번은 항상 즉시.
+제한: 1·2번은 하루 daily_limit(30)통까지 (3·4번·test는 제외). 조용 시간(quiet_start~quiet_end, 기본 19:00~07:30)에는
+1·2번을 큐에 두었다가 quiet_end 뒤 첫 tick()에 한 통으로. 주말도 평일과 똑같이 보냄. holidays(기본 빈 목록)에 날짜를
+넣은 날만 그날 하루 1·2번을 모아 두고 요약을 건너뜀. 4번은 항상 즉시. notify test는 한도·조용 시간과 무관하게 즉시.
 
 설정(.env): NCP_ACCESS_KEY, NCP_SECRET_KEY, NCP_SERVICE_ID, SMS_FROM, SMS_TO(쉼표로 여러 명).
 하나라도 없으면 보내지 않고 로그 '[SMS-미설정] 본문'만. 전송 실패는 경고 로그만 — 에이전트를 멈추지 않는다.
@@ -154,7 +156,7 @@ def check_message(items: list[tuple[str, str]]) -> str:
 
 
 def combined_message(files: list[str], checks: list[tuple[str, str]]) -> str:
-    """조용 시간·휴일에 모인 1·2번 → 근무 시작 뒤 한 통."""
+    """조용 시간(·holidays)에 모인 1·2번 → quiet_end 뒤 한 통."""
     out = [f"{PREFIX} 근무 외 시간 알림"]
     if files:
         out.append(f"명세표 파일 {len(files)}개: " + ", ".join(files) + " → 업로드·인쇄 후 작성자 AI")
@@ -233,10 +235,11 @@ class Notifier:
         return bool(self.opts.get("enabled", True)) and bool(self.opts.get(key, True))
 
     def workday(self, d: date) -> bool:
-        return d.weekday() < 5 and d not in self.holidays
+        """주말 구분 없음 — holidays에 적은 날만 쉬는 날."""
+        return d not in self.holidays
 
     def off_hours(self, dt: datetime) -> bool:
-        """조용 시간 또는 주말·공휴일 → 1·2번은 모아 둠."""
+        """조용 시간(또는 holidays에 적은 날) → 1·2번은 모아 둠."""
         if not self.workday(dt.date()):
             return True
         t, qs, qe = dt.time(), self.quiet_start, self.quiet_end
@@ -334,12 +337,16 @@ class Notifier:
         self.tick(summary=False)
 
     # ------------------------------------------------------------ 2. 확인 필요
-    def status_written(self, row_id: str, status: str, client: str = "", detail: str = "") -> None:
-        """시트 상태 칸에 status를 쓴 직후. client/detail은 시트 행에서 (표시용: '선기산업 Ø160')."""
+    def status_written(self, row_id: str, status: str, client: str = "", detail: str = "",
+                       check: bool = True) -> None:
+        """시트 상태 칸에 status를 쓴 직후. client/detail은 시트 행에서 (표시용: '선기산업 Ø160').
+        check=False(임가공 '견적' 탭)면 일일 요약용 기록만 — 2번 확인 필요 알림 없음."""
         if self.con is None or not row_id:
             return
         at = self.now().isoformat(timespec="seconds")
         self.con.execute("INSERT INTO status_events(at, row_id, status) VALUES(?,?,?)", (at, row_id, status))
+        if not check:
+            return
         if status not in CHECK_STATUSES:
             self.con.execute("DELETE FROM notified WHERE row_id=?", (row_id,))
             return
@@ -557,10 +564,10 @@ def file_created(name: str, statements) -> None:
             logger.warning("파일 생성 알림 실패: {}", e)
 
 
-def status_written(row_id: str, status: str, client: str = "", detail: str = "") -> None:
+def status_written(row_id: str, status: str, client: str = "", detail: str = "", check: bool = True) -> None:
     if _inst is not None:
         try:
-            _inst.status_written(row_id, status, client, detail)
+            _inst.status_written(row_id, status, client, detail, check)
         except Exception as e:  # noqa: BLE001
             logger.warning("상태 알림 기록 실패: {}", e)
 
@@ -570,22 +577,42 @@ def tick(summary: bool = True) -> None:
         _inst.tick(summary)
 
 
+def _standalone(cfg: dict | None) -> Notifier:
+    """setup 전(시작 직후·치명적 종료)에 쓸 임시 Notifier — DB가 안 열려도 문자는 보냄."""
+    con = None
+    try:
+        from config.settings import settings
+
+        con = sqlite3.connect(settings.DB_PATH, timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+    if cfg is None:
+        try:
+            import watcher
+
+            cfg = watcher.load_config()
+        except Exception:  # noqa: BLE001
+            cfg = {}
+    return Notifier(cfg, con)
+
+
 def fatal(reason: str, cfg: dict | None = None) -> None:
     """치명적 예외로 run 종료 — 마지막 문자를 보내고 끝냄. setup 전이면 임시로 만들어서라도 보냄."""
-    inst = _inst
     try:
-        if inst is None:
-            con = None
-            try:
-                from config.settings import settings
-
-                con = sqlite3.connect(settings.DB_PATH, timeout=10)
-            except Exception:  # noqa: BLE001
-                pass
-            inst = Notifier(cfg, con)
-        inst.fatal(reason[:300])
+        (_inst or _standalone(cfg)).fatal(reason[:300])
     except Exception as e:  # noqa: BLE001
         logger.warning("종료 문자 실패: {}", e)
+
+
+def alert(msg: str, cfg: dict | None = None) -> None:
+    """4번 오류 문자 즉시 1통 + 저장 (setup 전에도 — 재시작 반복 감지용)."""
+    sent.append(msg)
+    try:
+        inst = _inst or _standalone(cfg)
+        inst.error(msg)
+        inst.save()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("오류 문자 실패: {}", e)
 
 
 def row_label(row: list[str], cols: dict) -> tuple[str, str]:

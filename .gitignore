@@ -13,3 +13,6 @@ logs/
 data/outbox/*
 !data/outbox/.gitkeep
 data/backtest/
+data/agent.lock
+data/agent.stop
+data/restarts.json
