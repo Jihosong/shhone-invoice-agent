@@ -143,7 +143,10 @@ EXTRA_COLUMNS = {"work_end_state": "TEXT", "shipped_state": "TEXT", "work_end_fl
                  # 발행 트리거 칸 이름(work_end_state가 어느 칸 값인지) / 명세표발행대기가 된 때·그 전 상태
                  # (파일 담기 유예·유예 중 변경 규칙) / 발행후수정-확인 전 상태·변경 설명
                  "trigger_col": "TEXT", "pending_at": "TEXT", "pre_pending": "TEXT", "pre_edit": "TEXT",
-                 "post_edit_note": "TEXT"}
+                 "post_edit_note": "TEXT",
+                 # 1 = DB에 새로 부여했지만 시트 행ID 칸에 아직 못 씀 (쓰기 실패·보류). 다음 바퀴에 같은 내용(지문)의
+                 # ID 없는 행이 있으면 그 ID를 다시 씀 → 같은 행이 새 행으로 안 보임. 끝내 안 나타나면 '삭제됨' 대신 DB에서 지움.
+                 "id_unwritten": "INTEGER"}
 TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료"}
 
 # ---------------------------------------------------------------- 견적완료 이후 변경 (임가공)
@@ -791,6 +794,7 @@ class SheetWriter:
         # (anchor_id, rownum, snapshot_row, col_name, value, expect_fp)
         self.items: list[tuple] = []
         self.new_ids: set[str] = set()  # 이번 바퀴에 새로 부여해 아직 시트에 없는 row_id
+        self.unwritten_ids: set[str] = set()  # flush 뒤: 새로 부여했는데 시트에 못 쓴 row_id (실패·보류)
 
     def __len__(self) -> int:
         return len(self.items)
@@ -820,6 +824,7 @@ class SheetWriter:
         updates: dict[tuple[int, str], dict] = {}  # (행, 열) → 쓰기. 같은 칸을 여러 번 add하면 마지막 값만
         self.landed_status: dict[int, tuple[str, str, list[str]]] = {}  # 행 → (row_id, 상태, 읽을 때 행) — 알림용
         dropped = 0
+        self.landed_ids: set[str] = set()   # 이번 쓰기에 들어간 새 row_id
         for row_id, rownum, snap_row, name, value, expect_fp in self.items:
             if row_id and row_id not in self.new_ids:
                 target = where.get(row_id)
@@ -840,6 +845,8 @@ class SheetWriter:
             updates[(target, name)] = {"range": rowcol_to_a1(target, self.cols[name]), "values": [[value]]}
             if name == "status" and row_id:
                 self.landed_status[target] = (row_id, str(value), snap_row)
+            if name == "row_id":
+                self.landed_ids.add(str(value))
         return list(updates.values()), dropped
 
     def flush(self, ws, dry_run: bool = False) -> int:
@@ -847,6 +854,7 @@ class SheetWriter:
         self.last_updates = []
         if not self.items or dry_run:
             return 0
+        self.unwritten_ids = set(self.new_ids)   # 다시 읽기·쓰기가 실패하면 전부 못 쓴 것
         updates, _ = self.resolve(ws.get_all_values())
         self.last_updates = updates   # 실제 쓴 셀 [{range, values}] — 보고용 (gyeongri 업로드 기록)
         if updates:
@@ -859,10 +867,13 @@ class SheetWriter:
                 sheet_write_failed(label, e)
                 raise
             _protect_alerted.discard(label)
+            self.unwritten_ids = self.new_ids - self.landed_ids
             # 상태 칸을 쓴 직후 → 문자 알림 (확인 필요 상태면 10분 묶음 큐, 일일 요약용 기록)
             for row_id, status, snap_row in self.landed_status.values():
                 notifier.status_written(row_id, status, *notifier.row_label(snap_row, self.cols),
                                         check=not self.quote)
+        else:
+            self.unwritten_ids = set(self.new_ids)   # 전부 보류됨
         return len(updates)
 
 
@@ -1141,7 +1152,8 @@ class Watcher:
                     why = ("중복" if row_id in seen_ids else "견적 탭 행ID (복사된 행)" if row_id in reserved_ids
                            else "형식 아님")
                     logger.warning("sheet={} row={} row_id={!r} {} → 새로 부여", label, rownum, row_id, why)
-                row_id = uuid.uuid4().hex[:8]
+                row_id = self.reuse_unwritten_id(key, ws.title, row, cols, scfg["hash_columns"],
+                                                 seen_ids | set(reserved_ids)) or uuid.uuid4().hex[:8]
                 writer.mark_new_id(row_id)
                 writer.add(rownum, "row_id", row_id, row, row_id=row_id)
             seen_ids.add(row_id)
@@ -1580,7 +1592,12 @@ class Watcher:
 
         self._first_done.add(snap_key)
         deferred = getattr(self, "defer_flush", False)
-        written = 0 if deferred else writer.flush(ws, self.dry_run)
+        written = 0
+        if not deferred:
+            try:
+                written = writer.flush(ws, self.dry_run)
+            finally:
+                self.record_unwritten_ids(writer, label)
 
         extra = [f"{k}={v}" for k, v in counts.items()
                  if k not in ("rows", "묶음", "메모", ST_TYPING, ST_CONFIRMED, "제외", "사람처리")]
@@ -1673,6 +1690,7 @@ class Watcher:
             try:
                 written = writer.flush(snap["ws"], self.dry_run)
             except Exception as e:
+                self.record_unwritten_ids(writer, snap.get("label", key))
                 # 이 묶음(이번 바퀴 쓰기)은 버림 — writer는 위에서 이미 꺼냈고 잠금·열린 트랜잭션 없음 (DB는 watcher·pricer가
                 # 이미 commit). 다음 바퀴에 watcher·pricer가 시트를 다시 읽고 판단해 다시 씀.
                 if is_protected_error(e):   # ERROR·문자는 SheetWriter.flush(sheet_write_failed)가 남김
@@ -1680,6 +1698,7 @@ class Watcher:
                 else:
                     logger.exception("sheet={} 쓰기 실패 — {}건 버림, 다음 바퀴에 다시", snap.get("label", key), len(writer))
                 continue
+            self.record_unwritten_ids(writer, snap.get("label", key))
             total += written
             if len(writer) and not self.dry_run:
                 logger.info("sheet={} 쓰기={}{}", snap.get("label", key), written,
@@ -1710,6 +1729,47 @@ class Watcher:
             return f"다른 줄 {trig_label} 대기"
         return None
 
+    def record_unwritten_ids(self, writer: "SheetWriter", label: str = "") -> None:
+        """flush 뒤: 새 row_id 중 시트에 못 쓴 것은 rows.id_unwritten=1, 들어간 것은 표시 지움 → commit
+        (watcher·pricer는 이미 commit — 이 표시만 따로 확정해야 재시작 뒤에도 같은 행에 같은 ID를 다시 씀)."""
+        if self.dry_run or not writer.new_ids:
+            return
+        bad = sorted(writer.unwritten_ids)
+        good = sorted(writer.new_ids - writer.unwritten_ids)
+        try:
+            if bad:
+                self.con.executemany("UPDATE rows SET id_unwritten=1 WHERE row_id=?", [(r,) for r in bad])
+            if good:
+                self.con.executemany("UPDATE rows SET id_unwritten=NULL WHERE row_id=? AND id_unwritten IS NOT NULL",
+                                     [(r,) for r in good])
+            self.con.commit()
+        except sqlite3.Error as e:
+            logger.warning("sheet={} 행ID 미기록 표시 실패: {}", label, e)
+            return
+        if bad:
+            logger.warning("sheet={} 새 행ID {}개를 시트에 못 씀 ({}) → 다음 바퀴에 같은 행에 같은 ID로 다시 씀",
+                           label, len(bad), ", ".join(bad[:10]))
+
+    def reuse_unwritten_id(self, key: str, tab: str, row: list[str], cols: dict, hash_columns, taken) -> str | None:
+        """ID 없는 행: 지난 바퀴에 부여했지만 시트에 못 쓴 ID 중 내용(지문)이 같은 것 → 그 ID (없으면 None)."""
+        fp = fingerprint([row[cols[c] - 1].strip() if cols[c] - 1 < len(row) else "" for c in hash_columns])
+        for (rid,) in self.con.execute(
+                "SELECT row_id FROM rows WHERE sheet=? AND tab=? AND id_unwritten=1 AND fingerprint=?"
+                " AND COALESCE(status, '') != ? ORDER BY first_seen, row_id", (key, tab, fp, ST_DELETED)):
+            if rid not in taken:
+                logger.info("sheet={} tab={} 시트에 못 썼던 행ID {} 다시 씀 (같은 내용 — 새 행 아님)", key, tab, rid)
+                return rid
+        return None
+
+    def forget_unwritten(self, row_ids: list[str]) -> None:
+        """시트에 한 번도 못 쓴 ID → DB에서 지움 (rows·job_quotes·알림 기록)."""
+        args = [(r,) for r in row_ids]
+        for table in ("rows", "job_quotes", "notified", "status_events"):
+            try:
+                self.con.executemany(f"DELETE FROM {table} WHERE row_id=?", args)
+            except sqlite3.OperationalError:   # 그 표가 없는 DB
+                pass
+
     def mark_deleted(self, key, label, tab, values, cols, data_start_row, seen_ids, gid=None) -> None:
         """이 탭에서 row_id가 더 이상 보이지 않는 행 → DB status '삭제됨' (이후 처리 안 함).
         메모 행으로 바뀌었어도 V열에 row_id가 남아 있으면 삭제가 아님. 다시 나타나면 process_sheet가 복원.
@@ -1720,10 +1780,16 @@ class Watcher:
             rid = (row[id_col] if id_col < len(row) else "").strip()
             if ROW_ID_RE.match(rid):
                 present.add(rid)
-        gone = [rid for (rid,) in self.con.execute(
-            "SELECT row_id FROM rows WHERE sheet=? AND tab=? AND COALESCE(status, '') != ?"
+        found = [(rid, unw) for rid, unw in self.con.execute(
+            "SELECT row_id, id_unwritten FROM rows WHERE sheet=? AND tab=? AND COALESCE(status, '') != ?"
             " AND (tab_gid IS NULL OR tab_gid = ?)",
             (key, tab, ST_DELETED, gid)) if rid not in present]
+        never = [rid for rid, unw in found if unw]   # 시트에 한 번도 못 쓴 ID (내용이 바뀌었거나 행이 지워짐)
+        gone = [rid for rid, unw in found if not unw]
+        if never:
+            self.forget_unwritten(never)
+            logger.info("sheet={} tab={} 시트에 못 썼던 행ID {}개 → DB에서 지움 (되돌림, 삭제됨 아님): {}", label, tab,
+                        len(never), ", ".join(never[:10]))
         if not gone:
             return
         self.con.executemany("UPDATE rows SET status=?, deleted_at=? WHERE row_id=?",
