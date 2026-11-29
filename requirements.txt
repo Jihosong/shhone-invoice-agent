@@ -15,6 +15,7 @@ pyperclip
 pywinauto
 pywin32
 pynput
+playwright
 pillow
 loguru
 requests

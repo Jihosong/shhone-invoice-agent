@@ -216,3 +216,22 @@ sheets:
     issue_trigger: work_end
     bundle_grace_min: 0           # 호닝파이프는 담기 유예 없음
     price_table: data/price_table.xlsx
+
+# 경리나라 웹(크롬) 자동화 — gyeongri/web.py · agent.py gyeongri check
+gyeongri:
+  login_url: https://ai.serp.co.kr/wserp_0002_01.act
+  main_url: https://ai.serp.co.kr/wserp_0001_01.act   # 이 주소가 보이면 로그인된 상태
+  profile_dir: data/chrome-profile   # 전용 크롬 프로필 (사람이 쓰는 프로필과 별개, git 제외)
+  cdp_port: 9333                     # 크롬 원격 디버깅 포트 (127.0.0.1만)
+  chrome_path: ""                    # 비우면 Program Files 기본 위치
+  menu:                              # 메뉴 글자 경로 (공백 무시, 위에서부터 시도). '글자@CSS' = 그 CSS 안에서만 찾기
+    excel_upload:
+      - [거래처, 매출거래명세표, 거래명세표 등록, 엑셀일괄등록]
+    statement_list:
+      - [거래처, 매출거래명세표]
+  print:                             # 목록 오른쪽 ☰(기능버튼 이미지) → 인쇄 → 거래명세표 인쇄 → 전체/공급자/공급받는자
+    path:
+      - [기능버튼, 인쇄, 거래명세표 인쇄, "전체@#layer_print_1"]
+    row_checkbox: "tr#dataOneRow input[type=checkbox]"
+  list:
+    row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON (COLOR_NM 색 · SELR_CHRG_NM 공급자 담당자 …)

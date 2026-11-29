@@ -13,8 +13,11 @@ shhone-invoice-agent/
 ├── notifier.py           # SMS 알림 (NCP SENS: 파일 생성·확인 필요·일일 요약·오류 — sheets.yaml notify:)
 ├── ops.py                # 운영: 실행 잠금·중지 요청·재시작 반복 감지·로그 회전·agent_ctl
 ├── scripts/              # run_agent.bat · agent_ctl.bat · install_task.ps1 · uninstall_task.ps1 (작업 스케줄러)
-│                         #   probe_gyeongri.py · record_steps.py (2단계 조사 도구 — 단독 실행)
+│                         #   probe_gyeongri.py · record_steps.py (데스크톱 앱 조사 도구 — 웹 방식 전환 후 보조용)
 ├── feedback.py           # 경리나라 내려받기 → SQLite 적재
+├── gyeongri/
+│   ├── web.py            # 경리나라 웹(크롬) 자동화 기반: 열기·로그인·팝업·메뉴 이동·dump·인쇄 반응 확인
+│   └── check.py          # agent.py gyeongri check (타당성 확인)
 ├── issuer/
 │   ├── excel_upload.py   # 엑셀 업로드
 │   ├── actions.py        # 화면 조작
@@ -218,7 +221,48 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 끝의 `(AI)`로 월간 import(`feedback.py`)가 명세표 목록의 공통메모 열을 보고 AI 발행 건을 `statements.issued_by='AI'`로 표시한다
 (열이 없으면 건너뛰고 로그만). 묶음 추적은 DB(`issue_file_blocks`)로 한다.
 
-## 2단계 준비: 경리나라 창 조사·동작 기록 (단독 실행 도구)
+## 2단계: 경리나라 웹(크롬) 자동화
+
+2단계는 데스크톱 앱 대신 **크롬 웹 버전**(https://ai.serp.co.kr, 아이디/비밀번호 로그인 — 공동인증서 없음, 기능·레이아웃은
+데스크톱 앱과 같음)을 playwright로 자동화한다. 설정은 `config/sheets.yaml` `gyeongri:`, 계정은 `.env` `GYEONGRI_ID`/`GYEONGRI_PW`
+(비번은 로그·스크린샷 파일명·dump 어디에도 남기지 않는다 — dump는 입력칸 값을 읽지 않음).
+
+```bash
+python agent.py gyeongri check    # 데스크톱 세션에서 (SSH면 일회성 예약 작업 /IT 로)
+```
+
+- **크롬**: NUC에 설치된 크롬을 전용 프로필 `data/chrome-profile`(git 제외)로 `--remote-debugging-port=9333`(127.0.0.1) 띄우고
+  playwright가 CDP로 붙는다(`gyeongri.cdp_port`). 사람이 쓰는 크롬 프로필은 건드리지 않는다. 파이썬이 끝나도 크롬 창은 남고
+  (로그인 쿠키 유지), 다음 실행이 같은 크롬에 다시 붙는다. 창은 최대화(1920×1080).
+- **로컬 네트워크 권한**: 로그인 화면이 로컬 '경리스퀘어' 서비스(`https://wls.serp.co.kr:38301` → 127.0.0.1)를 부른다.
+  크롬 142+는 공개 사이트 → 로컬 호출에 '로컬 네트워크 접근' 권한을 물어서(프롬프트는 페이지 밖 브라우저 UI) 답할 때까지
+  요청이 멈추고 로딩 표시(`jex-indicator`)가 안 걷힌다. 새 전용 프로필이라 허용 이력이 없으므로 `open()`이 매번 CDP
+  `Browser.setPermission`으로 사이트 권한을 준다. 로그인 전 입력칸이 덮개에 가려 있으면 걷힐 때까지(15초) 기다린다.
+- **동작**(`gyeongri/web.py`, 예외 대신 `StepResult(ok, note, screenshot)`, 실패하면 `data/probe/web_fail_<단계>_<시각>.png`):
+  `open()` · `ensure_logged_in()`(주소가 main_url이면 로그인 상태, 비번 칸 보이면 로그인 화면; 보안프로그램 설치 안내는
+  '설치하지 않고 계속/나중에/닫기'류 글자로 닫음) · `close_popups()`(새 창 팝업 + '오늘 하루 보지 않기/다시 보지 않음/닫기/X'
+  글자·aria·close class, 최대 5개) · `goto_excel_upload()` · `goto_statement_list()` · `dump(name)` → `data/probe/web_<name>_<시각>.txt`
+  (창 → 프레임 → 버튼·링크·입력칸·파일 input·표 머리·onclick 요소, 머리에 요약·키워드) + 전체 스크린샷 PNG.
+- **메뉴 경로**(`gyeongri.menu` — 글자 칸 목록, 공백 무시, `글자@CSS`면 그 CSS 안에서만):
+  매출거래명세표 목록 = `거래처 → 매출거래명세표`(왼쪽 판매관리), 엑셀일괄등록 = 목록의 `거래명세표 등록` 드롭다운
+  (건별등록·**엑셀일괄등록**·통합발행). 엑셀일괄등록 화면: 양식파일 다운로드 · **파일열기** · 파일삭제 · 저장 · [이전등록내역보기].
+  `파일열기` → 새 창 `fileupload_0001_04.act`(`input#ATTFILE` + 확인 → 부모창 콜백) — `set_input_files`로 넣을 수 있다.
+- **인쇄**(`gyeongri.print`): 목록 오른쪽 ☰(이미지 alt `기능버튼`) → 인쇄 → 거래명세표 인쇄 → 전체/공급자 인쇄/공급받는자 인쇄.
+  선택 없이 누르면 알림 '인쇄대상을 선택해주세요.', 줄을 체크하고 누르면 새 창 `tcmc/jsp/trgm_print.jsp`(OZ 리포트 HTML5 뷰어 —
+  왼쪽 표기 옵션, 툴바 저장·인쇄 버튼). check는 첫 줄만 체크해 이 창이 뜨는지만 보고 창을 닫는다(뷰어 인쇄 버튼은 안 누름,
+  `window.print`도 막아 둠).
+- **목록 줄 데이터**(`gyeongri.list.row_data`): 줄마다 숨은 `input#data`(URL 인코딩 JSON)에 `COLOR_NM`(메모 색, 줄 끝 메모 아이콘
+  `ico_memo color_white`) · `SELR_CHRG_NM`(공급자 담당자) · `BUYR_CHRG_NM1` · `MEMO` · `NOTE1~5` · `REGS_DATE` · `INVOICE_NO` 등.
+- **check 순서**: 열기 → 로그인 → 팝업 정리 → 메인 dump → 엑셀일괄등록 이동 → dump → 파일 선택창(파일열기 → file input 위치,
+  창 닫음) → 목록 이동 → dump(인쇄·색/플래그·작성자 키워드) → 줄 데이터 요약 → 인쇄 반응 → 크롬은 열어 둔 채 연결만 끊음.
+  단계별 성공/실패·소요 시간 표 + 판정 한 줄(`웹 자동화 가능 / 조건부(막힌 곳) / 불가`)을 콘솔과 `data/probe/web_check_<시각>.txt`에.
+
+**2026-11-29 NUC 실측 (check)**: 위 경로 전부 확인 — 로그인(로컬 네트워크 권한 부여 후) · 팝업 0개 · 엑셀일괄등록 화면 도달 ·
+파일열기 새 창에 file input · 목록 100줄 데이터(색 전부 `하얀색`, 공급자 담당자 `송홍조`) · 인쇄 → OZ 뷰어 새 창.
+
+## 데스크톱 앱 조사·동작 기록 (보조용 — 웹 방식으로 전환)
+
+2단계는 위 웹 방식으로 전환했다. 아래 도구는 데스크톱 앱 화면을 다시 봐야 할 때만 쓰는 보조용으로 남겨 둔다.
 
 에이전트(`agent.py run`)와 무관하게 **NUC 데스크톱에서 로그인한 사용자 콘솔로** 실행한다(원격 서비스 세션·작업 스케줄러
 비대화형에서는 화면이 안 보인다). 경리나라를 켜고 로그인해 둔 상태에서:

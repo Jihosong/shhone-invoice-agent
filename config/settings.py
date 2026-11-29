@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     SMS_FROM: str = ""
     SMS_TO: str = ""
     DB_PATH: str = "data/agent.db"
+    GYEONGRI_ID: str = ""   # 경리나라 웹(ai.serp.co.kr) 로그인 — 비번은 로그·파일에 남기지 않음
+    GYEONGRI_PW: str = ""
 
 
 settings = Settings()

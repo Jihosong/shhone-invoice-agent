@@ -18,3 +18,4 @@ data/agent.stop
 data/restarts.json
 data/probe/
 data/record/
+data/chrome-profile/

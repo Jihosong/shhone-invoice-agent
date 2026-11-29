@@ -20,6 +20,7 @@
     python agent.py notify test "문구"  # SMS 설정 확인용 실제 1통 발송 (.env NCP_*·SMS_*)
     python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
     python agent.py notify log [--today]  # 문자 전송 기록(sms_log)
+    python agent.py gyeongri check  # 경리나라 웹(크롬) 자동화 타당성 확인 — 데스크톱 세션에서 실행 (data/probe/web_*)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
 import argparse
@@ -430,6 +431,14 @@ def cmd_notify_log(args: argparse.Namespace) -> None:
         print(line)
 
 
+def cmd_gyeongri_check(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import check
+
+    sys.exit(check.main())
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -500,6 +509,9 @@ def main() -> None:
     p_ntl.add_argument("--today", action="store_true", help="오늘 것만")
     p_ntl.add_argument("--limit", type=int, default=50)
     p_ntl.set_defaults(func=cmd_notify_log)
+    p_gy = sub.add_parser("gyeongri", help="경리나라 웹(크롬) 자동화").add_subparsers(dest="gyeongri_cmd", required=True)
+    p_gy.add_parser("check", help="열기→로그인→팝업→엑셀일괄등록·목록·인쇄 반응 확인 (업로드·인쇄 안 함)"
+                    ).set_defaults(func=cmd_gyeongri_check)
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
     args.func(args)
