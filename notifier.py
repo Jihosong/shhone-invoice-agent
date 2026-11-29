@@ -18,6 +18,12 @@
 하나라도 없으면 보내지 않고 로그 '[SMS-미설정] 본문'만. 전송 실패는 경고 로그만 — 에이전트를 멈추지 않는다.
 모든 전송 결과는 DB sms_log (성공/실패·종류·본문·수신자 수).
 
+시간 제한: HTTP 연결 5초·응답 15초, 실패(연결·시간 초과·429·5xx)면 1회 재시도. 큐에서 나간 묶음(1·2번)이 실패하면
+큐에 남겨 tries+1 — check_batch_min 뒤(또는 그 전에 다른 문자가 나가면 그 문자에 합쳐) 다시, 3회 실패하면 버리고 WARNING.
+전송 스레드(run 에서 background=True): 메인 루프는 보낼 문구만 만들어 넘기고 HTTP는 별도 스레드가 한다. 결과(sms_log·
+큐 정리)는 다음 tick()에 메인 스레드가 반영 (sqlite 연결은 메인 스레드 전용). 한 통이 60초 넘게 안 끝나면 그 통은 실패로
+보고 새 전송 스레드로 갈아탐 — 문자가 느려도 시트 감시는 계속.
+
 setup() 전(테스트·다른 명령)에는 모든 함수가 기록만 하고 보내지 않는다.
 DB는 watcher와 같은 연결을 쓴다 (sqlite 쓰기 잠금 충돌 방지). sms_log는 메모리에 모았다가 tick()/fatal()에서 저장·commit
 — 대량 재견적 가드가 바퀴를 rollback해도 오류 문자 기록이 사라지지 않게.
@@ -28,8 +34,10 @@ import base64
 import hashlib
 import hmac
 import json
+import queue as _queue
 import re
 import sqlite3
+import threading
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta
@@ -51,6 +59,10 @@ CHECK_STATUSES = ("견적확인필요", "보류-미등록", "동명확인", "보
                   "사람처리-명세표중복확인")
 QUOTE_STATUSES = {"견적완료": "자동", "견적완료(사람확인)": "확인", "견적완료(사람수정)": "수정"}
 LIMITED_KINDS = {"file", "check"}   # 하루 한도에 드는 종류
+HTTP_TIMEOUT = (5, 15)              # (연결, 응답) 초 — requests
+HTTP_TRIES = 2                      # 첫 시도 + 재시도 1회
+MAX_TRIES = 3                       # 큐 묶음 전송 시도 최대 횟수 (넘으면 버림)
+STUCK_SEC = 60                      # 전송 스레드 한 통이 이만큼 안 끝나면 실패로 보고 새 스레드
 
 DEFAULTS = {
     "enabled": True,
@@ -72,7 +84,8 @@ CREATE TABLE IF NOT EXISTS sms_log(
   body TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS notified(row_id TEXT, status TEXT, at TEXT, PRIMARY KEY(row_id, status));
 CREATE TABLE IF NOT EXISTS notify_queue(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, ref TEXT, status TEXT, text TEXT);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, ref TEXT, status TEXT, text TEXT,
+  tries INTEGER DEFAULT 0, retry_at TEXT);
 CREATE TABLE IF NOT EXISTS notify_daily(day TEXT PRIMARY KEY, summary_at TEXT);
 CREATE TABLE IF NOT EXISTS status_events(at TEXT, row_id TEXT, status TEXT);
 """
@@ -155,9 +168,11 @@ def check_message(items: list[tuple[str, str]]) -> str:
     return f"{PREFIX} 확인 {n}건: {parts} — 시트 상태 칸 확인"
 
 
-def combined_message(files: list[str], checks: list[tuple[str, str]], webs: list[str] = ()) -> str:
-    """조용 시간(·holidays)에 모인 1·2번 → quiet_end 뒤 한 통. webs = web 모드 등록 문구(접두 없이)."""
-    out = [f"{PREFIX} 근무 외 시간 알림"]
+def combined_message(files: list[str], checks: list[tuple[str, str]], webs: list[str] = (),
+                     header: str = "근무 외 시간 알림") -> str:
+    """조용 시간(·holidays)에 모인 1·2번 → quiet_end 뒤 한 통. webs = web 모드 등록 문구(접두 없이).
+    전송 실패로 남은 묶음을 다시 보낼 때도 같은 모양 (header '알림(재전송)')."""
+    out = [f"{PREFIX} {header}"]
     if files:
         out.append(f"명세표 파일 {len(files)}개: " + ", ".join(files) + " → 업로드·인쇄 후 작성자 AI")
     for w in webs:
@@ -234,16 +249,25 @@ def load_creds() -> dict:
     return {k: getattr(settings, k, "") or "" for k in CRED_KEYS}
 
 
+QUEUE_COLUMNS = {"notify_queue": {"tries": "INTEGER DEFAULT 0", "retry_at": "TEXT"}}
+
+
 def ensure_tables(con: sqlite3.Connection) -> None:
     import dbmigrate
-    dbmigrate.before_migration(con, SCHEMA)   # 새 표가 생기면 먼저 백업
+    dbmigrate.before_migration(con, SCHEMA, QUEUE_COLUMNS)   # 새 표·칸이 생기면 먼저 백업
     con.executescript(SCHEMA)
+    for table, cols in QUEUE_COLUMNS.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+        for c, decl in cols.items():
+            if c not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {c} {decl}")
 
 
 # ---------------------------------------------------------------- 발송기
 class Notifier:
     def __init__(self, cfg: dict | None, con: sqlite3.Connection | None, creds: dict | None = None,
-                 now=datetime.now, post=None, log_dir: Path | None = None, ai_log: Path | None = None):
+                 now=datetime.now, post=None, log_dir: Path | None = None, ai_log: Path | None = None,
+                 background: bool = False, retry_wait: float = 1.0):
         self.opts = {**DEFAULTS, **((cfg or {}).get("notify") or {})}
         self.con = con
         self.creds = load_creds() if creds is None else creds
@@ -258,6 +282,15 @@ class Notifier:
         self._unsaved: list[tuple] = []   # 아직 DB에 안 쓴 sms_log
         self.web_mode = str(((cfg or {}).get("issue") or {}).get("mode") or "file").lower() == "web"
         self.print_wait_counter = None    # web 모드: 인쇄 대기(노랑) 수를 세는 함수 (agent.py run 이 넣음)
+        self.retry_wait = retry_wait      # HTTP 재시도 전 쉬는 초
+        self.background = background      # True면 HTTP는 전송 스레드에서 (run)
+        self._inflight: set[int] = set()  # 전송 스레드에 넘겼고 결과를 아직 못 받은 큐 id
+        self._jobs: _queue.Queue | None = None
+        self._results: _queue.Queue = _queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._gen = 0                     # 전송 스레드 세대 (무응답 스레드를 버리면 +1, 늦게 온 결과는 무시)
+        self._busy: dict | None = None    # 지금 전송 중인 일 {job, since(monotonic), gen}
+        self._lock = threading.Lock()
         if con is not None:
             ensure_tables(con)
             con.commit()
@@ -283,10 +316,10 @@ class Notifier:
     # ------------------------------------------------------------ 전송
     def http_post(self, url, headers, payload):
         if self._post is not None:
-            return self._post(url, headers=headers, json=payload, timeout=10)
+            return self._post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
         import requests
 
-        return requests.post(url, headers=headers, json=payload, timeout=10)
+        return requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT)
 
     def sent_today(self) -> int:
         day = self.now().date().isoformat()
@@ -298,52 +331,199 @@ class Notifier:
         return n
 
     def send(self, kind: str, body: str) -> bool:
-        """한 통 보내기. 어떤 실패도 예외로 올리지 않음 (경고 로그 + sms_log)."""
+        """한 통 지금 이 스레드에서 보내기 (최악 약 2×20초). 어떤 실패도 예외로 올리지 않음 (경고 로그 + sms_log)."""
         try:
-            return self._send(kind, body)
+            job = self._prepare(kind, body)
+            if job is None:
+                return False
+            ok, detail = self._deliver(job)
+            self._finish(job, ok, detail)
+            return ok
         except Exception as e:  # noqa: BLE001 — 알림 때문에 에이전트가 멈추면 안 됨
             logger.warning("SMS 처리 오류 ({}): {} / {}", kind, e, body)
             return False
 
-    def _send(self, kind: str, body: str) -> bool:
+    def _prepare(self, kind: str, body: str, ids=()) -> dict | None:
+        """보낼 수 있으면 요청 내용(dict). 미설정·한도 초과면 sms_log에 기록하고 None."""
         body = clip(with_prefix(body.strip()))
         mtype = message_type(body)
         tos = phone_list(self.creds.get("SMS_TO", ""))
         if self.missing():
             logger.info("[SMS-미설정] {}", body)
             self._record(kind, False, len(tos), mtype, body, "미설정: " + ",".join(self.missing()))
-            return False
+            return None
         limit = int(self.opts.get("daily_limit") or 0)
         if kind in LIMITED_KINDS and limit and self.sent_today() >= limit:
             logger.warning("[SMS-한도초과 {}통] {}", limit, body)
             self._record(kind, False, len(tos), mtype, body, f"일일 한도 {limit}통 초과")
-            return False
-        path = f"/sms/v2/services/{self.creds['NCP_SERVICE_ID'].strip()}/messages"
-        ts = str(int(time.time() * 1000))
-        access = self.creds["NCP_ACCESS_KEY"].strip()
-        headers = {
-            "Content-Type": "application/json; charset=utf-8",
-            "x-ncp-apigw-timestamp": ts,
-            "x-ncp-iam-access-key": access,
-            "x-ncp-apigw-signature-v2": make_signature("POST", path, ts, access, self.creds["NCP_SECRET_KEY"].strip()),
-        }
+            return None
         payload = {"type": mtype, "contentType": "COMM", "countryCode": "82",
                    "from": re.sub(r"\D", "", self.creds["SMS_FROM"]), "content": body,
                    "messages": [{"to": t} for t in tos]}
         if mtype == "LMS":
             payload["subject"] = LMS_SUBJECT
-        try:
-            resp = self.http_post(SENS_HOST + path, headers, payload)
-            ok = resp.status_code in (200, 202)
-            detail = f"{resp.status_code} {(resp.text or '')[:200]}"
-        except Exception as e:  # noqa: BLE001
-            ok, detail = False, f"{type(e).__name__}: {e}"[:200]
+        return {"kind": kind, "body": body, "mtype": mtype, "n_to": len(tos), "payload": payload, "ids": list(ids)}
+
+    def _deliver(self, job: dict) -> tuple[bool, str]:
+        """HTTP 전송만 (DB·공유 상태 안 만짐 — 전송 스레드에서도 부름). 연결·시간 초과·429·5xx면 1회 재시도."""
+        path = f"/sms/v2/services/{self.creds['NCP_SERVICE_ID'].strip()}/messages"
+        access = self.creds["NCP_ACCESS_KEY"].strip()
+        ok, detail, attempt = False, "", 0
+        for attempt in range(HTTP_TRIES):
+            if attempt:
+                logger.warning("SMS 재시도 {} ({})", job["kind"], detail)
+                time.sleep(self.retry_wait)
+            ts = str(int(time.time() * 1000))
+            headers = {
+                "Content-Type": "application/json; charset=utf-8",
+                "x-ncp-apigw-timestamp": ts,
+                "x-ncp-iam-access-key": access,
+                "x-ncp-apigw-signature-v2": make_signature("POST", path, ts, access,
+                                                           self.creds["NCP_SECRET_KEY"].strip()),
+            }
+            try:
+                resp = self.http_post(SENS_HOST + path, headers, job["payload"])
+                code = resp.status_code
+                ok = code in (200, 202)
+                detail = f"{code} {(resp.text or '')[:200]}"
+                if ok or not (code == 429 or code >= 500):
+                    break   # 성공, 또는 4xx(키·형식 오류)는 다시 해도 같음
+            except Exception as e:  # noqa: BLE001
+                ok, detail = False, f"{type(e).__name__}: {e}"[:200]
+        if attempt:
+            detail = f"{detail} (시도 {attempt + 1}회)"
+        return ok, detail
+
+    def _finish(self, job: dict, ok: bool, detail: str) -> None:
         if ok:
-            logger.info("SMS 전송 {} {} {}명: {}", kind, mtype, len(tos), body)
+            logger.info("SMS 전송 {} {} {}명: {}", job["kind"], job["mtype"], job["n_to"], job["body"])
         else:
-            logger.warning("SMS 전송 실패 {} ({}): {}", kind, detail, body)
-        self._record(kind, ok, len(tos), mtype, body, detail)
-        return ok
+            logger.warning("SMS 전송 실패 {} ({}): {}", job["kind"], detail, job["body"])
+        self._record(job["kind"], ok, job["n_to"], job["mtype"], job["body"], detail)
+
+    # ------------------------------------------------------------ 전송 스레드
+    def dispatch(self, kind: str, body: str, ids=()) -> None:
+        """한 통 내보내기 — background면 전송 스레드에 넘기고 바로 돌아옴, 아니면 지금 보냄.
+        ids = 이 문자에 담긴 notify_queue id (성공하면 지우고, 실패하면 tries+1)."""
+        try:
+            job = self._prepare(kind, body, ids)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("SMS 처리 오류 ({}): {} / {}", kind, e, body)
+            job = None
+        if job is None:   # 미설정·한도 초과 — 다시 해도 같으므로 큐에서 뺌 (sms_log에 남음)
+            self._settle(ids, True)
+            return
+        if not self.background:
+            try:
+                ok, detail = self._deliver(job)
+            except Exception as e:  # noqa: BLE001
+                ok, detail = False, f"{type(e).__name__}: {e}"[:200]
+            self._finish(job, ok, detail)
+            self._settle(ids, ok)
+            return
+        self._inflight.update(job["ids"])
+        with self._lock:
+            self._ensure_worker()
+            self._jobs.put(job)
+
+    def _ensure_worker(self) -> None:
+        """(잠금 안에서) 전송 스레드가 없으면 띄움."""
+        if self._jobs is None:
+            self._jobs = _queue.Queue()
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(target=self._work, args=(self._jobs, self._gen),
+                                        name=f"sms-sender-{self._gen}", daemon=True)
+        self._worker.start()
+
+    def _work(self, jobs: _queue.Queue, gen: int) -> None:
+        while True:
+            job = jobs.get()
+            if job is None:
+                return
+            with self._lock:
+                if gen != self._gen:   # 버려진 스레드 — 일은 새 큐로 돌려줌
+                    self._jobs.put(job)
+                    return
+                self._busy = {"job": job, "since": time.monotonic()}
+            try:
+                ok, detail = self._deliver(job)
+            except Exception as e:  # noqa: BLE001
+                ok, detail = False, f"{type(e).__name__}: {e}"[:200]
+            with self._lock:
+                if gen != self._gen:
+                    return             # 무응답으로 이미 실패 처리됨 — 늦은 결과는 버림
+                self._busy = None
+                self._results.put((job, ok, detail))
+
+    def _collect(self) -> None:
+        """전송 스레드 결과 반영 (메인 스레드). STUCK_SEC 넘게 안 끝난 한 통은 실패로 보고 새 스레드로 갈아탐."""
+        if not self.background:
+            return
+        with self._lock:
+            busy = self._busy
+            if busy is not None and time.monotonic() - busy["since"] > STUCK_SEC:
+                self._gen += 1
+                self._busy = None
+                old, self._jobs = self._jobs, _queue.Queue()
+                while True:   # 남은 일은 새 큐로
+                    try:
+                        j = old.get_nowait()
+                    except _queue.Empty:
+                        break
+                    if j is not None:
+                        self._jobs.put(j)
+                old.put(None)
+                self._worker = None
+                logger.warning("SMS 전송 스레드 {}초 무응답 → 그 문자는 실패 처리, 새 스레드", STUCK_SEC)
+                self._results.put((busy["job"], False, f"전송 {STUCK_SEC}초 무응답"))
+            if self._jobs is not None and not self._jobs.empty():
+                self._ensure_worker()
+        while True:
+            try:
+                job, ok, detail = self._results.get_nowait()
+            except _queue.Empty:
+                break
+            self._inflight.difference_update(job["ids"])
+            self._finish(job, ok, detail)
+            self._settle(job["ids"], ok)
+
+    def pending(self) -> int:
+        """전송 스레드에 넘겼고 아직 반영 안 된 통 수."""
+        n = self._results.qsize() + (self._jobs.qsize() if self._jobs is not None else 0)
+        return n + (1 if self._busy is not None else 0)
+
+    def close(self, wait: float = 20.0) -> None:
+        """종료 전: 전송 스레드가 비길 최대 wait초 기다렸다가 결과 반영·저장."""
+        if self.background:
+            end = time.monotonic() + wait
+            while self.pending() and time.monotonic() < end:
+                self._collect()
+                time.sleep(0.05)
+            self._collect()
+            if self.pending():
+                logger.warning("종료: 문자 {}통 전송 못 끝냄 (큐에 남은 것은 다음 실행에 다시)", self.pending())
+        self.save()
+
+    def _settle(self, ids, ok: bool) -> None:
+        """큐 묶음 결과: 성공 → 지움, 실패 → tries+1·retry_at (MAX_TRIES번째 실패면 버림)."""
+        ids = list(ids)
+        if not ids or self.con is None:
+            return
+        if ok:
+            self._dequeue([(i,) for i in ids])
+            return
+        retry_at = (self.now() + timedelta(minutes=float(self.opts["check_batch_min"]))).isoformat(timespec="seconds")
+        marks = ",".join("?" * len(ids))
+        self.con.execute(f"UPDATE notify_queue SET tries=COALESCE(tries,0)+1, retry_at=? WHERE id IN ({marks})",
+                         (retry_at, *ids))
+        dead = self.con.execute(f"SELECT id, kind, text FROM notify_queue WHERE id IN ({marks}) AND tries>=?",
+                                (*ids, MAX_TRIES)).fetchall()
+        if dead:
+            logger.warning("문자 {}회 전송 실패 → 버림: {}", MAX_TRIES, " / ".join(f"{k}:{t}" for _, k, t in dead))
+            self._dequeue(dead)
+        if len(dead) < len(ids):
+            logger.warning("문자 전송 실패 → 큐에 남김: {} 이후(또는 그 전 다음 문자에 합쳐) 다시", retry_at[11:16])
 
     def _record(self, kind, ok, n_to, mtype, body, detail) -> None:
         self._unsaved.append((self.now().isoformat(timespec="seconds"), kind, 1 if ok else 0, n_to, mtype, body,
@@ -382,7 +562,7 @@ class Notifier:
     def upload_failed(self, text: str) -> None:
         """web 모드 자동 업로드 실패·보류 — 4번 오류처럼 즉시 (한도·조용 시간 무시). 접두 포함 완성 문구."""
         if self.on("errors"):
-            self.send("error", text)
+            self.dispatch("error", text)
 
     # ------------------------------------------------------------ 2. 확인 필요
     def status_written(self, row_id: str, status: str, client: str = "", detail: str = "",
@@ -425,6 +605,7 @@ class Notifier:
     def tick(self, summary: bool = True) -> None:
         """run 루프마다: 큐 내보내기(즉시 파일·10분 묶음·근무 외 이월) + 일일 요약. 실패해도 예외 없음."""
         try:
+            self._collect()
             self._flush_queue()
             if summary:
                 self._maybe_summary()
@@ -438,7 +619,9 @@ class Notifier:
         now = self.now()
         if self.off_hours(now):
             return
-        items = self.con.execute("SELECT id, at, kind, ref, status, text FROM notify_queue ORDER BY id").fetchall()
+        items = [i for i in self.con.execute("SELECT id, at, kind, ref, status, text, COALESCE(tries,0), retry_at"
+                                             " FROM notify_queue ORDER BY id").fetchall()
+                 if i[0] not in self._inflight]   # 전송 스레드에 넘긴 것은 결과 올 때까지 그대로
         if not items:
             return
         stale = [i for i in items if i[2] == "check" and (cur := self._current_status(i[3])) is not None
@@ -446,25 +629,37 @@ class Notifier:
         if stale:
             self._dequeue(stale)
             items = [i for i in items if i not in stale]
-        files = [i for i in items if i[2] == "file"]
-        webs = [i for i in items if i[2] == "web"]
-        checks = [i for i in items if i[2] == "check"]
-        if any(self.off_hours(datetime.fromisoformat(i[1])) for i in items):  # 근무 외에 쌓인 것 → 한 통
-            self.send("file" if (files or webs) and not checks else "check",
-                      combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks], [i[5] for i in webs]))
-            self._dequeue(items)
+        retry = [i for i in items if i[6] > 0]       # 전송 실패로 남은 것
+        fresh = [i for i in items if i[6] == 0]
+        if any(self.off_hours(datetime.fromisoformat(i[1])) for i in fresh):  # 근무 외에 쌓인 것 → 한 통
+            self._send_group(items, "근무 외 시간 알림")
             return
-        for i in files:
-            self.send("file", file_message(i[5]))
-            self._dequeue([i])
-        for i in webs:
-            self.send("file", i[5])
-            self._dequeue([i])
+        out: list[tuple[str, str, list]] = []   # (종류, 본문, 담긴 큐 항목)
+        for i in fresh:
+            if i[2] == "file":
+                out.append(("file", file_message(i[5]), [i]))
+            elif i[2] == "web":
+                out.append(("file", i[5], [i]))
+        checks = [i for i in fresh if i[2] == "check"]
         if checks:
             oldest = min(datetime.fromisoformat(i[1]) for i in checks)
             if now - oldest >= timedelta(minutes=float(self.opts["check_batch_min"])):
-                self.send("check", check_message([(i[4], i[5]) for i in checks]))
-                self._dequeue(checks)
+                out.append(("check", check_message([(i[4], i[5]) for i in checks]), checks))
+        due_retry = any(not i[7] or datetime.fromisoformat(i[7]) <= now for i in retry)
+        if retry and (due_retry or out):   # 실패분은 다음 묶음에 합쳐 한 통
+            self._send_group(retry + [i for _, _, grp in out for i in grp], "알림(재전송)")
+            return
+        for kind, body, grp in out:
+            self.dispatch(kind, body, [i[0] for i in grp])
+
+    def _send_group(self, items, header: str) -> None:
+        files = [i for i in items if i[2] == "file"]
+        webs = [i for i in items if i[2] == "web"]
+        checks = [i for i in items if i[2] == "check"]
+        self.dispatch("file" if (files or webs) and not checks else "check",
+                      combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks], [i[5] for i in webs],
+                                       header=header),
+                      [i[0] for i in items])
 
     def _dequeue(self, items) -> None:
         self.con.executemany("DELETE FROM notify_queue WHERE id=?", [(i[0],) for i in items])
@@ -479,7 +674,7 @@ class Notifier:
         day = now.date().isoformat()
         if self.con.execute("SELECT 1 FROM notify_daily WHERE day=? AND summary_at IS NOT NULL", (day,)).fetchone():
             return
-        self.send("summary", self.summary())
+        self.dispatch("summary", self.summary())
         self.con.execute("INSERT OR REPLACE INTO notify_daily(day, summary_at) VALUES(?,?)",
                          (day, now.isoformat(timespec="seconds")))
 
@@ -532,9 +727,10 @@ class Notifier:
         """plain=True면 '오류:' 없이 문구 그대로 (머리 [삼화AI]만 붙음)."""
         if self.on("errors"):
             # 기록은 다음 tick/fatal에서 저장 (지금 commit하면 watcher 바퀴 중간 기록까지 확정되므로)
-            self.send("error", msg if plain else f"{PREFIX} 오류: {msg}")
+            self.dispatch("error", msg if plain else f"{PREFIX} 오류: {msg}")
 
     def fatal(self, reason: str) -> None:
+        self.close(wait=10)   # 전송 스레드에 남은 것 먼저
         self.send("error", f"{PREFIX} 오류: 에이전트 종료 — {reason}")
         self.save()
 
@@ -655,6 +851,15 @@ def status_written(row_id: str, status: str, client: str = "", detail: str = "",
 def tick(summary: bool = True) -> None:
     if _inst is not None:
         _inst.tick(summary)
+
+
+def close(wait: float = 20.0) -> None:
+    """run 끝: 전송 스레드 비우고 저장."""
+    if _inst is not None:
+        try:
+            _inst.close(wait)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("문자 전송 스레드 정리 실패: {}", e)
 
 
 def _standalone(cfg: dict | None) -> Notifier:

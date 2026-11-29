@@ -61,7 +61,7 @@ def _pipeline(dry_run: bool):
     w = watcher.Watcher(cfg, dry_run=dry_run)
     w.defer_flush = True  # watcher+pricer 쓰기를 한 번에 (사람 확인 행은 같은 바퀴에 견적완료(사람확인/사람수정)까지)
     if not dry_run:  # 문자 알림 — watcher와 같은 DB 연결 (dry-run이면 문자 없음)
-        inst = notifier.setup(cfg, w.con)
+        inst = notifier.setup(cfg, w.con, background=True)   # HTTP는 전송 스레드 — 문자가 느려도 감시 계속
         if str((cfg.get("issue") or {}).get("mode") or "file").lower() == "web":
             from issuer import web_mode
             inst.print_wait_counter = lambda: web_mode.count_print_waiting(cfg)   # 일일 요약 '인쇄 대기(노랑)'
@@ -172,6 +172,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     notifier.fatal(reason)
             raise
     finally:
+        notifier.close(wait=20)   # 전송 스레드에 남은 문자 마무리·sms_log 저장
         hangwatch.stop()
         lock.release()
         ops.clear_stop()
@@ -244,6 +245,7 @@ def cmd_issue(args: argparse.Namespace) -> None:
             import notifier
 
             notifier.tick(summary=False)
+            notifier.close(wait=20)
         print(path if path else "새로 담을 명세표발행대기 묶음 없음")
     finally:
         lock.release()
