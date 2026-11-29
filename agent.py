@@ -28,6 +28,7 @@
     python agent.py gyeongri manager <명세표번호…> <이름>  # 공급자 담당자 (웹에 바꾸는 화면 없음 — 사유 반환)
     python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
     python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
+    python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
 import argparse
@@ -134,7 +135,8 @@ def _start_checks(args: argparse.Namespace) -> None:
 def cmd_run(args: argparse.Namespace) -> None:
     """감시 루프. 치명적 예외(대량 재견적 가드 포함)로 끝나면 마지막 오류 문자를 보내고 종료 (Ctrl+C는 문자 없음).
     data/agent.lock으로 이중 실행 방지 (살아 있는 PID가 쥐고 있으면 종료 코드 2). data/agent.stop(agent_ctl stop)이
-    생기면 정상 종료."""
+    생기면 정상 종료. 무응답 감시견(hangwatch): 4분 넘게 바퀴가 안 끝나면 스택 logs/hang_<시각>.txt + 오류 문자 + 종료 코드 1."""
+    import hangwatch
     import notifier
     import ops
 
@@ -151,6 +153,9 @@ def cmd_run(args: argparse.Namespace) -> None:
     try:
         ops.clear_stop()
         _start_checks(args)
+        alert = None if args.dry_run else hangwatch.send_alert
+        hangwatch.check_backstop(alert=alert)   # 직전 실행이 C 수준 비상 정지로 끝났으면 기록 옮기고 문자
+        hangwatch.start(alert=alert, heartbeat=None if args.dry_run else ops.write_heartbeat)
         try:
             _run_loop(args)
         except KeyboardInterrupt:
@@ -167,6 +172,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     notifier.fatal(reason)
             raise
     finally:
+        hangwatch.stop()
         lock.release()
         ops.clear_stop()
 
@@ -176,6 +182,7 @@ def _run_loop(args: argparse.Namespace) -> None:
 
     from loguru import logger
 
+    import hangwatch
     import notifier
     import ops
 
@@ -188,6 +195,7 @@ def _run_loop(args: argparse.Namespace) -> None:
         started = time.monotonic()
         _guarded(lambda: _quote_cycle(w, p))
         cycles += 1
+        hangwatch.progress("견적 바퀴 끝")   # 다음 발행기 단계(업로드 최대 3분)는 여기부터 셈
         # 명세표발행대기 표시·명세표발행완료(AI) 마감, 주기마다 outbox 파일 묶음 (dry-run이면 파일 안 만듦 → agent.py issue --dry-run)
         due = not args.dry_run and (last_bundle is None or started - last_bundle >= bundle_every)
         iss.run_once(w.snapshots, bundle=due)
@@ -195,6 +203,7 @@ def _run_loop(args: argparse.Namespace) -> None:
             last_bundle = started
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
         notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약
+        hangwatch.round_done()  # 감시견 + data/heartbeat.json (status '마지막 바퀴 완료')
         if args.once and cycles >= 2:  # 첫 바퀴는 보호 모드라 --once는 보호 바퀴 + 평소 한 바퀴
             return
         if ops.wait_or_stop(interval - (time.monotonic() - started)):  # agent_ctl stop → 정상 종료
@@ -517,6 +526,14 @@ def cmd_gyeongri_status(args: argparse.Namespace) -> None:
     sys.exit(cli.cmd_status())
 
 
+def cmd_ai_test(args: argparse.Namespace) -> None:
+    import sys
+
+    import aitest
+
+    sys.exit(aitest.main(timeout=args.timeout))
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -614,6 +631,10 @@ def main() -> None:
     p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")
     p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
     p_gys.set_defaults(func=cmd_gyeongri_sync)
+    p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
+    p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")
+    p_ait.add_argument("--timeout", type=float, default=45.0, help="요청 timeout 초 (재시도 없음, 기본 45)")
+    p_ait.set_defaults(func=cmd_ai_test)
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
     args.func(args)

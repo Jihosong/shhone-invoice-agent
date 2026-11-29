@@ -26,7 +26,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from pricer_job import RAYDEX_MAX_CONF, raydex_client, raydex_hint, raydex_mark, raydex_similar, split_raydex
+from pricer_job import M_PENDING, RAYDEX_MAX_CONF, raydex_client, raydex_hint, raydex_mark, raydex_similar, split_raydex
 from watcher import (QUOTE_SUFFIX, QUOTED_STATES, RECHECK_RE, ST_HCHECK, ST_QUOTED_EDIT, ST_QUOTED_OK, ST_UNREG,
                      SheetWriter, strip_block_tag, with_block_tag)
 
@@ -44,6 +44,22 @@ GAGYEON_RE = re.compile(r"^\[가견적-(mid|low)\]\s*")  # 임가공 가견적 �
 UNREG_TAG = "[가견적-미등록 거래처]"
 UNREG_MAX_CONF = "mid"
 _PRICE_CELL_RE = re.compile(r"\d[\d,]*(?:/\d[\d,]*)*")
+
+
+# AI 일시 장애(시간 초과·연결·429·5xx, AiError.transient): 그 행은 이번 바퀴 건너뜀(시트·상태 그대로, WARNING).
+# 같은 행 AI_FAIL_MARK번 연속이면 단가 비우고 산출근거 '[AI 응답 없음 — 재시도 중] …' + 견적확인필요 — 그 표시가 있는
+# 견적확인필요 행(단가 빈칸)은 다음 바퀴에도 계속 AI를 다시 부른다. 한 바퀴에 일시 장애가 한 번 나면 그 바퀴의 나머지
+# AI 행은 부르지 않고 건너뜀(셈 안 함) — 행마다 최대 ~140초(45초×3)씩 쌓여 감시견(4분)을 넘지 않게.
+AI_RETRY_TAG = "[AI 응답 없음 — 재시도 중]"
+AI_FAIL_MARK = 3
+
+
+class AiUnavailable(Exception):
+    """AI 일시 장애로 이 행을 이번 바퀴 건너뜀. counted=False면 이번 바퀴 앞 행의 장애 때문에 부르지도 않은 것."""
+
+    def __init__(self, reason: str, counted: bool = True):
+        super().__init__(reason)
+        self.counted = counted
 
 
 HUMAN_KEEP_DAYS = 90  # 이 기간 안의 사람 단가는 재견적 대신 복원 (사양이 같을 때)
@@ -303,6 +319,7 @@ class Pricer:
         return f" 쓰기={writer.flush(snap['ws'], self.dry_run)}"
 
     def run_once(self, snapshots: dict[str, dict]) -> None:
+        self._ai_down = None   # 이번 바퀴 AI 일시 장애 사유 (있으면 나머지 AI 행은 건너뜀)
         for key, scfg in self.cfg["sheets"].items():
             kind = scfg.get("kind")
             if kind not in ("pipe", "job") or key not in snapshots:
@@ -448,6 +465,35 @@ class Pricer:
                 logger.warning("AI 견적기 준비 실패 → 미결 행은 견적확인필요: {}", e)
                 self._ai = False
         return self._ai or None
+
+    def _ai_gate(self) -> None:
+        """이번 바퀴에 이미 AI 일시 장애 → 부르지 않고 건너뜀."""
+        if getattr(self, "_ai_down", None):
+            raise AiUnavailable(f"이번 바퀴 AI 장애({self._ai_down})로 건너뜀", counted=False)
+
+    def _ai_failed(self, e) -> None:
+        """AiError → 일시 장애면 AiUnavailable (이번 바퀴 나머지 AI 행도 건너뜀), 아니면 그대로 돌아가 견적확인필요."""
+        if getattr(e, "transient", False):
+            self._ai_down = str(e)
+            raise AiUnavailable(str(e)) from e
+
+    def ai_skip(self, r: dict, label: str, rownum: int, client: str, e: AiUnavailable) -> bool:
+        """AI 일시 장애로 건너뛴 행 기록 → 이번이 AI_FAIL_MARK번째 연속이면 True (표시할 차례)."""
+        if not e.counted:
+            return False
+        fails = self.__dict__.setdefault("_ai_fails", {})
+        n = fails[r["row_id"]] = fails.get(r["row_id"], 0) + 1
+        if n == AI_FAIL_MARK:
+            logger.warning("pricer sheet={} row={} client={} AI 응답 없음 {}회 연속 ({}) → 견적확인필요 '{}' 표시,"
+                           " 다음 바퀴에도 계속 시도", label, rownum, client, n, e, AI_RETRY_TAG)
+            return True
+        if n < AI_FAIL_MARK or n % 20 == 0:
+            logger.warning("pricer sheet={} row={} client={} AI 응답 없음 ({}회 연속): {} → 이번 바퀴 건너뜀 (상태 그대로)",
+                           label, rownum, client, n, e)
+        return False
+
+    def ai_ok(self, row_id) -> None:
+        self.__dict__.setdefault("_ai_fails", {}).pop(row_id, None)
 
     # 에이전트가 적은 임가공 단가·그때 지문 — 사람이 상태를 비웠는지/단가를 고쳤는지 판정용.
     # price·fp는 마지막으로 확인된 단가(사람 확정 뒤엔 사람 단가) — 판정용.
@@ -626,6 +672,7 @@ class Pricer:
             ai = self.ai()
             if ai is None:
                 return "", f"{head} | {q.basis} | AI 없음", ST_CHECK, M_PENDING, ""
+            self._ai_gate()
             try:
                 caps = [c for c in (q.max_conf, max_conf, RAYDEX_MAX_CONF if rx else None) if c]
                 cap = min(caps, key=lambda c: CONF_RANK[c]) if caps else None
@@ -633,6 +680,7 @@ class Pricer:
                 hint = " / ".join(h for h in (raydex_hint(rx) if rx else "", q.hint) if h)
                 q = ai.quote(inp, index, cutoff, hint=hint, tag=inp.client, max_conf=cap, **extra)
             except AiError as e:
+                self._ai_failed(e)
                 return "", f"{head} | {q.basis} | {e}", ST_CHECK, M_PENDING, ""
         elif q.unit_price is None and not q.item_prices:
             # 계산할 수 없는 운영자 지시 ('[지시: cm²당 20원 — 기장 없음]') → 단가 없이 견적확인필요
@@ -671,10 +719,12 @@ class Pricer:
             elif (ai := self.ai()) is None:
                 why = "AI 없음"
             else:
+                self._ai_gate()
                 try:
                     for i, q in zip(pending, ai.quote_multi(inp, segs, qs, index, cutoff, tag=inp.client)):
                         qs[i] = q
                 except AiError as e:
+                    self._ai_failed(e)
                     why = str(e)
             if why:
                 return "", f"미결 | {head}: {joined(qs)} | {why}", ST_CHECK, M_PENDING, ""
@@ -788,7 +838,16 @@ class Pricer:
                     continue  # 이미 가견적함 / 사람이 적은 가격
                 index = index or self.job_index()
                 inp = JobInput.from_sheet_row(row, cols, "", "", date.today())
-                price, basis, method, conf = self.quote_unreg(inp, index, cutoff)
+                try:
+                    price, basis, method, conf = self.quote_unreg(inp, index, cutoff)
+                except AiUnavailable as e:
+                    counts["AI건너뜀"] += 1
+                    if not self.ai_skip(r, label, rownum, cell(row, "client"), e) or body.startswith(AI_RETRY_TAG):
+                        continue
+                    # 상태는 watcher 것(보류-미등록) 그대로 — 산출근거만 표시 (UNREG_TAG가 없으니 다음 바퀴에 다시 가견적)
+                    price, basis, method, conf = "", f"{AI_RETRY_TAG} 미결 | {e}", M_PENDING, ""
+                else:
+                    self.ai_ok(r["row_id"])
                 set_cell(rownum, "unit_price", price)
                 set_basis(basis)
                 self.job_quote_put(r["row_id"], price, r.get("fp"), method, conf, basis)
@@ -797,6 +856,8 @@ class Pricer:
                             cell(row, "client"), price or "-", method, conf or "-", ST_UNREG)
                 continue
             human_price = norm_price_cell(price_cell)
+            # AI 응답 없음 3회 표시 행 (단가 빈칸 그대로) → 견적확인필요여도 다시 견적
+            ai_retry = not human_price and body.startswith(AI_RETRY_TAG)
             human_edit = human_price and prev is not None and (
                 (status == ST_CHECK and human_price != (prev[0] or ""))
                 or (status == ST_CONFIRMED and prev[1] == (r.get("fp") or "") and awaiting_human(body)))
@@ -844,7 +905,7 @@ class Pricer:
                     continue
                 set_basis(new_body)
                 new_status, msg = ST_CHECK, f"사람 단가 {price_cell} — {note}"
-            elif status == ST_CHECK:
+            elif status == ST_CHECK and not ai_retry:
                 # 견적확인필요 + 사람이 단가를 고침(빈칸이던 것을 채운 것 포함) → 그 값으로 견적완료
                 if prev is None or not human_price or human_price == (prev[0] or ""):
                     continue
@@ -892,11 +953,21 @@ class Pricer:
                 index = index or self.job_index()
                 inp = JobInput.from_sheet_row(row, cols, r.get("client_resolved") or "",
                                               r.get("client_reg_no") or "", date.today())
-                rq = self.requote_get(r["row_id"]) if status == ST_CONFIRMED else None
+                rq = self.requote_get(r["row_id"]) if status == ST_CONFIRMED or ai_retry else None
                 if rq:
                     old = rq.get("old_price") or ""
                     inp.change_note = rq["note"] + (f" (변경 전 견적 {_fmt_won(old)}원)" if old else "")
-                price, basis, new_status, method, conf = self.quote_job_row(inp, index, cutoff)
+                try:
+                    price, basis, new_status, method, conf = self.quote_job_row(inp, index, cutoff)
+                except AiUnavailable as e:
+                    counts["AI건너뜀"] += 1
+                    if not self.ai_skip(r, label, rownum, inp.client or cell(row, "client"), e) or ai_retry:
+                        continue   # 이번 바퀴 건너뜀 — 시트·DB·상태 그대로 (재견적 메모도 남겨 둠)
+                    price, basis, new_status, method, conf = ("", f"{AI_RETRY_TAG} 미결 | {e}", ST_CHECK,
+                                                              M_PENDING, "")
+                    rq = None   # 재견적 메모는 남겨 둠 — 다음에 AI가 답하면 변경 설명과 함께 견적
+                else:
+                    self.ai_ok(r["row_id"])
                 if rq:
                     price, basis, new_status = requote_result(rq, price, basis, new_status)
                     if not self.dry_run:
@@ -923,6 +994,8 @@ class Pricer:
                 self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, r["row_id"]))
 
         tail = self.flush_own(writer, shared, base, snap)
+        if counts["AI건너뜀"]:
+            tail = f" AI건너뜀={counts['AI건너뜀']}{tail}"
         logger.info("pricer sheet={} 견적완료={} (사람수정 {} 사람확인 {}) 견적확인필요={} 동명확인가견적={} 미등록가견적={}{}", label,
                     sum(counts[s] for s in QUOTED_STATES), counts[ST_QUOTED_EDIT], counts[ST_QUOTED_OK],
                     counts[ST_CHECK], counts[ST_HCHECK], counts["미등록가견적"], tail)

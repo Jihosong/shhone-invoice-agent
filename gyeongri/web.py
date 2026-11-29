@@ -31,6 +31,17 @@ from loguru import logger
 ROOT = Path(__file__).resolve().parent.parent
 SHEETS_YAML = ROOT / "config" / "sheets.yaml"
 PROBE_DIR = ROOT / "data" / "probe"
+STEP_SEC = 90      # 단계 하나(열기·로그인·중복 확인·파일 넣기·대조·저장·확인·색) 상한, playwright 기본 timeout도 이 값
+UPLOAD_SEC = 180   # 업로드 전체(upload_file) 상한 — 넘으면 '실패(시간 초과)' (저장 누른 뒤면 '불명')
+
+
+class StepTimeout(Exception):
+    """단계·전체 시간 상한 넘음 (GyeongriWeb.limit 안에서만)."""
+
+    def __init__(self, step: str, what: str):
+        super().__init__(f"{step} {what}")
+        self.step = step
+        self.what = what
 
 DEFAULTS = {
     "login_url": "https://ai.serp.co.kr/wserp_0002_01.act",
@@ -532,6 +543,9 @@ class GyeongriWeb:
         self.page = None        # 작업 중인 창
         self.dialogs: list[dict] = []
         self.print_hook = False
+        self._limit_end: float | None = None   # 전체 상한 (time.monotonic), limit() 안에서만
+        self._step_end: float | None = None    # 지금 단계 상한
+        self._step = ""
         pace = self.cfg.get("pace") or (0, 0)
         self.pace = (float(pace[0]), float(pace[1]))
 
@@ -607,10 +621,16 @@ class GyeongriWeb:
             from playwright.sync_api import sync_playwright
             if self._pw_api is None:
                 self._pw_api = sync_playwright().start()
-            self.browser = self._pw_api.chromium.connect_over_cdp(f"http://127.0.0.1:{int(self.cfg['cdp_port'])}")
+            self.browser = self._pw_api.chromium.connect_over_cdp(f"http://127.0.0.1:{int(self.cfg['cdp_port'])}",
+                                                                  timeout=STEP_SEC * 1000)
         except Exception as e:  # noqa: BLE001
             return StepResult(False, f"크롬 열기 실패: {type(e).__name__}: {e}")
         self.context = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context()
+        try:   # timeout을 따로 안 준 playwright 동작도 단계 상한 안에서 끝나게 (기본 30초·탐색 무제한 아님)
+            self.context.set_default_timeout(STEP_SEC * 1000)
+            self.context.set_default_navigation_timeout(STEP_SEC * 1000)
+        except Exception:  # noqa: BLE001
+            pass
         granted = self._grant_local_network()
         self.context.on("page", self._watch_page)
         for p in self.context.pages:
@@ -745,7 +765,8 @@ class GyeongriWeb:
         return False
 
     def wait_for(self, pred, timeout: float = 10, step: float = 0.15):
-        """pred() 가 참(값)이 될 때까지 짧게 반복 — 요소가 나타나면 바로 진행. 시간 넘으면 None."""
+        """pred() 가 참(값)이 될 때까지 짧게 반복 — 요소가 나타나면 바로 진행. 시간 넘으면 None.
+        limit() 안이면 단계·전체 상한을 넘는 순간 StepTimeout."""
         end = time.time() + timeout
         while True:
             try:
@@ -754,9 +775,44 @@ class GyeongriWeb:
                 v = None
             if v:
                 return v
+            self.check_time()
             if time.time() >= end:
                 return None
             time.sleep(step)
+
+    # ------------------------------------------------------------------ 시간 상한
+    def limit(self, total_sec: float):
+        """with web.limit(180): 안에서 begin_step(이름)마다 STEP_SEC, 전체 total_sec 상한 (check_time·wait_for가 확인)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def cm():
+            self._limit_end = time.monotonic() + total_sec
+            try:
+                yield self
+            finally:
+                self._limit_end = self._step_end = None
+                self._step = ""
+        return cm()
+
+    def begin_step(self, step: str) -> None:
+        """단계 시작: 전체 상한을 이미 넘었으면 StepTimeout, 아니면 이 단계 상한 = min(지금+STEP_SEC, 전체 상한)."""
+        if self._limit_end is None:
+            return
+        self._step = step
+        now = time.monotonic()
+        if now >= self._limit_end:
+            raise StepTimeout(step, "전체 시간 초과")
+        self._step_end = min(now + STEP_SEC, self._limit_end)
+
+    def check_time(self) -> None:
+        if self._limit_end is None:
+            return
+        now = time.monotonic()
+        if now >= self._limit_end:
+            raise StepTimeout(self._step, "전체 시간 초과")
+        if self._step_end is not None and now >= self._step_end:
+            raise StepTimeout(self._step, f"단계 {STEP_SEC}초 초과")
 
     def screenshot(self, name: str, page=None) -> str:
         page = page or self.page
@@ -1731,6 +1787,27 @@ class GyeongriWeb:
                           data={"cells": cells, "dialogs": msgs})
 
     def upload_file(self, path: str | Path, dry_run: bool = False, known_nos=()) -> dict:
+        """_upload_file 을 시간 상한 안에서: 단계마다 STEP_SEC(90초), 전체 UPLOAD_SEC(3분).
+        넘으면 {'status': '실패', 'step': 'timeout'} — 저장을 누른 뒤면 등록됐을 수 있으니 '불명'.
+        (발행기 web 모드는 둘 다 1단계로 후퇴: 파일·상태 그대로 + '[자동업로드 실패: 시간 초과]')"""
+        self._saved = False
+        with self.limit(UPLOAD_SEC):
+            try:
+                return self._upload_file(path, dry_run=dry_run, known_nos=known_nos)
+            except StepTimeout as e:
+                saved = getattr(self, "_saved", False)
+                logger.warning("업로드 시간 초과: {} 단계 {} (저장 {})", e.step or "-", e.what,
+                               "누른 뒤 — 결과 불명" if saved else "전")
+                shot = ""
+                try:
+                    shot = self.screenshot("upload_timeout")
+                except Exception:  # noqa: BLE001
+                    pass
+                return {"status": "불명" if saved else "실패", "step": "timeout", "screenshot": shot,
+                        "note": f"시간 초과 — {e.step or '-'} 단계 {e.what}"
+                                + (" (저장은 누름 — 목록에서 등록 여부 확인 필요)" if saved else "")}
+
+    def _upload_file(self, path: str | Path, dry_run: bool = False, known_nos=()) -> dict:
         """우리 엑셀일괄등록 파일 업로드. 순서: 파일 읽기 → 로그인 확인 → 중복 확인(파일의 명세표 일자(=발행일) 목록에서
         같은 날짜·거래처·합계 — 우리가 이미 올려 기록한 명세표번호 known_nos 는 빼고 — 가 있으면 중단 '중복 의심') →
         엑셀일괄등록 → 파일 넣기 → 화면에 읽힌 내용 대조(다르면 등록 안 함) →
@@ -1750,13 +1827,16 @@ class GyeongriWeb:
             return fail("read_file", f"파일 읽기 실패: {e}")
         if not ours:
             return fail("read_file", "파일에 명세표가 없음")
+        self.begin_step("open")
         res = self.open()
         if not res.ok:
             return fail("open", res.note)
+        self.begin_step("login")
         res = self.ensure_logged_in()
         if not res.ok:
             return fail("login", res.note, res.screenshot)
         # ---- 중복 확인 (날짜별로 목록 조회)
+        self.begin_step("duplicate")
         listed_before: list[dict] = []
         for day in sorted({s["date"] for s in ours}):
             got = self.find_statements(day)
@@ -1770,9 +1850,13 @@ class GyeongriWeb:
                         f"{s['date']} {s['client']} {s['total']:,} → 기존 명세표번호 {r['no']}" for s, r in dups),
                     "nos": [r["no"] for _, r in dups], "duplicates": dups}
         # ---- 파일 넣기 → 대조
+        self.check_time()
+        self.begin_step("upload")
         res = self.load_upload_file(path)
         if not res.ok:
             return fail(res.data.get("step", "upload"), res.note, res.screenshot, ours=ours)
+        self.check_time()
+        self.begin_step("compare")
         grid, errs = grid_statements(res.data["cells"])
         problems = compare_upload(ours, grid, errs)
         fr = self._upload_frame()
@@ -1787,12 +1871,15 @@ class GyeongriWeb:
             return {**base, "status": "dry-run 일치", "step": "compare",
                     "note": f"화면에 읽힌 {len(grid)}장이 파일과 일치 — 저장 안 누름(화면 비움)"}
         # ---- 저장 (한 번만)
+        self.begin_step("save")
         uc = self.cfg["upload"]
         n_dialogs = len(self.dialogs)
         save = fr.locator(f"{uc['save']}:visible", has_text="저장")
         if not save.count():
             return {**base, "status": "실패", "step": "save", "note": "저장 버튼 못 찾음"}
         self.pause()
+        self.check_time()   # 누르기 직전 마지막 확인 — 누른 뒤의 시간 초과는 '불명'
+        self._saved = True
         save.first.click(timeout=5000)
         self.wait_for(lambda: len(self.dialogs) > n_dialogs or not fr.locator(uc["grid_rows"]).count(), timeout=60)
         self._settle()
@@ -1802,6 +1889,7 @@ class GyeongriWeb:
         msg = interpret_save_result(msgs)
         shot = self.screenshot("upload_saved")
         # ---- 목록 재조회로 확인
+        self.begin_step("verify")
         before_nos = {r["no"] for r in listed_before}
         new_rows = []
         for day in sorted({s["date"] for s in ours}):

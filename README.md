@@ -13,6 +13,8 @@ shhone-invoice-agent/
 ├── notifier.py           # SMS 알림 (NCP SENS: 파일 생성·확인 필요·일일 요약·오류 — sheets.yaml notify:)
 ├── dbmigrate.py          # DB 스키마 마이그레이션 전 자동 백업 (data/backups/, 30개 유지)
 ├── ops.py                # 운영: 실행 잠금·중지 요청·재시작 반복 감지·로그 회전·agent_ctl
+├── hangwatch.py          # 무응답 감시견: 4분 넘게 바퀴가 안 끝나면 스택 logs/hang_<시각>.txt·오류 문자·종료 코드 1
+├── aitest.py             # agent.py ai test — Claude API 연결 확인 (응답 시간·모델·오류·원인 추정)
 ├── scripts/              # run_agent.bat · agent_ctl.bat · install_task.ps1 · uninstall_task.ps1 (작업 스케줄러)
 │                         #   probe_gyeongri.py · record_steps.py (데스크톱 앱 조사 도구 — 웹 방식 전환 후 보조용)
 ├── feedback.py           # 경리나라 내려받기 → SQLite 적재
@@ -130,6 +132,13 @@ NUC가 켜지고 ss243으로 로그인되면 VS Code 없이 `agent.py run`이 �
   `중지 요청(data/agent.stop) → 일일 재시작(계획)` + `restarts.json`에 `planned_at` → 다음 시작(10분 안)은
   `일일 재시작(계획) 후 시작 — 재시작 반복 감지에서 셈하지 않음`. 정상 종료라 종료 문자도 없음. 5초 안에 안 끝나 강제 종료되면
   `agent_ctl`이 대신 표시. 재시작 후 첫 바퀴는 평소처럼 재시작 보호 모드. 손으로 `agent_ctl restart`해도 같은 취급(`stop`+`start`는 셈).
+- **외부 호출 시간 제한**: Claude 요청 45초·재시도 2회(일시 장애면 그 행은 이번 바퀴 건너뜀, 같은 행 3회 연속이면
+  견적확인필요 `[AI 응답 없음 — 재시도 중]` — 다음 바퀴에도 계속 시도), 구글 시트 요청 30초(넘으면 그 시트는 이번 바퀴 건너뜀),
+  경리나라 웹 단계마다 90초·업로드 전체 3분(넘으면 `[자동업로드 실패: 시간 초과]`로 1단계 후퇴, 저장을 누른 뒤면 `결과 불명`).
+- **무응답 감시견**: 메인 루프가 4분 넘게 바퀴를 못 끝내면(업로드 앞뒤는 진행으로 셈) ERROR 로그 + 모든 스레드 스택
+  `logs\hang_<시각>.txt` + 오류 문자 `[삼화AI] 에이전트 4분 무응답 — 재시작` → 종료 코드 1 → `run_agent.bat`이 60초 뒤 재시작.
+  파이썬 감시 스레드조차 못 도는 멈춤은 5분에 faulthandler가 `logs\hang_backstop.txt`를 남기고 끝냄(다음 시작 때 문자).
+  `agent_ctl status`에 `마지막 바퀴 완료: n초 전`. API 키·네트워크 확인은 `python agent.py ai test`.
 - 창은 보이지만 출력이 `run_stdout.log`로 가서 거의 비어 있다. 콘솔 출력은 경고 이상만(자세한 건 `logs\agent.log`).
 - 작업 스케줄러의 "실패 시 재시작"은 실행된 프로그램의 종료 코드로는 동작하지 않아서, 비정상 종료 재시작은 `run_agent.bat`이 직접 한다.
 

@@ -14,6 +14,8 @@
   결과는 최대 mid (config pricing.directive_ai_high: true면 high 허용), 산출근거 '[지시] AI-… | [지시 반영] …'.
 - temperature: Sonnet 5.5는 기본값이 아닌 temperature를 400으로 거절 → 보내지 않는다.
   thinking: max_tokens 300 안에서 답만 내도록 between_tools(사고 없음).
+- 클라이언트 timeout API_TIMEOUT(45초)·max_retries API_RETRIES(2). 시간 초과·연결 실패·429·5xx는 AiError(transient=True)
+  → pricer가 그 행을 이번 바퀴 건너뜀 (같은 행 3회 연속이면 '[AI 응답 없음 — 재시도 중]').
 - 호출마다 토큰·비용을 logs/ai_calls.jsonl에 한 줄씩 남긴다. 운영 호출은 하루 DAILY_LIMIT건까지,
   운영 첫날(로그에 운영 호출이 오늘 것뿐)은 FIRST_DAY_LIMIT건까지.
 """
@@ -38,6 +40,8 @@ CALL_LOG = ROOT / "logs" / "ai_calls.jsonl"
 
 MODEL = "claude-sonnet-5-5"
 MAX_TOKENS = 300
+API_TIMEOUT = 45.0           # 초 — 요청 하나 (연결·응답 포함). SDK 기본 600초면 바퀴가 10분씩 멈춤
+API_RETRIES = 2              # SDK 자동 재시도 (시간 초과·연결·429·5xx) → 최악 약 3×45초
 DAILY_LIMIT = 300            # 운영(source=ops) 하루 API 호출 상한
 FIRST_DAY_LIMIT = 60         # 운영 첫날 상한 (밀린 확정 행이 한꺼번에 AI로 가는 날)
 SAME_CLIENT_CASES = 8
@@ -81,7 +85,23 @@ _log_lock = threading.Lock()
 
 
 class AiError(RuntimeError):
-    """Claude 견적 실패 (API 오류·형식 오류·상한 초과) — 견적확인필요 사유."""
+    """Claude 견적 실패 (API 오류·형식 오류·상한 초과) — 견적확인필요 사유.
+    transient=True: 시간 초과·연결 실패·429·5xx — 내용 문제가 아니라 다음 바퀴에 다시 해 볼 일."""
+
+    def __init__(self, msg: str, transient: bool = False):
+        super().__init__(msg)
+        self.transient = transient
+
+
+def make_client(api_key: str | None = None, timeout: float = API_TIMEOUT, max_retries: int = API_RETRIES):
+    """anthropic.Anthropic — 시간 제한·재시도 고정 (운영·백테스트·agent.py ai test 공통)."""
+    import anthropic
+
+    if api_key is None:
+        from config.settings import settings
+
+        api_key = settings.ANTHROPIC_API_KEY
+    return anthropic.Anthropic(api_key=api_key or None, timeout=timeout, max_retries=max_retries)
 
 
 # ---------------------------------------------------------------- 참고 사례
@@ -325,11 +345,7 @@ class AiPricer:
         if not self.rules:
             self.rules = RULES_PATH.read_text(encoding="utf-8")
         if self.client is None:
-            import anthropic
-
-            from config.settings import settings
-
-            self.client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY or None)
+            self.client = make_client()
         self._count_lock = threading.Lock()
         self._today = (date.today(), calls_today(self.source, self.log_path))
         self._first_day = first_call_day(self.source, self.log_path)
@@ -380,11 +396,16 @@ class AiPricer:
         except anthropic.APIStatusError as e:
             rec.update(error=f"{e.status_code} {e.message}"[:200], cost_usd=0.0)
             log_call(rec, self.log_path)
-            raise AiError(f"AI API 오류 {e.status_code}") from e
+            raise AiError(f"AI API 오류 {e.status_code}", transient=e.status_code in (408, 409, 429)
+                          or e.status_code >= 500) from e
+        except anthropic.APITimeoutError as e:   # APIConnectionError의 하위 — 먼저 잡음
+            rec.update(error=f"timeout {API_TIMEOUT:g}s x{API_RETRIES + 1}", cost_usd=0.0)
+            log_call(rec, self.log_path)
+            raise AiError("AI 응답 시간 초과", transient=True) from e
         except anthropic.APIConnectionError as e:
             rec.update(error="connection", cost_usd=0.0)
             log_call(rec, self.log_path)
-            raise AiError("AI 연결 실패") from e
+            raise AiError("AI 연결 실패", transient=True) from e
         u = resp.usage
         cost = call_cost(u)
         rec.update(request_id=getattr(resp, "_request_id", None), stop_reason=resp.stop_reason,

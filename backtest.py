@@ -289,10 +289,10 @@ def write_outputs(rows: list[dict], year: int) -> tuple[Path, Path]:
 def fetch_tabs(cfg: dict, year: int) -> list[tuple[str, int, list[list[str]]]]:
     """임가공 시트 월 탭 전부 ('N월' + '당월'=오늘 달, 읽기 전용 get_all_values) → [(제목, 탭 연도, values)].
     year 탭 전부 + 그 앞 해 탭(올해 기준 이번 달보다 뒤 달 = 작년 12월 등)도 포함."""
-    import gspread
+    from watcher import sheets_client
 
     scfg = cfg["sheets"]["imgagong"]
-    gc = gspread.service_account(filename=cfg["common"]["credentials_file"])
+    gc = sheets_client(cfg["common"]["credentials_file"])
     sh = gc.open_by_key(scfg["spreadsheet_id"])
     wss = [ws for ws in sh.worksheets() if tab_month(ws.title)]
     years = tab_years([ws.title.strip() for ws in wss], year)

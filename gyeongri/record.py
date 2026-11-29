@@ -113,8 +113,8 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
     → {'시트/탭': [(셀 A1, 값), …]} (실제 쓴 셀). 읽은 뒤 행이 삭제·이동·수정돼 못 쓴 것은 빠짐(로그)."""
     from watcher import ST_ISSUED, SheetWriter
     if gc is None and not wss:
-        import gspread
-        gc = gspread.service_account(filename=cfg["common"]["credentials_file"])
+        from watcher import sheets_client
+        gc = sheets_client(cfg["common"]["credentials_file"])
     out: dict[str, int] = {}
     by_sheet: dict[tuple, list[dict]] = {}
     for b in assigned:
@@ -140,8 +140,8 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
         ws = (wss or {}).get(key)
         if ws is None or getattr(ws, "title", tab) != tab:
             if gc is None:
-                import gspread
-                gc = gspread.service_account(filename=cfg["common"]["credentials_file"])
+                from watcher import sheets_client
+                gc = sheets_client(cfg["common"]["credentials_file"])
             sh = gc.open_by_key(scfg["spreadsheet_id"])
             ws = sh.get_worksheet_by_id(int(gid)) if gid else sh.worksheet(tab)
         n = writer.flush(ws)

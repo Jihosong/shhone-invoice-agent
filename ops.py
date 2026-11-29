@@ -6,6 +6,8 @@
   프로세스에는 CTRL_BREAK를 보낼 수 없고 taskkill(/F 없이)은 콘솔 프로그램을 못 끄므로 파일로 신호.
 - 재시작 기록 data/restarts.json: 최근 시작 시각들. 10분 안에 3회 이상이면 오류 문자 1통 (반복이 끝날 때까지 다시 안 보냄,
   그동안 '치명적 종료' 문자도 보내지 않음 — 1분마다 재시작하며 문자 수백 통 나가는 것 방지).
+- 마지막 바퀴 data/heartbeat.json: run 루프가 바퀴마다 {pid, round_done_at, rounds} — status의 '마지막 바퀴 완료: n초 전'
+  (무응답 감시견 hangwatch.py가 4분 넘게 소식이 없으면 스택을 남기고 종료 코드 1).
 - 일일 재시작: 작업 스케줄러 "ShhoneInvoiceAgent-DailyRestart"가 매일 06:00 `agent_ctl.bat restart`. restart는 중지 파일
   2줄에 사유 'restart'를 적고, run 루프는 그 사유를 보면 로그 '일일 재시작(계획)' + restarts.json에 planned_at 표시
   → 다음 시작은 재시작 반복 감지에서 셈하지 않음 (정상 종료라 종료 문자도 없음). 5초 안에 안 끝나 강제 종료되면 ctl이 표시.
@@ -29,6 +31,7 @@ DATA = ROOT / "data"
 LOCK_PATH = DATA / "agent.lock"
 STOP_PATH = DATA / "agent.stop"
 RESTARTS_PATH = DATA / "restarts.json"
+HEARTBEAT_PATH = DATA / "heartbeat.json"
 TASK_NAME = "ShhoneInvoiceAgent"
 RESTART_TASK_NAME = "ShhoneInvoiceAgent-DailyRestart"   # scripts/install_task.ps1 이 같이 등록
 RESTART_AT = "06:00"
@@ -272,6 +275,34 @@ def storm_alerted(path: Path | None = None) -> bool:
     return bool(_load_restarts(path or RESTARTS_PATH).get("alerted_at"))
 
 
+# ---------------------------------------------------------------- 마지막 바퀴
+def write_heartbeat(rounds: int, path: Path | None = None, now: datetime | None = None, pid: int | None = None) -> None:
+    """바퀴 완료 기록 (임시 파일 → 교체, 읽는 쪽이 반쯤 쓴 파일을 보지 않게)."""
+    path = path or HEARTBEAT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"pid": pid or os.getpid(), "rounds": rounds,
+                               "round_done_at": (now or datetime.now()).isoformat(timespec="seconds")}),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def heartbeat_line(pid: int | None, path: Path | None = None, now: datetime | None = None) -> str:
+    """status 한 줄: '마지막 바퀴 완료: 12초 전 (바퀴 345)'. pid가 다르면(지난 실행 기록) 그렇다고 표시."""
+    try:
+        d = json.loads((path or HEARTBEAT_PATH).read_text(encoding="utf-8"))
+        at = datetime.fromisoformat(d["round_done_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "마지막 바퀴 완료: 기록 없음"
+    sec = max(0, int(((now or datetime.now()) - at).total_seconds()))
+    line = f"마지막 바퀴 완료: {sec}초 전 (바퀴 {d.get('rounds', '?')})"
+    if pid and d.get("pid") != pid:
+        line += f" — 지난 실행(PID {d.get('pid')}) 기록, 지금 실행은 아직 한 바퀴도 못 끝냄"
+    elif pid and sec > 240:
+        line += " — 4분 넘음: 멈췄을 수 있음 (감시견이 곧 재시작)"
+    return line
+
+
 def git_version(root: Path = ROOT) -> str:
     try:
         out = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=root, capture_output=True, text=True,
@@ -344,6 +375,7 @@ def ctl_status() -> int:
     print(f"작업 스케줄러 {TASK_NAME}: " + (st or "상태 알 수 없음") if code == 0 else
           f"작업 스케줄러 {TASK_NAME}: 등록 안 됨 (scripts\\install_task.ps1)")
     print(f"다음 일일 재시작: {next_daily_restart()} ({'등록됨' if task_registered(RESTART_TASK_NAME) else '안 됨'})")
+    print(heartbeat_line(pid))
     print("마지막 로그: " + (last_line(ROOT / "logs" / "agent.log") or "(없음)"))
     print(f"오늘 outbox 파일: {outbox_today(DATA / 'outbox')}개")
     return 0 if pid else 1

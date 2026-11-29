@@ -16,7 +16,7 @@ title ShhoneInvoiceAgent
 :loop
 python ops.py rotate logs\run_stdout.log 10485760
 echo [%date% %time%] run_agent.bat: start>> logs\run_stdout.log
-echo [%date% %time%] agent starting (output -> logs\run_stdout.log, details -> logs\agent.log)
+echo [%date% %time%] agent starting (output -^> logs\run_stdout.log, details -^> logs\agent.log)
 python agent.py run >> logs\run_stdout.log 2>&1
 set RC=%ERRORLEVEL%
 echo [%date% %time%] run_agent.bat: exit code %RC%>> logs\run_stdout.log

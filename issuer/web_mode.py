@@ -30,6 +30,7 @@ STEP_LABELS = {  # upload_file 단계 → 사람이 읽을 단계명
     "read_file": "파일 읽기", "open": "크롬 열기", "login": "로그인", "duplicate": "중복 확인", "find": "목록 조회",
     "list": "목록 조회", "list_dates": "목록 기간", "excel_upload": "엑셀일괄등록 이동", "upload": "파일 넣기",
     "compare": "대조", "save": "저장", "verify": "저장 확인", "exception": "예외", "duplicate": "중복 의심 — 확인",
+    "timeout": "시간 초과", "color": "색",
 }
 
 
@@ -93,10 +94,12 @@ class BrowserUploader:
             return {"status": "실패", "step": "exception", "note": f"{type(e).__name__}: {e}"}
 
     def set_color(self, nos: list[str], dates: dict[str, str]) -> bool:
-        from gyeongri.web import StepResult
+        from gyeongri.web import STEP_SEC, StepResult
         try:
-            out = self.web.set_color(nos, self.color, dates)
-        except Exception as e:  # noqa: BLE001
+            with self.web.limit(STEP_SEC):   # 색도 한 단계 — 90초 넘으면 색만 실패 (등록은 성공)
+                self.web.begin_step("color")
+                out = self.web.set_color(nos, self.color, dates)
+        except Exception as e:  # noqa: BLE001 — StepTimeout 포함
             logger.warning("색 지정 예외: {}", e)
             return False
         if isinstance(out, StepResult):
@@ -121,15 +124,18 @@ def count_print_waiting(cfg: dict, days: int | None = None) -> int | None:
     if headless_session():
         return None
     days = int(days or (cfg.get("issue") or {}).get("print_wait_days", 31))
+    from gyeongri.web import STEP_SEC
     web = GyeongriWeb()
     try:
-        res = web.open()
-        if res.ok:
-            res = web.ensure_logged_in()
-        if not res.ok:
-            return None
-        today = date.today()
-        rows = web.find_statements((today - timedelta(days=days)).isoformat(), end=today.isoformat())
+        with web.limit(STEP_SEC):   # 일일 요약용 — 90초 넘으면 None (StepTimeout은 아래 except)
+            web.begin_step("count")
+            res = web.open()
+            if res.ok:
+                res = web.ensure_logged_in()
+            if not res.ok:
+                return None
+            today = date.today()
+            rows = web.find_statements((today - timedelta(days=days)).isoformat(), end=today.isoformat())
         if isinstance(rows, StepResult):
             return None
         return sum(1 for r in rows if r.get("color") == "yellow")
@@ -198,8 +204,11 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
     up = (uploader_factory or (lambda: BrowserUploader(color)))()
     try:
         logger.info("issuer web 모드: {} 자동 업로드 시작 (명세표 {}장)", name, len(cands))
+        import hangwatch
         from gyeongri.statements import known_statement_nos
+        hangwatch.progress("업로드 시작")   # 업로드는 최대 3분 + 색 90초 — 감시견(4분)을 단계마다 새로
         res = up.upload(path, known_statement_nos(con))
+        hangwatch.progress("업로드 끝")
         status, step = res.get("status"), res.get("step", "")
         logger.info("issuer web 모드: {} → {} [{}] {}", name, status, step, res.get("note", ""))
         blocks = _block_dicts(cands, name)

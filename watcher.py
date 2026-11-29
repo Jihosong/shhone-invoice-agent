@@ -856,6 +856,18 @@ def load_client_master(con: sqlite3.Connection, extra_names=(), aliases: dict[st
 # Google Sheets API 할당량: 읽기·쓰기 각각 프로젝트당 300회/분, 사용자당 60회/분.
 # 서비스 계정 하나로 도는 에이전트는 '사용자' 하나 → 실제 한도는 60회/분 (넘으면 HTTP 429).
 SHEETS_LIMIT_PER_MIN = 60
+SHEETS_TIMEOUT = 30   # 초 — gspread HTTP 요청 하나 (기본 None = 무한 대기: 끊긴 연결에서 바퀴가 영영 멈춤)
+
+
+def sheets_client(credentials_file: str, timeout: float = SHEETS_TIMEOUT):
+    """서비스 계정 gspread 클라이언트 — 읽기·쓰기 요청과 토큰 갱신 모두 timeout초 상한.
+    넘으면 requests 예외 → 그 시트는 이번 바퀴 건너뜀 (읽기 연속 READ_FAIL_ALERT번이면 오류 문자)."""
+    gc = gspread.service_account(filename=credentials_file)
+    gc.set_timeout(timeout)
+    session = getattr(gc.http_client, "session", None)
+    if session is not None and hasattr(session, "_refresh_timeout"):
+        session._refresh_timeout = timeout   # google-auth 토큰 갱신 (기본 120초)
+    return gc
 
 
 class ApiMeter:
@@ -910,7 +922,7 @@ class Watcher:
         self.cfg = cfg
         self.common = cfg["common"]
         self.dry_run = dry_run
-        self.gc = gspread.service_account(filename=self.common["credentials_file"])
+        self.gc = sheets_client(self.common["credentials_file"])
         self.api = ApiMeter()
         self.api.install(self.gc)
         # True면 process_sheet가 시트 쓰기를 미뤄 두고(snapshots[key]['writer']) pricer가 같은 writer에 더한 뒤

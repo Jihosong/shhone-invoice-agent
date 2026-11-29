@@ -16,6 +16,9 @@ data/backtest/
 data/agent.lock
 data/agent.stop
 data/restarts.json
+data/heartbeat.json
+data/heartbeat.tmp
+data/*.db-journal
 data/probe/
 data/record/
 data/chrome-profile/
