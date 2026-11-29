@@ -13,6 +13,7 @@ shhone-invoice-agent/
 ├── notifier.py           # SMS 알림 (NCP SENS: 파일 생성·확인 필요·일일 요약·오류 — sheets.yaml notify:)
 ├── ops.py                # 운영: 실행 잠금·중지 요청·재시작 반복 감지·로그 회전·agent_ctl
 ├── scripts/              # run_agent.bat · agent_ctl.bat · install_task.ps1 · uninstall_task.ps1 (작업 스케줄러)
+│                         #   probe_gyeongri.py · record_steps.py (2단계 조사 도구 — 단독 실행)
 ├── feedback.py           # 경리나라 내려받기 → SQLite 적재
 ├── issuer/
 │   ├── excel_upload.py   # 엑셀 업로드
@@ -216,6 +217,36 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 공통메모는 `config/sheets.yaml`의 `issue.memo_text`를 명세표마다 첫 줄에만 그대로 넣는다(이어지는 품목 줄은 비움).
 끝의 `(AI)`로 월간 import(`feedback.py`)가 명세표 목록의 공통메모 열을 보고 AI 발행 건을 `statements.issued_by='AI'`로 표시한다
 (열이 없으면 건너뛰고 로그만). 묶음 추적은 DB(`issue_file_blocks`)로 한다.
+
+## 2단계 준비: 경리나라 창 조사·동작 기록 (단독 실행 도구)
+
+에이전트(`agent.py run`)와 무관하게 **NUC 데스크톱에서 로그인한 사용자 콘솔로** 실행한다(원격 서비스 세션·작업 스케줄러
+비대화형에서는 화면이 안 보인다). 경리나라를 켜고 로그인해 둔 상태에서:
+
+```bash
+python scripts/probe_gyeongri.py            # 창 찾기 → 전면 → UIA 트리 + win32 자식 창 트리 덤프 + 전체 스크린샷 + 요약
+python scripts/probe_gyeongri.py --list     # 보이는 최상위 창 목록(hwnd·pid·제목·클래스·실행 파일)
+python scripts/probe_gyeongri.py --from-file data/probe/tree_<시각>.txt   # 저장된 덤프만 다시 요약
+python scripts/record_steps.py              # "기록 중, F8 로 종료" → 평소대로 작업 → F8 (콘솔 Ctrl+C도 됨)
+```
+
+- **probe**: 경리나라 창은 제목이 회사명(`주식회사 …(사업자번호)`)이라, 제목에 `경리나라`가 든 창(숨은 `AI 경리나라`
+  TApplication 창 포함) 또는 실행 파일 경로에 `경리나라`가 든 프로세스의 보이는 창을 큰 순서로 잡는다(`--title`로 바꿈).
+  결과 `data/probe/tree_<시각>.txt`(줄마다 `[타입] name id class fw rect vis`, `[HWND]` 줄 = win32 자식 창, 크롬 렌더 창 아래엔
+  그 창의 UIA 트리) + `screen_<시각>.png`. 콘솔 요약: 최상위 창 수, UIA 컨트롤 총 수, 이름 있는 버튼·메뉴·입력칸 수,
+  UIA·HWND 클래스 분포, 기술 추정, 판정(`UIA 노출 양호 / 부분 / 거의 없음(화면 인식 필요)`).
+- **record**: 클릭·더블클릭·오른쪽 클릭·키 입력마다 시각·좌표·UIA 컨트롤(없으면 null)·좌표 아래 win32 창(클래스·글자·사각형)·
+  활성 창 제목 + 클릭 직전 전체 스크린샷(빨간 원)과 200×200 크롭(표시 없음 — 나중에 이미지 매칭 견본으로). 키는 글자를
+  남기지 않고 `텍스트 n글자 입력`·`Enter`·`Tab`·`Ctrl+V` 식으로만. 결과 `data/record/<시각>/steps.json`(단계마다 갱신) +
+  `step_NNN.png`/`step_NNN_crop.png`, 끝나면 `steps.md` 표. 훅은 입력을 가로채지 않고 콜백은 큐에 넣기만 하며, 화면은 별도
+  스레드가 0.2초마다 미리 떠 두고 클릭 시각 직전 프레임을 쓴다(`frame_age_ms`). F8은 기록 종료용이라 경리나라로도 전달된다.
+- 두 결과 폴더는 git 제외(`data/probe/`, `data/record/`). 필요 라이브러리: pywinauto·pywin32·pynput·pillow·mss.
+
+**2026-11-29 NUC 실측 (probe)**: 본창 `TMainForm` 하나, UIA 컨트롤 5개(창·타이틀바·크롬 렌더 창 Pane 3 — 속은 비어 있음),
+이름 있는 버튼·메뉴·입력칸 0. win32 자식 창 255개(보이는 것 98): `TcxControlScrollBar` 62 · `Tc1Panel` 52 · `TcxImage` 31 ·
+`Tc1Button` 23 … `TCEFWindowParent`/`CefBrowserWindow` 5. → 델파이 VCL(DevExpress) 껍데기 + 본문은 CEF(크롬 내장) 웹뷰,
+웹뷰 접근성은 꺼져 있음. 판정 **거의 없음(화면 인식 필요)**. 좌표 `ElementFromPoint`는 경리나라 위에서 '액세스 거부'가 나서
+record는 그 좌표의 HWND로 UIA를 다시 묻는다(상단 메뉴 = `TdxBarControl` '메뉴').
 
 ## 임가공 백테스트 정답지
 

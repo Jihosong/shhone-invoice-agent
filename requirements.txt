@@ -13,6 +13,9 @@ pyautogui
 mss
 pyperclip
 pywinauto
+pywin32
+pynput
+pillow
 loguru
 requests
 pytest

@@ -16,3 +16,5 @@ data/backtest/
 data/agent.lock
 data/agent.stop
 data/restarts.json
+data/probe/
+data/record/
