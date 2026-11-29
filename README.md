@@ -300,14 +300,19 @@ python agent.py gyeongri print <명세표번호…>   # 인쇄 → 초록·명�
 python agent.py gyeongri print-pending         # 우리가 올린 것 중 노랑(인쇄 대기) 전부
 ```
 
-- **인쇄**(`print_statements`, 2026-11-29 확인): 목록에서 그 줄만 체크 → ☰ → 인쇄 → 거래명세표 인쇄 → 전체 → 새 창
-  `trgm_print.jsp`(OZ HTML5 뷰어, 1장 = 공급자·공급받는자 반지 1쪽) → 툴바 `input.btnPRINT` → **OZ 자체 대화상자**(인쇄 범위)
-  '확인' → 서버가 PDF(`/oz70/server?requestServerPrint`)를 숨은 blob iframe에 넣고 **크롬 인쇄 대화상자**를 띄움.
-  그래서 전용 크롬을 `--kiosk-printing`으로 띄운다(없이 떠 있으면 인쇄 전에 닫고 다시 띄움 — 데스크톱 세션만) → 대화상자 없이
-  윈도우 기본 프린터(삼성 SL-M2030)로. 확인: 인쇄 전 프린터 상태(오프라인·용지 없음·걸림·토너 없음 … 이면 인쇄 안 하고 실패),
-  인쇄 뒤 기본 프린터 대기열에 새 작업이 들어왔다 빠지는지 최대 60초(`gyeongri/printer.py`). 1쪽 작업은 0.1초 관찰 사이에
-  지나가 버릴 수 있어 스풀러 누적 `TotalJobsPrinted`가 늘었는지도 본다. 60초 안에 안 빠지면 실패 + 그 작업을 대기열에서 지움.
+- **인쇄**(`print_statements`, 2026-11-29 확인·실제 인쇄 2장): 목록에서 그 줄만 체크 → ☰ → 인쇄 → 거래명세표 인쇄 → 전체 →
+  새 창 `trgm_print.jsp`(OZ HTML5 뷰어, 1장 = 공급자·공급받는자 반지 1쪽) → 툴바 맨 왼쪽 저장(`input.btnSAVEAS`) → OZ '저장'
+  대화상자(파일 형식 PDF·XLS·JPG) PDF → 확인 → 다운로드(`/oz70/server?requestServerExport`, 약 0.4초) →
+  `data/printed/YYYYMM/<명세표번호>_<거래처>_<금액>.pdf` 로 보관(영구 기록, git 제외, 쪽 수 확인 — 1쪽이 아니면 경고) →
+  SumatraPDF `-print-to-default -silent -exit-when-done <pdf>` 로 윈도우 기본 프린터(삼성 SL-M2030)에 조용히.
+  확인(`gyeongri/printer.py`): 인쇄 전 프린터 상태(오프라인·용지 없음·걸림·토너 없음 … 이면 인쇄 안 하고 실패), 인쇄 명령 직전부터
+  대기열을 0.1초 간격으로 보고 새 작업이 생겼다 빠지거나 스풀러 누적 `TotalJobsPrinted`가 늘면 성공(둘 중 하나). 60초 안에 안 되면
+  실패 + 남은 작업은 대기열에서 지움. 한 장 약 13초.
+  (뷰어 인쇄 아이콘 → OZ 인쇄 대화상자 → 숨은 PDF → 크롬 인쇄 경로는 `--kiosk-printing`으로도 대기열에 작업이 안 생겨 버림.)
   자동 인쇄: `issue.auto_print: true`면 web 모드 업로드 성공 직후 바로 (문자 '명세표 등록·인쇄 완료' 또는 등록 + '인쇄 실패').
+- **SumatraPDF**: 공식 배포처 https://www.sumatrapdfreader.org/download-free-pdf-viewer 의 3.6.1 64bit 포터블
+  (`https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip`, sha256 `98b33a51…877a544`, 서명 Krzysztof Kowalczyk).
+  exe가 20MB라 저장소에는 공식 zip(9.6MB)을 `tools/`에 두고, 처음 인쇄할 때 `tools/SumatraPDF.exe`로 풀어 쓴다(풀린 exe·설정 파일은 git 제외).
 
 - **크롬**: NUC에 설치된 크롬을 전용 프로필 `data/chrome-profile`(git 제외)로 `--remote-debugging-port=9333`(127.0.0.1) 띄우고
   playwright가 CDP로 붙는다(`gyeongri.cdp_port`). 사람이 쓰는 크롬 프로필은 건드리지 않는다. 파이썬이 끝나도 크롬 창은 남고

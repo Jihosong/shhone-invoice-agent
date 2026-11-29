@@ -1,4 +1,4 @@
-"""agent.py gyeongri upload / find / color / manager / status — 에이전트와 무관한 단독 명령.
+"""agent.py gyeongri upload / find / color / manager / print / status — 에이전트와 무관한 단독 명령.
 
 데스크톱 세션(크롬이 보이는 곳)에서 실행. SSH라면 일회성 예약 작업(/IT)으로.
 """

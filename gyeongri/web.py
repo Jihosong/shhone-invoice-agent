@@ -57,9 +57,9 @@ DEFAULTS = {
         "path": [["기능버튼", "인쇄", "거래명세표 인쇄", "전체@#layer_print_1"]],
         "row_checkbox": "tr#dataOneRow input[type=checkbox]",
         "viewer_url": "trgm_print.jsp",                 # 새 창 = OZ HTML5 리포트 뷰어
-        "print_button": "input.btnPRINT",               # 뷰어 툴바 '인쇄' → OZ 자체 대화상자(인쇄 범위)
-        "dialog_ok": ".ui-dialog:visible button:has-text('확인')",   # → 서버 PDF → 크롬 인쇄(window.print)
-        "kiosk_printing": True,                         # 크롬을 --kiosk-printing 으로 → 대화상자 없이 기본 프린터로
+        "save_button": "input.btnSAVEAS",               # 뷰어 툴바 맨 왼쪽 저장(디스크) → OZ '저장' 대화상자
+        "save_dialog": ".ui-dialog:visible",            # 파일 형식 select(PDF·XLS·JPG) + 확인 → requestServerExport 다운로드
+        "pdf_dir": "data/printed",                      # 받은 PDF 보관: <pdf_dir>/YYYYMM/<번호>_<거래처>_<금액>.pdf
         "queue_wait_sec": 60,                           # 대기열에 들어왔다가 빠지길 기다리는 최대 초
     },
     "list": {
@@ -153,27 +153,6 @@ def apply_profile_prefs(profile_dir) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return True
-
-KIOSK_FLAG = "--kiosk-printing"
-
-
-def chrome_cmdline(port: int, runner=None) -> str | None:
-    """원격 디버깅 포트 port 로 뜬 크롬 본 프로세스의 명령줄 (못 찾으면 None). WMI(PowerShell) — 세션 0에서도 보임."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -like '*--remote-debugging-port={int(port)}*' -and "
-          "$_.CommandLine -notlike '*--type=*' } | Select-Object -First 1 -ExpandProperty CommandLine")
-    try:
-        if runner is not None:
-            out = runner(ps)
-        else:
-            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
-                                 timeout=20, creationflags=0x08000000).stdout   # CREATE_NO_WINDOW
-    except Exception as e:  # noqa: BLE001
-        logger.warning("크롬 명령줄 확인 실패: {}", e)
-        return None
-    out = (out or "").strip()
-    return out or None
-
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -621,10 +600,7 @@ class GyeongriWeb:
         args = [self._chrome_path(), f"--remote-debugging-port={int(self.cfg['cdp_port'])}",
                 "--remote-debugging-address=127.0.0.1", f"--user-data-dir={prof}", "--start-maximized",
                 "--window-size=1920,1080", "--no-first-run", "--no-default-browser-check",
-                "--disable-popup-blocking"]
-        if self.kiosk_wanted():
-            args.append(KIOSK_FLAG)   # 인쇄 대화상자 없이 기본 프린터로 바로 (명세표 인쇄)
-        args.append("about:blank")
+                "--disable-popup-blocking", "about:blank"]
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP — 파이썬이 끝나도 크롬은 남김
         try:
             subprocess.Popen(args, creationflags=flags | 0x01000000, close_fds=True)  # + BREAKAWAY_FROM_JOB
@@ -1414,40 +1390,6 @@ class GyeongriWeb:
                                 "dialogs": msgs, "dump": snap_res.data.get("path"), "window_shots": shots})
 
     # ================================================================== 인쇄 (명세표번호로)
-    def kiosk_wanted(self) -> bool:
-        return bool(self.cfg["print"].get("kiosk_printing", True))
-
-    def kiosk_active(self) -> bool | None:
-        """떠 있는 전용 크롬에 --kiosk-printing 이 있나 (못 알아내면 None)."""
-        cmd = chrome_cmdline(int(self.cfg["cdp_port"]))
-        return None if cmd is None else KIOSK_FLAG in cmd
-
-    def ensure_kiosk(self) -> StepResult:
-        """인쇄 전: 크롬이 --kiosk-printing 없이 떠 있으면 닫고 그 플래그로 다시 띄운 뒤 로그인까지 (데스크톱 세션만)."""
-        if not self.kiosk_wanted():
-            return StepResult(True, "kiosk_printing 꺼짐(설정)")
-        st = self.kiosk_active()
-        if st:
-            return StepResult(True, "크롬 --kiosk-printing 켜짐")
-        if st is None:
-            logger.warning("크롬 명령줄을 못 읽음 — --kiosk-printing 확인 없이 진행 (인쇄 대화상자가 뜨면 실패로 처리)")
-            return StepResult(True, "크롬 명령줄 확인 못 함")
-        if self.remote_session():
-            return StepResult(False, "크롬이 --kiosk-printing 없이 떠 있음 — 데스크톱 세션에서 실행해야 재시작 가능",
-                              data={"step": "kiosk"})
-        logger.info("인쇄: 크롬을 --kiosk-printing 으로 재시작")
-        if not self._close_running_chrome():
-            return StepResult(False, "크롬 재시작 실패(닫기) — --kiosk-printing 못 켬", data={"step": "kiosk"})
-        self.browser = self.context = self.page = None
-        res = self.open()
-        if res.ok:
-            res = self.ensure_logged_in()
-        if not res.ok:
-            return res
-        if self.kiosk_active() is False:
-            return StepResult(False, "크롬을 다시 띄웠는데도 --kiosk-printing 없음", data={"step": "kiosk"})
-        return StepResult(True, "크롬 --kiosk-printing 으로 재시작함")
-
     def _viewer_pages(self) -> list:
         url = self.cfg["print"]["viewer_url"]
         out = []
@@ -1460,7 +1402,7 @@ class GyeongriWeb:
         return out
 
     def close_viewers(self) -> int:
-        """남아 있는 OZ 뷰어 창·크롬 인쇄 미리보기 닫기 (같은 이름 창이면 사이트가 새 창 대신 재사용해 버림)."""
+        """남아 있는 OZ 뷰어 창 닫기 (같은 이름 창이면 사이트가 새 창 대신 재사용해 버림)."""
         n = 0
         for p in self._viewer_pages():
             try:
@@ -1470,15 +1412,6 @@ class GyeongriWeb:
                 pass
         return n
 
-    def print_preview_open(self) -> bool:
-        """크롬 인쇄 미리보기(chrome://print) 창이 떠 있나 — 떠 있으면 --kiosk-printing 이 안 먹은 것."""
-        try:
-            import urllib.request
-            with urllib.request.urlopen(f"http://127.0.0.1:{int(self.cfg['cdp_port'])}/json/list", timeout=3) as r:
-                return any(t.get("url", "").startswith("chrome://print") for t in json.loads(r.read().decode()))
-        except Exception:  # noqa: BLE001
-            return False
-
     def _uncheck_rows(self, fr) -> None:
         boxes = fr.locator(f"{self.cfg['print']['row_checkbox']}:checked")
         for _ in range(boxes.count()):
@@ -1487,24 +1420,28 @@ class GyeongriWeb:
             except Exception:  # noqa: BLE001
                 break
 
+    def pdf_path(self, no: str, client: str, total: int, day: datetime | None = None) -> Path:
+        """보관 경로 data/printed/YYYYMM/<명세표번호>_<거래처>_<금액>.pdf."""
+        base = Path(self.cfg["print"].get("pdf_dir") or "data/printed")
+        base = base if base.is_absolute() else ROOT / base
+        return base / f"{(day or datetime.now()):%Y%m}" / f"{no}_{_safe_name(client)}_{int(total)}.pdf"
+
     def print_statements(self, nos: list[str], dates: dict[str, str] | None = None,
-                         queue=None) -> list[dict] | StepResult:
-        """명세표번호마다 한 장씩 인쇄: 목록에서 그 줄만 체크 → ☰ 인쇄 → 거래명세표 인쇄 → 전체 → 새 창 OZ 뷰어 →
-        툴바 인쇄 → OZ 대화상자 '확인' → (서버 PDF → 크롬 인쇄, --kiosk-printing 이라 대화상자 없이 기본 프린터)
-        → 기본 프린터 대기열에 들어왔다가 빠지는지 최대 queue_wait_sec 확인.
-        → [{no, ok, reason, seconds, queue}] / 화면·프린터 준비 실패면 StepResult."""
-        from gyeongri.printer import PrinterQueue
+                         queue=None, sender=None) -> list[dict] | StepResult:
+        """명세표번호마다 한 장씩: 목록에서 그 줄만 체크 → ☰ 인쇄 → 거래명세표 인쇄 → 전체 → 새 창 OZ 뷰어 →
+        툴바 저장(디스크) → OZ '저장' 대화상자 파일 형식 PDF → 확인 → 다운로드(PDF, data/printed/ 에 보관) →
+        SumatraPDF 로 기본 프린터에 조용히 인쇄 → 대기열에 작업이 생겼다 빠지거나 스풀러 인쇄 수가 늘면 성공.
+        → [{no, ok, reason, seconds, pdf, pages, queue}] / 화면·프린터 준비 실패면 StepResult."""
+        from gyeongri.printer import PrinterQueue, SumatraSender
         pc = self.cfg["print"]
         try:
             queue = queue or PrinterQueue()
             ready = queue.check_ready()
+            sender = sender or SumatraSender()
         except Exception as e:  # noqa: BLE001
-            return StepResult(False, f"프린터 확인 실패: {type(e).__name__}: {e}", data={"step": "printer"})
+            return StepResult(False, f"프린터 준비 실패: {type(e).__name__}: {e}"[:120], data={"step": "printer"})
         if ready:
             return StepResult(False, f"프린터 {ready}", data={"step": "printer"})
-        res = self.ensure_kiosk()
-        if not res.ok:
-            return res
         found = self.locate([str(n) for n in nos], dates)
         if isinstance(found, StepResult):
             return found
@@ -1523,71 +1460,77 @@ class GyeongriWeb:
                 except Exception:  # noqa: BLE001
                     pass
             try:
-                out.append(self._print_one(no, queue, float(pc.get("queue_wait_sec") or 60)))
+                out.append(self._print_one(no, found[no], queue, sender, float(pc.get("queue_wait_sec") or 60)))
             except Exception as e:  # noqa: BLE001 — 한 장 실패가 나머지를 막지 않게
                 logger.exception("인쇄 예외 {}", no)
                 out.append({"no": no, "ok": False, "reason": f"예외 {type(e).__name__}", "seconds": 0.0})
                 self.close_viewers()
         return out
 
-    def _print_one(self, no: str, queue, wait_sec: float) -> dict:
+    def download_pdf(self, no: str, row: dict) -> tuple[Path | None, str]:
+        """목록 줄 → OZ 뷰어 → 저장 → PDF 다운로드 → 보관 경로. (경로, '') 또는 (None, 실패 사유)."""
         pc = self.cfg["print"]
-        t0 = time.monotonic()
-        work = self.page
-        out = {"no": no, "ok": False, "reason": "", "seconds": 0.0}
-
-        def fail(reason: str) -> dict:
-            r = self._fail("print", f"{no} {reason}")
-            out.update(reason=reason, screenshot=r.screenshot, seconds=round(time.monotonic() - t0, 1))
-            return out
-
-        self.close_viewers()
         fr = self._list_frame()
         if fr is None:
-            return fail("목록 화면 아님")
+            return None, "목록 화면 아님"
         idx = self._row_index(fr, no)
         if idx < 0:
-            return fail("목록 줄 위치 못 찾음")
-        self._uncheck_rows(fr)   # 그 한 줄만 인쇄되게
+            return None, "목록 줄 위치 못 찾음"
+        self._uncheck_rows(fr)   # 그 한 줄만
         box = fr.locator(self.cfg["list"]["row"]).nth(idx).locator("input[type=checkbox]").first
         self.pause()
         box.check(timeout=4000)
         new_pages: list = []
+
         def on_page(p):
             new_pages.append(p)
+
         self.context.on("page", on_page)
         try:
             res = self.run_paths(pc.get("path") or [])
             if not res.ok:
-                return fail("인쇄 메뉴 못 찾음: " + res.note)
+                return None, "인쇄 메뉴 못 찾음: " + res.note
             viewer = self.wait_for(lambda: (new_pages or self._viewer_pages() or [None])[0], timeout=20)
             if viewer is None:
-                return fail("인쇄 뷰어 창이 안 뜸")
-            btn = viewer.locator(pc["print_button"])
+                return None, "인쇄 뷰어 창이 안 뜸"
+            btn = viewer.locator(pc["save_button"])
             if not self.wait_for(lambda: btn.count() > 0 and btn.first.is_visible(), timeout=45):
-                return fail("뷰어 인쇄 버튼이 안 보임")
+                return None, "뷰어 저장 버튼이 안 보임"
             self._settle(viewer, 1000)
-            before = queue.job_ids()
             self.pause()
             btn.first.click(timeout=5000)
-            ok_btn = viewer.locator(pc["dialog_ok"])
-            if not self.wait_for(lambda: ok_btn.count() > 0, timeout=15):
-                return fail("OZ 인쇄 대화상자가 안 뜸")
+            dlg = viewer.locator(pc["save_dialog"])
+            if not self.wait_for(lambda: dlg.count() > 0, timeout=15):
+                return None, "OZ 저장 대화상자가 안 뜸"
+            sel = dlg.first.locator("select")
+            if sel.count():
+                labels = sel.first.locator("option").all_inner_texts()
+                pdf = next((t for t in labels if "pdf" in t.lower()), None)
+                if pdf is None:
+                    return None, "저장 형식에 PDF 없음"
+                sel.first.select_option(label=pdf)
             self.pause()
-            ok_btn.first.click(timeout=5000)
-            w = queue.watch(before, timeout=wait_sec, appear_timeout=min(30.0, wait_sec))
-            out["queue"] = w.summary()
-            if not w.ok and not w.seen and self.print_preview_open():
-                w.reason = "크롬 인쇄 대화상자가 뜸(--kiosk-printing 아님)"
-            out.update(ok=w.ok, reason=w.reason, job=w.job, pages=w.pages)
-            if not w.ok:
-                r = self._fail("print", f"{no} {w.reason}")
-                out["screenshot"] = r.screenshot
+            with viewer.expect_download(timeout=60000) as d:
+                dlg.first.locator("button", has_text="확인").first.click(timeout=5000)
+            dest = self.pdf_path(no, row.get("client") or "", int(row.get("total") or 0))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            d.value.save_as(str(dest))
+            return dest, ""
         finally:
             try:
                 self.context.remove_listener("page", on_page)
             except Exception:  # noqa: BLE001
                 pass
+
+    def _print_one(self, no: str, row: dict, queue, sender, wait_sec: float) -> dict:
+        from gyeongri.printer import pdf_pages
+        t0 = time.monotonic()
+        work = self.page
+        out = {"no": no, "ok": False, "reason": "", "seconds": 0.0}
+        self.close_viewers()
+        try:
+            pdf, why = self.download_pdf(no, row)
+        finally:
             self.close_viewers()
             self.page = work if work is not None and not work.is_closed() else (self._main_page() or self.page)
             try:
@@ -1596,9 +1539,28 @@ class GyeongriWeb:
                     self._uncheck_rows(fr)
             except Exception:  # noqa: BLE001
                 pass
+        if pdf is None:
+            r = self._fail("print", f"{no} {why}")
+            out.update(reason=why, screenshot=r.screenshot, seconds=round(time.monotonic() - t0, 1))
+            return out
+        pages = pdf_pages(pdf)
+        out.update(pdf=str(pdf), pages=pages, download_sec=round(time.monotonic() - t0, 1))
+        if pages == 0:
+            out.update(reason="받은 PDF가 비었거나 깨짐", seconds=round(time.monotonic() - t0, 1))
+            return out
+        if pages != 1:
+            logger.warning("인쇄 {} PDF {}쪽 (1쪽 예상) — 그대로 인쇄", no, pages)
+        before = queue.job_ids()              # 인쇄 명령 전: 대기열·스풀러 인쇄 수
+        proc = sender.start(pdf)
+        w = queue.watch(before, timeout=wait_sec, appear_timeout=min(30.0, wait_sec))
+        rc, err = sender.finish(proc)
+        out["queue"] = w.summary()
+        out.update(ok=w.ok, reason=w.reason, job=w.job)
+        if not w.ok and err:
+            out["reason"] = f"{w.reason} / {err}"
         out["seconds"] = round(time.monotonic() - t0, 1)
-        logger.info("인쇄 {} → {} ({}초) {}", no, "성공" if out["ok"] else f"실패({out['reason']})", out["seconds"],
-                    out.get("queue", ""))
+        logger.info("인쇄 {} → {} ({}초) PDF {} {}쪽, {}", no, "성공" if out["ok"] else f"실패({out['reason']})",
+                    out["seconds"], pdf, pages, out["queue"])
         return out
 
     # ================================================================== 목록 조회

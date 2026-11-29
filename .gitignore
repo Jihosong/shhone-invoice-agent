@@ -23,3 +23,8 @@ data/probe/
 data/record/
 data/chrome-profile/
 data/backups/
+tools/SumatraPDF.exe
+tools/SumatraPDF.tmp
+tools/SumatraPDF-settings.txt
+tools/sumatrapdfcache/
+data/printed/

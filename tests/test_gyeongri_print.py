@@ -1,7 +1,7 @@
 """명세표 인쇄 (gyeongri print / print-pending / web 모드 자동 인쇄) — 브라우저·프린터는 가짜.
 
 대기열 관찰(들어왔다 빠짐·안 들어옴·용지 없음으로 막힘), 프린터 상태 글자, 성공 → 초록·명세표인쇄완료(AI)·printed_at,
-실패 → 노랑·명세표발행완료(AI) 그대로 + 문자, 자동 인쇄 문자, 크롬 --kiosk-printing 확인.
+실패 → 노랑·명세표발행완료(AI) 그대로 + 문자, 자동 인쇄 문자, PDF 쪽 수·SumatraPDF 명령.
 """
 import sqlite3
 from contextlib import contextmanager
@@ -108,7 +108,7 @@ def test_watch_job_too_fast_for_queue_but_spooler_counted():
     counts = iter([10] + [10] * 3 + [11] * 100)
     q = queue(spool, counter=lambda: next(counts))
     w = q.watch(q.job_ids(), timeout=60)
-    assert w.ok and w.seen and "스풀러" in w.job and w.seconds < 5
+    assert w.ok and w.counted and not w.seen and w.seconds < 5 and "스풀러 인쇄 수 +1" in w.summary()
 
 
 def test_spooler_counter_parse():
@@ -135,31 +135,59 @@ def test_check_ready_blocks_offline():
     assert queue(FakeSpool({0: ([], 0)})).check_ready() == ""
 
 
-# ---------------------------------------------------------------- 크롬 --kiosk-printing
-def test_chrome_cmdline_and_kiosk_flag(monkeypatch):
-    line = r'"C:\chrome.exe" --remote-debugging-port=9333 --user-data-dir=x --kiosk-printing about:blank'
-    assert gweb.chrome_cmdline(9333, runner=lambda ps: line + "\r\n") == line
-    assert gweb.chrome_cmdline(9333, runner=lambda ps: "") is None
+# ---------------------------------------------------------------- PDF·SumatraPDF
+def test_pdf_pages(tmp_path):
+    one = tmp_path / "a.pdf"
+    one.write_bytes(b"%PDF-1.4\n1 0 obj << /Type /Pages /Kids [2 0 R] >>\n2 0 obj << /Type /Page >>\n%%EOF")
+    two = tmp_path / "b.pdf"
+    two.write_bytes(b"%PDF-1.4 << /Type/Pages >> << /Type/Page >> << /Type /Page /X 1 >>")
+    bad = tmp_path / "c.pdf"
+    bad.write_bytes(b"<html>error</html>")
+    assert pr.pdf_pages(one) == 1 and pr.pdf_pages(two) == 2
+    assert pr.pdf_pages(bad) == 0 and pr.pdf_pages(tmp_path / "none.pdf") == 0
+
+
+def test_sumatra_args_and_exit_codes(tmp_path):
+    calls = []
+
+    class Proc:
+        def __init__(self, rc=0, hang=False):
+            self.rc, self.hang, self.killed = rc, hang, False
+
+        def wait(self, timeout):
+            if self.hang:
+                raise pr.subprocess.TimeoutExpired("x", timeout)
+            return self.rc
+
+        def kill(self):
+            self.killed = True
+
+    snd = pr.SumatraSender(exe=tmp_path / "SumatraPDF.exe", popen=lambda a, **kw: calls.append(a) or Proc())
+    proc = snd.start(tmp_path / "x.pdf")
+    assert calls[0][1:] == ["-print-to-default", "-silent", "-exit-when-done", str(tmp_path / "x.pdf")]
+    assert snd.finish(proc) == (0, "")
+    assert snd.finish(Proc(rc=1)) == (1, "SumatraPDF 종료 코드 1")
+    hung = Proc(hang=True)
+    assert snd.finish(hung)[1].endswith("응답 없음") and hung.killed
+
+
+def test_ensure_sumatra_unpacks_from_zip(tmp_path):
+    import zipfile
+    z = tmp_path / "s.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("SumatraPDF-9-64.exe", b"MZ fake")
+    exe = pr.ensure_sumatra(tmp_path / "SumatraPDF.exe", z)
+    assert exe.read_bytes() == b"MZ fake"
+    with pytest.raises(FileNotFoundError):
+        pr.ensure_sumatra(tmp_path / "other.exe", tmp_path / "없음.zip")
+
+
+def test_pdf_archive_path():
+    from datetime import datetime
     w = gweb.GyeongriWeb(gweb.load_config())
-    monkeypatch.setattr(gweb, "chrome_cmdline", lambda port: line)
-    assert w.kiosk_active() is True and w.ensure_kiosk().ok
-    monkeypatch.setattr(gweb, "chrome_cmdline", lambda port: line.replace(" --kiosk-printing", ""))
-    assert w.kiosk_active() is False
-    monkeypatch.setattr(gweb.GyeongriWeb, "remote_session", staticmethod(lambda: True))
-    res = w.ensure_kiosk()
-    assert not res.ok and "kiosk-printing" in res.note     # SSH에서는 재시작 안 함
-
-
-def test_launch_args_include_kiosk(monkeypatch, tmp_path):
-    seen = {}
-    cfg = {**gweb.load_config(), "profile_dir": str(tmp_path / "prof")}
-    w = gweb.GyeongriWeb(cfg)
-    monkeypatch.setattr(gweb.GyeongriWeb, "remote_session", staticmethod(lambda: False))
-    monkeypatch.setattr(w, "_chrome_path", lambda: "chrome.exe")
-    monkeypatch.setattr(w, "_port_open", lambda: True)
-    monkeypatch.setattr(gweb.subprocess, "Popen", lambda args, **kw: seen.setdefault("args", args))
-    w._launch_chrome()
-    assert gweb.KIOSK_FLAG in seen["args"] and seen["args"][-1] == "about:blank"
+    p = w.pdf_path("202611291353210310023210", "테스트거래처(삼화)", 165000, datetime(2026, 11, 29))
+    assert p.parent.name == "202611" and p.parent.parent.name == "printed"
+    assert p.name == "202611291353210310023210_테스트거래처_삼화__165000.pdf"
 
 
 # ---------------------------------------------------------------- 기록 (DB)
@@ -216,7 +244,7 @@ class FakeWeb:
     def begin_step(self, step):
         pass
 
-    def print_statements(self, nos, dates=None, queue=None):
+    def print_statements(self, nos, dates=None, queue=None, sender=None):
         if self.step_fail:
             return gweb.StepResult(False, self.step_fail, data={"step": "printer"})
         out = []
@@ -339,7 +367,7 @@ def test_auto_print_off_keeps_old_behaviour(tmp_path):
 
 def test_auto_print_exception_counts_as_failure(tmp_path):
     class Boom(FakeWeb):
-        def print_statements(self, nos, dates=None, queue=None):
+        def print_statements(self, nos, dates=None, queue=None, sender=None):
             raise gweb.StepTimeout("print", "150초")
 
     web = Boom()
