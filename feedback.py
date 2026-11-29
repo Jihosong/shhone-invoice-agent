@@ -253,7 +253,8 @@ CREATE INDEX IF NOT EXISTS ix_stm_key ON statements(date, reg_no);
 """
 
 # lines.source: 'export' = 품목별판매현황 import, 'sheet' = 시트 확정 단가 즉시 학습(sheet_lines.py, row_id=시트 행)
-LINES_EXTRA = {"reg_no": "TEXT", "spec_norm": "TEXT", "category": "TEXT", "row_id": "TEXT"}
+# seq: sheet 줄의 품목 순번 (한 시트 행의 '+' 다품목 → 같은 row_id, seq 1·2·3). export 줄은 NULL
+LINES_EXTRA = {"reg_no": "TEXT", "spec_norm": "TEXT", "category": "TEXT", "row_id": "TEXT", "seq": "INTEGER"}
 # source: 'import' = 명세표 목록, 'manual' = agent.py clients add, 'list' = 거래처 목록에만 있음(명세표 없음)
 # ceo_name: 대표자명 (거래처 목록 import) — 시트 '거래처(대표명)'으로 동명 구분
 CLIENTS_EXTRA = {"source": "TEXT", "ceo_name": "TEXT"}

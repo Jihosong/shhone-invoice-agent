@@ -188,20 +188,15 @@ def test_od_rows_split_on_bore():
 
 
 # ---------------------------------------------------------------- 파서: '+'로 이어진 Ø
-def test_plus_joined_dias_share_following_qty_with_warning():
-    from loguru import logger
+def test_plus_joined_dias_single_qty_is_unknown():
+    """수량 하나를 여러 품목이 나눠 가질 수 없음 → 앞 품목은 수량 없음 → '[다품목 갯수 불명]'."""
+    from pricer_job import MULTI_QTY_UNKNOWN, multi_problem
 
-    msgs = []
-    hid = logger.add(lambda m: msgs.append(str(m)), level="WARNING")
-    try:
-        segs = item_segments("Ø67 / 1개 + Ø45 + Ø25 / 3개")
-    finally:
-        logger.remove(hid)
-    assert segs == [("", "Ø67 / 1개"), ("", "Ø45 / 3개"), ("", "Ø25 / 3개")]
-    assert any("품목 2개에 수량 '3개' 하나" in m for m in msgs)
-    assert [(s.dia, s.qty) for s in split_items(job("Ø67 / 1개 + Ø45 + Ø25 / 3개"))] == [
-        (67.0, 1), (45.0, 3), (25.0, 3)]
-    assert item_count({"spec_qty": "Ø67 / 1개 + Ø45 + Ø25 / 3개"}) == 3
+    e = "Ø67 / 1개 + Ø45 + Ø25 / 3개"
+    assert item_segments(e) == [("", "Ø67 / 1개"), ("", "Ø45"), ("", "Ø25 / 3개")]
+    assert [(s.dia, s.qty) for s in split_items(job(e))] == [(67.0, 1), (45.0, None), (25.0, 3)]
+    assert item_count({"spec_qty": e}) == 3
+    assert multi_problem({"spec_qty": e}) == MULTI_QTY_UNKNOWN
 
 
 def test_plus_joined_dias_qty_in_order_and_each():

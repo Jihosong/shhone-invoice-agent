@@ -50,8 +50,18 @@ HUMAN_KEEP_DAYS = 90  # 이 기간 안의 사람 단가는 재견적 대신 복�
 HUMAN_METHODS = ("사람수정", "사람확인")
 
 CONF_RANK = {"low": 0, "mid": 1, "high": 2}
-MULTI_MAX_CONF = "mid"   # 다품목 한 행 (E에 '+'로 품목 여럿) confidence 상한 → 항상 견적확인필요
-_MISMATCH_RE = re.compile(r"^단가 개수 불일치 \([^)]*\) \| ")
+CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"   # 다품목 산출근거 품목 번호
+# 사람 단가 개수 불일치 / 다품목 견적 불가 표시 (옛 표기 '단가 개수 불일치 (단가 2개 ≠ 품목 3개) | '도 뗌)
+_MISMATCH_RE = re.compile(r"^(?:단가 개수 불일치 \([^)]*\)|\[단가 개수 불일치: [^\]]*\]|\[다품목 [^\]]*\]) \| ")
+
+
+def mismatch_note(n_items: int, n_prices: int) -> str:
+    return f"[단가 개수 불일치: 품목 {n_items}, 단가 {n_prices}]"
+
+
+def price_count_ok(price: str, n_items: int) -> bool:
+    """사람 단가 칸: 숫자 하나(모든 품목 같은 단가) 또는 '/'로 품목 수만큼."""
+    return len(price.split("/")) in (1, n_items)
 
 
 def _job_body(body: str) -> str:
@@ -65,9 +75,10 @@ def _job_body(body: str) -> str:
 
 
 def awaiting_human(body: str) -> bool:
-    """단가는 적혀 있고 사람 확인을 기다리는 행: 가견적, 또는 사람 단가 유지 + 재확인 (watcher 견적 이후 변경)."""
+    """단가는 적혀 있고 사람 확인을 기다리는 행: 가견적, 사람 단가 유지 + 재확인 (watcher 견적 이후 변경),
+    또는 단가 개수 불일치·다품목 견적 불가 표시 (사람이 단가를 적고 상태 칸을 비워도 단가를 지우지 않고 다시 검사)."""
     body = split_raydex(body)[1]
-    return bool(GAGYEON_RE.match(body) or RECHECK_RE.match(body))
+    return bool(GAGYEON_RE.match(body) or RECHECK_RE.match(body) or _MISMATCH_RE.match(body))
 
 
 def _fmt_won(price: str) -> str:
@@ -569,9 +580,13 @@ class Pricer:
         """JobInput → (단가 칸, 산출근거, 상태, method, confidence). 사다리 → 미결이면 Claude.
         confidence high만 견적완료, mid/low는 '[가견적-mid/low]' + 견적확인필요, 실패는 단가 없이 견적확인필요.
         max_conf: AI 결과 confidence 상한 (보류-미등록 가견적 → mid). 사다리의 max_conf와 둘 중 낮은 쪽."""
-        from pricer_job import split_items
+        from pricer_job import multi_problem, split_items
 
         segs = split_items(inp)
+        if len(segs) > 1 and (problem := multi_problem(inp.raw)):
+            # 품목 4개 이상 / 품목별 수량 모름 → 견적하지 않음 (AI 비용 없음), 사람이 줄을 나누거나 수량을 적게
+            src = inp.raw.get("spec_qty") or inp.raw.get("main_msg")
+            return "", f"{problem} | 다품목 {len(segs)}품목: {src}", ST_CHECK, "다품목", ""
         rx_client = raydex_client(self.cfg)
         rx = [raydex_similar(s, index, cutoff, rx_client) for s in segs] if rx_client else [None] * len(segs)
         if any(rx):
@@ -579,7 +594,7 @@ class Pricer:
             logger.info("레이덱스 유사품 거래처={} 입력 {!r} → {} (최대 {})", inp.client or "-",
                         inp.raw.get("spec_qty") or inp.raw.get("main_msg"), raydex_mark(ln).strip(), RAYDEX_MAX_CONF)
         if len(segs) > 1:
-            out = self.quote_job_multi(inp, segs, index, cutoff, rx)
+            out = self.quote_job_multi(inp, segs, index, cutoff, rx, max_conf)
         else:
             out = self._quote_job_one(inp, index, cutoff, max_conf, rx[0])
         if not any(rx):
@@ -619,30 +634,28 @@ class Pricer:
             return price, q.label(), ST_QUOTED, q.method, q.confidence
         return price, f"{gagyeon_tag(q.confidence)} {q.label()}", ST_CHECK, q.method, q.confidence or ""
 
-    def quote_job_multi(self, inp, segs, index, cutoff, rx=None) -> tuple[str, str, str, str, str]:
-        """다품목 한 행 (E에 '+'로 품목 여럿): 구간마다 사다리, 미결 구간은 Claude 한 번 호출로 함께.
-        단가 칸 '60000/55000/50000', 산출근거는 구간별 '; ', confidence는 구간 중 최저이되 최대 mid
-        → 항상 '[가견적-…]' + 견적확인필요. 한 구간이라도 단가를 못 내면 단가 비우고 견적확인필요."""
+    def quote_job_multi(self, inp, segs, index, cutoff, rx=None, max_conf=None) -> tuple[str, str, str, str, str]:
+        """다품목 한 행 (E에 '+'로 품목 여럿, 3개까지): 품목마다 사다리, 미결 품목은 Claude 한 번 호출로 함께.
+        단가 칸 '60000/55000/50000'(품목 순서), 산출근거 '다품목 3품목: ① … ② … ③ …'.
+        모든 품목이 high → 견적완료. 하나라도 mid/low → '[가견적-최저]' + 견적확인필요 (산출근거 머리에 어느 품목이 왜인지).
+        한 품목이라도 단가를 못 내면 단가 비우고 견적확인필요. max_conf: 줄 전체 상한 (보류-미등록 가견적 → mid)."""
         from pricer_ai import AiError
         from pricer_job import M_DIRECTIVE, M_PENDING, quote_ladder
 
         n = len(segs)
         qs = [quote_ladder(s, index, cutoff) for s in segs]
         pending = [i for i, q in enumerate(qs) if q.method == M_PENDING]
-        for i in pending:  # 레이덱스 유사품 구간 → AI 프롬프트 그 구간 줄에 참고 문구
+        for i in pending:  # 레이덱스 유사품 품목 → AI 프롬프트 그 품목 줄에 참고 문구
             if rx and rx[i]:
                 qs[i].hint = " / ".join(h for h in (raydex_hint(rx[i]), qs[i].hint) if h)
 
         def joined(quotes):
-            return "; ".join(f"구간{i + 1} {q.label()}" for i, q in enumerate(quotes))
+            return " ".join(f"{CIRCLED[i]} {q.label()}" for i, q in enumerate(quotes))
 
+        head = f"다품목 {n}품목"
         failed = [q for q in qs if q.method == M_DIRECTIVE and q.unit_price is None]
-        if failed:  # 계산할 수 없는 운영자 지시 구간 → 단가 없이 견적확인필요 (AI 안 부름)
-            return "", f"{failed[0].tag} 다품목 {n}구간: {joined(qs)}", ST_CHECK, M_DIRECTIVE, ""
-        if all(q.method == M_DIRECTIVE and q.confidence == "high" for q in qs):
-            # 모든 구간이 운영자 지시 계산 (cm²당 N원 등 — 품목마다 각각) → 다품목 상한 없이 견적완료
-            price = "/".join(str(q.unit_price) for q in qs)
-            return price, f"[지시] 다품목 {n}구간: {joined(qs)}", ST_QUOTED, M_DIRECTIVE, "high"
+        if failed:  # 계산할 수 없는 운영자 지시 품목 → 단가 없이 견적확인필요 (AI 안 부름)
+            return "", f"{failed[0].tag} {head}: {joined(qs)}", ST_CHECK, M_DIRECTIVE, ""
         if pending:
             why = None
             if self.dry_run:  # 매 바퀴 API 비용 방지 (단품과 같음)
@@ -656,13 +669,19 @@ class Pricer:
                 except AiError as e:
                     why = str(e)
             if why:
-                return "", f"미결 | 다품목 {n}구간: {joined(qs)} | {why}", ST_CHECK, M_PENDING, ""
-        conf = min((q.confidence or "low" for q in qs), key=lambda c: CONF_RANK[c])
-        if CONF_RANK[conf] > CONF_RANK[MULTI_MAX_CONF]:
-            conf = MULTI_MAX_CONF
+                return "", f"미결 | {head}: {joined(qs)} | {why}", ST_CHECK, M_PENDING, ""
+        method = M_DIRECTIVE if all(q.method == M_DIRECTIVE for q in qs) else "다품목"
         price = "/".join(str(q.unit_price) for q in qs)
-        basis = f"{gagyeon_tag(conf)} 다품목 {n}구간 (최대 {MULTI_MAX_CONF}): {joined(qs)}"
-        return price, basis, ST_CHECK, "다품목", conf
+        weak = [(i, q.confidence or "low") for i, q in enumerate(qs) if q.confidence != "high"]
+        conf = min((c for _, c in weak), key=lambda c: CONF_RANK[c]) if weak else "high"
+        tag = "[지시] " if method == M_DIRECTIVE else ""
+        if max_conf and CONF_RANK[conf] > CONF_RANK[max_conf]:
+            conf = max_conf
+            weak = weak or [(-1, max_conf)]
+        if not weak:
+            return price, f"{tag}{head}: {joined(qs)}", ST_QUOTED, method, "high"
+        why = ", ".join(f"{CIRCLED[i]} {c}" if i >= 0 else f"줄 전체 최대 {c}" for i, c in weak)
+        return price, f"{gagyeon_tag(conf)} {tag}{head} (확인: {why}): {joined(qs)}", ST_CHECK, method, conf
 
     def requote_get(self, row_id) -> dict | None:
         """watcher가 남긴 재견적 메모 (견적완료 후 큰 변경). 없으면 None."""
@@ -708,7 +727,7 @@ class Pricer:
         임가공은 아직 발행기 미연결."""
         from datetime import date, timedelta
 
-        from pricer_job import JobInput, item_count
+        from pricer_job import JobInput, item_count, multi_problem
 
         cols = dict(scfg["columns"])
         cols.setdefault("pre_size", cols.get("stock_removal"))  # 시트 H 연마량/치대 = 정답지 pre_size
@@ -773,7 +792,11 @@ class Pricer:
             human_edit = human_price and prev is not None and (
                 (status == ST_CHECK and human_price != (prev[0] or ""))
                 or (status == ST_CONFIRMED and prev[1] == (r.get("fp") or "") and awaiting_human(body)))
-            n_items = item_count(JobInput.from_sheet_row(row, cols, "", "").raw) if human_edit else 1
+            raw_in = JobInput.from_sheet_row(row, cols, "", "").raw if human_edit else None
+            n_items = item_count(raw_in) if human_edit else 1
+            problem = multi_problem(raw_in) if human_edit else None
+            if not problem and human_edit and not price_count_ok(human_price, n_items):
+                problem = mismatch_note(n_items, len(human_price.split("/")))
             unreg_done = (status == ST_CONFIRMED and same_fp and body.startswith(UNREG_TAG)
                           and bool(prev[0]) and bool(human_price))
             if unreg_done:
@@ -794,11 +817,12 @@ class Pricer:
                     basis, new_status = self.promote_unreg(inp, method, conf, body, index, cutoff)
                 set_basis(basis)
                 msg = f"보류-미등록 해제 → {new_status} (단가 {price_cell}, 재호출 없음)"
-            elif human_edit and len(human_price.split("/")) != n_items:
-                # 단가 개수 ≠ 품목 수 → 견적확인필요 유지 + 산출근거에 표시 (같은 표시가 이미 있으면 그대로)
+            elif problem:
+                # 단가 개수가 1도 품목 수도 아님 / 다품목 견적 불가(4개 이상·갯수 불명) → 견적확인필요 유지 + 산출근거에
+                # 표시 (같은 표시가 이미 있으면 그대로)
                 mark, rest = split_raydex(body)
                 g, rc = GAGYEON_RE.match(rest), RECHECK_RE.match(rest)
-                note = f"단가 개수 불일치 (단가 {len(human_price.split('/'))}개 ≠ 품목 {n_items}개)"
+                note = problem
                 if rc:  # 재확인 표시는 남김 (사람이 '확인'하면 적힌 단가로 사람확인)
                     new_body = f"[{rc.group(1)} — 단가 재확인] | {note} | {_MISMATCH_RE.sub('', rest[rc.end():])}"
                 else:

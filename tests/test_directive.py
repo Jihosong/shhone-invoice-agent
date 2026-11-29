@@ -167,7 +167,7 @@ def test_directive_row_quoted_high_in_ops():
 def test_multi_items_all_directive_quoted():
     price, basis, st, _, conf = pricer.Pricer({}, None).quote_job_row(
         job("Ø160+0.0~+0.05/2380/2개 + Ø100+0.0~+0.05/1000/1개", d="cm²당 20원"), LineIndex.build([]), CUT)
-    assert (price, st, conf) == ("239000/62000", pricer.ST_QUOTED, "high") and basis.startswith("[지시] 다품목 2구간")
+    assert (price, st, conf) == ("239000/62000", pricer.ST_QUOTED, "high") and basis.startswith("[지시] 다품목 2품목")
 
 
 # ---------------------------------------------------------------- 지시 없는 행은 기존 동작

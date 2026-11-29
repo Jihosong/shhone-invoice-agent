@@ -278,7 +278,7 @@ def _plus_parts(s: str) -> list[str]:
 
 def _spread_qty(parts: list[str], text: str) -> list[str]:
     """수량 없는 Ø 구간들 + 뒤의 수량 있는 구간 = 한 묶음. 수량 표기 수가 묶음 품목 수와 같으면 차례로 나누고,
-    아니면(수량 하나) 각 품목에 같은 수량 + 경고 로그 ('각10개'처럼 '각'이 붙으면 경고 없음)."""
+    '각10개'처럼 '각'이 붙으면 각 품목에 같은 수량. 그 밖(수량 하나)은 앞 구간을 수량 없이 둔다 (갯수 불명)."""
     out, group = list(parts), []
     for i, p in enumerate(parts):
         qs = list(_QTY_RE.finditer(p))
@@ -291,21 +291,21 @@ def _spread_qty(parts: list[str], text: str) -> list[str]:
                 for j, q in zip(group, qs):
                     out[j] = f"{parts[j]} / {q.group(0)}"
                 out[i] = (p[:qs[0].start()] + p[qs[-2].end():]).replace("  ", " ")
-            else:
+            elif re.search(r"각\s*$", p[:qs[-1].start()]):   # '각10개' — 품목마다 같은 수량 (명시)
                 for j in group:
                     out[j] = f"{parts[j]} / {qs[-1].group(0)}"
-                if not re.search(r"각\s*$", p[:qs[-1].start()]):
-                    from loguru import logger
-
-                    logger.warning("임가공 품목 {}개에 수량 '{}' 하나 → 각 품목 같은 수량 ({!r})", len(group) + 1,
-                                   qs[-1].group(0), text[:80])
+            # 그 밖(수량 하나를 여러 품목이 나눠 가질 수 없음) → 앞 구간은 수량 없이 둠 → pricer_job.multi_problem
+            # '[다품목 갯수 불명]' (견적확인필요, 발행 줄 안 만듦)
         group = []
     return out
 
 
 def _dia_segments(s: str) -> list[str]:
-    """구경(Ø)마다 한 구간. '~Ø'로 이어진 범위는 한 구간, 수량 없는 앞 구간은 다음에 붙임. 구간은 Ø부터."""
+    """구경(Ø)마다 한 구간. '~Ø'로 이어진 범위는 한 구간, 수량 없는 앞 구간은 다음에 붙임. 구간은 Ø부터.
+    괄호 안 Ø는 새 품목이 아님 — 치수 메모 ('Ø9.5504 -0.0076~+0.0076 / 156 / 2개 (Ø9.5428~Ø9.558)')."""
     spans = [st for _, st, _ in _dia_spans(s)]
+    outside = [st for st in spans if s.count("(", 0, st) <= s.count(")", 0, st)]
+    spans = outside or spans
     starts = [st for i, st in enumerate(spans) if i == 0 or not s[max(0, st - 2):st].strip().endswith("~")]
     if not starts:
         return []

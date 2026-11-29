@@ -220,12 +220,15 @@ def _history_by_text(text: str, ctx: LineCtx) -> tuple[str, str] | None:
 
 
 def job_lines(get, ctx: LineCtx) -> list[Line]:
-    """임가공 한 행 → 줄들. 단가 '40000/25000'은 품목별, 단가 하나면 모든 줄 같은 단가. 수량은 구간별 'N개'.
-    구경(Ø)이 없으면 한 줄: 이력 표기(품목명 글 일치) 또는 품목명 = 원문에서 수량만 뺀 글, 규격 비움.
-    수량이 없으면 1 (경고 로그) — 사람이 파일을 보고 거른다. 보류는 단가 개수 ≠ 품목 개수일 때만."""
+    """임가공 한 행 → 줄들. '+' 다품목은 품목마다 한 줄 (규격은 상속 포함 — 'Ø63.5 +0~+0.02 / 534L',
+    품목명은 그 품목 머리말·글 기준). 단가 '40000/25000'은 품목별, 단가 하나면 모든 줄 같은 단가. 수량은 품목별
+    (pricer_job.item_qtys — D에서 나눈 행은 E 수량 보충). 구경(Ø)이 없으면 한 줄: 이력 표기(품목명 글 일치) 또는
+    품목명 = 원문에서 수량만 뺀 글, 규격 비움. 한 품목 행의 수량이 없으면 1 (경고 로그).
+    보류(LineError): 단가 개수가 1도 품목 수도 아님 / 다품목 4개 이상·품목 수량 모름 (pricer_job.multi_problem)."""
     from loguru import logger
 
-    from job_parse import item_segments, norm, parse_dias, parse_qty
+    from job_parse import RAW_FIELDS, item_segments, norm, parse_dias, parse_qty
+    from pricer_job import item_qtys, multi_problem
 
     d, e = norm(get("main_msg")), norm(get("spec_qty"))
     src = e if parse_dias(e) else d
@@ -241,7 +244,10 @@ def job_lines(get, ctx: LineCtx) -> list[Line]:
     if len(segs) <= 1:
         qtys = [parse_qty(e) or parse_qty(d)]
     else:
-        qtys = [parse_qty(seg) for seg in segs]
+        raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
+        if problem := multi_problem(raw):
+            raise LineError(problem)
+        qtys = item_qtys(raw)
     if any(not q for q in qtys):
         logger.warning("임가공 줄 수량 없음 → 1로 ({!r})", (e or d)[:60])
         qtys = [q or 1 for q in qtys]
@@ -250,11 +256,13 @@ def job_lines(get, ctx: LineCtx) -> list[Line]:
         name, spec = _history_by_text(text, ctx) or (text, "")
         return [Line(name or (e or d), spec, qtys[0], prices[0])]
     name0 = job_name(f"{d} {e}")
+    other = d if src is e else ""   # 품목을 나누지 않은 칸 (D 메시지 — 모든 품목에 해당)
     out = []
     for (prefix, seg), qty, price in zip(items, qtys, prices):
         hist = _history_label(seg if len(segs) > 1 else src, d, ctx)
         spec = job_spec(seg, prefix)   # 머리말의 Ra 표기는 규격 앞에 (뒤 구간은 상속분)
-        name = name0
+        # 다품목: 품목명은 그 품목 머리말(상속된 재질 포함)·글로 — 첫 품목의 '막힘'이 뒤 품목에 붙지 않게
+        name = name0 if len(segs) <= 1 else job_name(f"{other} {prefix} {seg}")
         if hist:
             name, spec = hist[0], hist[1] or spec
         out.append(Line(name, spec, qty, price))

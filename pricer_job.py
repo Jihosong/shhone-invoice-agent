@@ -542,22 +542,67 @@ def item_count(raw: dict) -> int:
     return len(item_texts(raw.get(_item_src_field(raw), ""))) or 1
 
 
+MULTI_MAX_ITEMS = 3   # '+' 다품목 한 줄의 품목 상한 — 넘으면 줄을 나누게 함
+MULTI_TOO_MANY = f"[다품목 {MULTI_MAX_ITEMS}개 초과 — 줄 나눠 주세요]"
+MULTI_QTY_UNKNOWN = "[다품목 갯수 불명]"
+
+
+def item_qtys(raw: dict) -> list[int | None]:
+    """다품목 행의 품목별 수량 (품목 순서). 품목 글에 수량이 없으면 None.
+    품목을 D에서 나눴고 E에 수량이 따로 있으면, 수량 없는 품목이 **하나**일 때만 그 품목에 E 수량
+    (E 수량 하나를 여러 품목이 나눠 가질 수는 없음 → 그대로 None → multi_problem '갯수 불명')."""
+    from job_parse import item_segments, parse_qty
+
+    field_ = _item_src_field(raw)
+    qtys = [parse_qty(seg) for _, seg in item_segments(raw.get(field_, ""))]
+    missing = [i for i, q in enumerate(qtys) if not q]
+    if field_ == "main_msg" and len(missing) == 1 and (eq := parse_qty(raw.get("spec_qty", ""))):
+        qtys[missing[0]] = eq
+    return qtys
+
+
+def multi_problem(raw: dict) -> str | None:
+    """'+' 다품목 행을 견적·발행할 수 없는 이유 표시 (없으면 None): 품목 4개 이상 / 품목별 수량을 모름."""
+    n = item_count(raw)
+    if n <= 1:
+        return None
+    if n > MULTI_MAX_ITEMS:
+        return MULTI_TOO_MANY
+    return MULTI_QTY_UNKNOWN if any(not q for q in item_qtys(raw)) else None
+
+
+def _per_item_tokens(text: str, n: int, ok) -> list[str] | None:
+    """'A / B / C'가 품목 수 n과 같은 개수로 나뉘고 조각마다 ok(조각)면 조각 목록, 아니면 None (줄 전체에 하나)."""
+    tokens = [t.strip() for t in norm(text).split("/")]
+    return tokens if len(tokens) == n and all(t and ok(t) for t in tokens) else None
+
+
 def split_items(inp: JobInput) -> list[JobInput]:
     """다품목 행 → 품목 구간마다 JobInput (구간 글에 공통 머리 상속, 다른 칸 원문은 그대로).
-    D가 '6/5.5/5'처럼 구간 수와 같은 개수의 숫자면 구간마다 제 몫의 D. 품목이 하나면 [inp]."""
+    사전단가·운영자 지시(D·S)는 줄 전체에 하나면 모든 품목에, '/'로 품목 수만큼 있으면 품목마다 제 몫
+    (D '6/5.5/5', D '개당 5000원 / 개당 6000원'). 수량은 item_qtys (D에서 나눈 행의 E 수량 보충). 품목이 하나면 [inp]."""
     field_ = _item_src_field(inp.raw)
     texts = item_texts(inp.raw.get(field_, ""))
     if len(texts) <= 1:
         return [inp]
-    d = inp.raw.get("main_msg", "")
-    tokens = [t.strip() for t in norm(d).split("/")]
-    per_d = tokens if preset_prices(d) and len(tokens) == len(texts) else None
+    n = len(texts)
+    per: dict[str, list[str]] = {}
+    for f, _ in DIRECTIVE_FIELDS:
+        if f == field_:
+            continue   # 품목을 나눈 칸 자체는 '/'가 규격 구분
+        text = inp.raw.get(f, "")
+        toks = (_per_item_tokens(text, n, lambda t: DIRECTIVE_RE.search(t))
+                or (f == "main_msg" and preset_prices(text) and _per_item_tokens(text, n, lambda t: True)))
+        if toks:
+            per[f] = toks
+    qtys = item_qtys(inp.raw)
     out = []
     for i, t in enumerate(texts):
-        raw = dict(inp.raw, **{field_: t})
-        if per_d:
-            raw["main_msg"] = per_d[i]
-        out.append(JobInput.from_raw(raw, inp.client, inp.reg_no, inp.on_date))
+        raw = dict(inp.raw, **{field_: t}, **{f: toks[i] for f, toks in per.items()})
+        one = JobInput.from_raw(raw, inp.client, inp.reg_no, inp.on_date)
+        if i < len(qtys) and qtys[i]:   # 품목 제 수량 우선 (D에서 나눈 행이면 parse_row가 E 수량을 먼저 읽음)
+            one.qty = qtys[i]
+        out.append(one)
     return out
 
 

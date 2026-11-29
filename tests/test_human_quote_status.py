@@ -99,8 +99,8 @@ def test_multi_item_price_edit(env):
                                                                 price="60000/50000", basis=basis), "견적확인필요")))
     w = FakeWriter.last.writes
     assert w[(5, "status")] == ST_QUOTED_EDIT
-    assert w[(5, "basis")].startswith("사람 수정 60000/50000 (에이전트 50000/40000) | 다품목 2구간")
-    assert sorted(r[7] for r in sheet_rows(con)) == [50000, 60000]   # 구간별 줄 즉시 학습
+    assert w[(5, "basis")].startswith("사람 수정 60000/50000 (에이전트 50000/40000) | 다품목 2품목")
+    assert sorted(r[7] for r in sheet_rows(con)) == [50000, 60000]   # 품목별 줄 즉시 학습
 
 
 # ---------------------------------------------------------------- watcher·발행기: 견적완료로 취급

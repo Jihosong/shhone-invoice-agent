@@ -57,21 +57,39 @@ def test_split_items_inherits_head_and_splits_d():
 
 
 # ---------------------------------------------------------------- 운영 견적 (pricer.quote_job_row)
-def test_multi_rules_only_capped_mid():
+def test_multi_all_high_quoted():
+    """모든 품목이 high → 줄도 high → 견적완료 (예전엔 다품목이면 최대 mid)."""
     hist = [ln(1, "2026-05-01", 60000, dia=63.5, length=432, lo=0, hi=0.02),
             ln(2, "2026-04-01", 55000, dia=63.5, length=534, lo=0, hi=0.02)]
     p = mk_pricer(False)
     price, basis, st, method, conf = p.quote_job_row(job(EX), LineIndex.build(hist), CUT)
-    assert (price, st, method, conf) == ("60000/55000", pricer.ST_CHECK, "다품목", "mid")  # 둘 다 high여도 mid
-    assert basis.startswith("[가견적-mid] 다품목 2구간")
-    assert "구간1 동일품 | 2026-05-01 60,000원" in basis and "; 구간2 동일품 | 2026-04-01 55,000원" in basis
+    assert (price, st, method, conf) == ("60000/55000", pricer.ST_QUOTED, "다품목", "high")
+    assert basis.startswith("다품목 2품목: ① 동일품 | 2026-05-01 60,000원")
+    assert " ② 동일품 | 2026-04-01 55,000원" in basis
+
+
+def test_multi_one_mid_piece_says_which():
+    """한 품목이라도 mid → '[가견적-mid] … (확인: ② mid)' + 견적확인필요."""
+    hist = [ln(1, "2026-05-01", 60000, dia=63.5, length=432, lo=0, hi=0.02),
+            ln(2, "2025-09-01", 55000, dia=63.5, length=534, lo=0, hi=0.02)]   # 6~12개월 → mid
+    price, basis, st, method, conf = mk_pricer(False).quote_job_row(job(EX), LineIndex.build(hist), CUT)
+    assert (price, st, conf) == ("60000/55000", pricer.ST_CHECK, "mid")
+    assert basis.startswith("[가견적-mid] 다품목 2품목 (확인: ② mid): ① 동일품")
+    assert "② 동일품 | 직전 2025-09, 동결 유지 — 확인" in basis
+
+
+def test_multi_unreg_cap_applies():
+    """보류-미등록 가견적(max_conf=mid): 모든 품목 high여도 줄 전체 최대 mid."""
+    price, basis, st, _, conf = mk_pricer(False).quote_job_row(job(EX, d="6"), LineIndex.build([]), CUT,
+                                                                max_conf="mid")
+    assert (price, conf, st) == ("60000/60000", "mid", pricer.ST_CHECK)   # D 하나 → 모든 품목 사전단가
 
 
 def test_multi_preset_per_segment_low_wins():
     hist = [ln(1, "2025-01-01", 10000, dia=10)]
     price, basis, st, _, conf = mk_pricer(False).quote_job_row(job(EX, d="6/50"), LineIndex.build(hist), CUT)
     assert (price, st, conf) == ("60000/500000", pricer.ST_CHECK, "low")   # 50만 원은 과거 중앙값 대비 low
-    assert basis.startswith("[가견적-low] 다품목 2구간")
+    assert basis.startswith("[가견적-low] 다품목 2품목 (확인: ① low, ② low)")
 
 
 def test_multi_ai_one_call_for_pending_segments(tmp_path):
@@ -90,7 +108,8 @@ def test_multi_ai_one_call_for_pending_segments(tmp_path):
                  "견적할 구간: 2, 3 (2개)"):
         assert part in msg
     assert (price, st, method, conf) == ("60000/55000/50000", pricer.ST_CHECK, "다품목", "mid")
-    assert "구간2 AI-유사품 | 534L 비례 | high; 구간3 AI-유사품 | 600L | mid" in basis
+    assert basis.startswith("[가견적-mid] 다품목 3품목 (확인: ③ mid): ① 동일품")
+    assert "② AI-유사품 | 534L 비례 | high ③ AI-유사품 | 600L | mid" in basis
 
 
 def test_multi_ai_failure_or_missing():
@@ -100,7 +119,7 @@ def test_multi_ai_failure_or_missing():
     price, basis, st, method, _ = mk_pricer(Boom()).quote_job_row(job(EX), LineIndex.build([]), CUT)
     assert (price, st, method) == ("", pricer.ST_CHECK, M_PENDING) and "구간 불일치" in basis
     price, basis, st, _, _ = mk_pricer(False).quote_job_row(job(EX), LineIndex.build([]), CUT)
-    assert (price, st) == ("", pricer.ST_CHECK) and basis.startswith("미결 | 다품목 2구간") and "AI 없음" in basis
+    assert (price, st) == ("", pricer.ST_CHECK) and basis.startswith("미결 | 다품목 2품목") and "AI 없음" in basis
     _, basis, _, _, _ = mk_pricer(Boom(), dry_run=True).quote_job_row(job(EX), LineIndex.build([]), CUT)
     assert "dry-run" in basis
 
@@ -168,13 +187,13 @@ def test_human_price_count_must_match_items(env):
     w = FakeWriter.last.writes
     assert (w[(5, "unit_price")], w[(5, "status")]) == ("60000/55000/50000", pricer.ST_CHECK)
     basis = w[(5, "basis")]
-    # 사람이 단가 2개만 적음 → 견적확인필요 유지 + '단가 개수 불일치'
+    # 사람이 단가 2개만 적음 (1개도 3개도 아님) → 견적확인필요 유지 + '단가 개수 불일치'
     p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3, status="견적확인필요", price="60000/55000",
                                                        basis=basis), "견적확인필요", "fp1")))
     w = FakeWriter.last.writes
     assert w[(5, "status")] == pricer.ST_CHECK
     bad = w[(5, "basis")]
-    assert bad.startswith("[가견적-mid] 단가 개수 불일치 (단가 2개 ≠ 품목 3개) | 다품목 3구간")
+    assert bad.startswith("[가견적-mid] [단가 개수 불일치: 품목 3, 단가 2] | 다품목 3품목")
     # 다음 바퀴 그대로 → 쓰기 없음
     p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3, status="견적확인필요", price="60000/55000",
                                                        basis=bad), "견적확인필요", "fp1")))
@@ -184,7 +203,7 @@ def test_human_price_count_must_match_items(env):
                                                        basis=bad), "견적확인필요", "fp1")))
     w = FakeWriter.last.writes
     assert w[(5, "status")] == pricer.ST_QUOTED_EDIT
-    assert w[(5, "basis")].startswith("사람 수정 60,000/55,000/52,000 (에이전트 60000/55000/50000) | 다품목 3구간")
+    assert w[(5, "basis")].startswith("사람 수정 60,000/55,000/52,000 (에이전트 60000/55000/50000) | 다품목 3품목")
     assert con.execute("SELECT price FROM job_quotes").fetchone() == ("60000/55000/52000",)
 
 
@@ -192,11 +211,44 @@ def test_human_clears_status_with_wrong_count_stays_check(env):
     p, ai, scfg, con = env
     p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3), "확정", "fp1")))
     basis = FakeWriter.last.writes[(5, "basis")]
-    # 상태 칸을 비움(확정으로 돌아옴) + 단가 하나로 고침 → 품목 3개와 안 맞음
-    p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3, price="60000", basis=basis), "확정", "fp1")))
+    # 상태 칸을 비움(확정으로 돌아옴) + 단가 2개로 고침 → 품목 3개와 안 맞음
+    p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3, price="60000/50000", basis=basis), "확정", "fp1")))
     w = FakeWriter.last.writes
-    assert w[(5, "status")] == pricer.ST_CHECK and "단가 개수 불일치 (단가 1개 ≠ 품목 3개)" in w[(5, "basis")]
+    assert w[(5, "status")] == pricer.ST_CHECK and "[단가 개수 불일치: 품목 3, 단가 2]" in w[(5, "basis")]
     assert len(ai.inputs) == 1  # 다시 견적하지 않음
+
+
+def test_human_single_price_applies_to_all_items(env):
+    """사람 단가 숫자 하나 = 모든 품목 같은 단가 → 견적완료(사람수정) + 즉시 학습."""
+    p, ai, scfg, con = env
+    learned = []
+    p.learn_sheet_row = lambda r, row, cols, title: learned.append(r["row_id"])
+    p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3), "확정", "fp1")))
+    basis = FakeWriter.last.writes[(5, "basis")]
+    p.process_job("imgagong", scfg, snap((5, sheet_row(e=EX3, status="견적확인필요", price="58,000",
+                                                       basis=basis), "견적확인필요", "fp1")))
+    w = FakeWriter.last.writes
+    assert w[(5, "status")] == pricer.ST_QUOTED_EDIT
+    assert w[(5, "basis")].startswith("사람 수정 58,000 (에이전트 60000/55000/50000) | 다품목 3품목")
+    assert learned == ["R5"]
+
+
+def test_human_price_on_multi_problem_row_stays_check(env):
+    """4품목 행은 견적하지 않음(AI 안 부름) → 사람이 단가를 적어도 '줄 나눠 주세요' 유지, 단가는 지우지 않음."""
+    p, ai, scfg, con = env
+    e4 = EX3 + " + 700L / 1개"
+    p.process_job("imgagong", scfg, snap((5, sheet_row(e=e4), "확정", "fp1")))
+    w = FakeWriter.last.writes
+    assert (w[(5, "unit_price")], w[(5, "status")]) == ("", pricer.ST_CHECK)
+    assert w[(5, "basis")].startswith("[다품목 3개 초과 — 줄 나눠 주세요] | 다품목 4품목: SUS316")
+    assert ai.inputs == []
+    basis = w[(5, "basis")]
+    for st_cell, st in (("견적확인필요", "견적확인필요"), ("", "확정")):   # 단가 수정 / 단가 적고 상태 칸 비움
+        p.process_job("imgagong", scfg, snap((5, sheet_row(e=e4, status=st_cell, price="50000", basis=basis),
+                                              st, "fp1")))
+        w = FakeWriter.last.writes
+        assert (5, "unit_price") not in w
+        assert w.get((5, "status"), pricer.ST_CHECK) == pricer.ST_CHECK
 
 
 def test_single_item_row_single_price_still_quoted(env):

@@ -566,3 +566,95 @@ def run_ai_scores(rows: list[dict], index: LineIndex, *, limit: int = 200, seed:
     if fails:
         print("  AI실패 사유: " + "  ".join(f"{k} {v}" for k, v in fails.most_common()))
     return res
+
+
+# ---------------------------------------------------------------- 다품목(+) 줄 전후 비교 (backtest plus)
+def piece_answer(rec: dict, piece, idx: LineIndex, taken: set) -> DbLine | None:
+    """품목 하나의 정답 줄: 행 정답지 기준(거래처·날짜 ±15일)에 품목 구경·기장으로 match_row. 같은 행의 다른 품목이
+    이미 가져간 줄은 빼고 다시 찾음 (Ø63.5 432L/534L가 같은 줄로 몰리지 않게)."""
+    if piece.dia is None:
+        return None
+    sub = LineIndex.build([ln for ln in idx.client_lines(rec["reg_no"], rec["client"]) if ln.id not in taken])
+    m = match_row({**rec, "dia_all": f"{piece.dia:g}", "length": piece.length}, sub)
+    return next((ln for ln in sub.lines if ln.id == m["line_id"]), None) if m["line_id"] is not None else None
+
+
+def score_plus(rows: list[dict], index: LineIndex) -> dict:
+    """'+'가 들어간 정답지 행 → 다품목 전후 비교 (사다리 a·b만, AI 없음).
+    전: 다품목은 최대 mid(모든 품목 지시계산일 때만 견적완료). 후: 모든 품목 high → 견적완료.
+    high로 간 행은 품목마다 정답 줄과 ±10% 비교."""
+    from pricer_job import M_DIRECTIVE, JobInput, item_count, multi_problem, quote_ladder, split_items
+
+    out = {"plus": 0, "multi": 0, "problem": Counter(), "before_high": 0, "after_high": 0,
+           "pieces_scored": 0, "pieces_w10": 0, "rows_scored": 0, "rows_w10": 0, "after_rows": [], "single_plus": []}
+    for r in rows:
+        text = f"{r.get('raw_main_msg', '')} {r.get('raw_spec_qty', '')}"
+        if "+" not in text or not r.get("client") or not r.get("date"):
+            continue
+        out["plus"] += 1
+        inp = JobInput.from_backtest(r)
+        if item_count(inp.raw) <= 1:
+            out["single_plus"].append(r)
+            continue
+        out["multi"] += 1
+        if problem := multi_problem(inp.raw):
+            out["problem"][problem] += 1
+            continue
+        pieces = split_items(inp)
+        rec = {**r, "dia_all": r.get("dia_all", "")}
+        taken: set = set()
+        answers = []
+        for pc in pieces:
+            a = piece_answer(rec, pc, index, taken)
+            if a is not None:
+                taken.add(a.id)
+            answers.append(a)
+        qs = [quote_ladder(pc, index, inp.on_date, exclude_ids=taken) for pc in pieces]
+        if all(q.method == M_DIRECTIVE and q.confidence == "high" for q in qs):
+            out["before_high"] += 1
+        if not all(q.confidence == "high" for q in qs):
+            continue
+        out["after_high"] += 1
+        errs = [abs(q.unit_price - a.unit_price) / a.unit_price if a is not None and a.unit_price else None
+                for q, a in zip(qs, answers)]
+        ok = [e for e in errs if e is not None]
+        out["pieces_scored"] += len(ok)
+        out["pieces_w10"] += sum(1 for e in ok if e <= 0.10 + 1e-9)
+        if len(ok) == len(qs):
+            out["rows_scored"] += 1
+            out["rows_w10"] += all(e <= 0.10 + 1e-9 for e in ok)
+        out["after_rows"].append((r, qs, answers, errs))
+    return out
+
+
+def report_plus(res: dict, top: int = 10) -> list[str]:
+    m = res["multi"]
+    probs = sum(res["problem"].values())
+    lines = [f"'+' 들어간 행 {res['plus']} — 다품목 {m} / 한 품목('+'가 공차·추가 수량 등) {len(res['single_plus'])}",
+             f"다품목 중 견적 불가 {probs}: " + (", ".join(f"{k} {v}" for k, v in res["problem"].items()) or "없음"),
+             f"견적완료(high) 전 {_pct(res['before_high'], m)} → 후 {_pct(res['after_high'], m)}"
+             "  (사다리 a·b만 — AI가 필요한 품목은 high로 안 셈)"]
+    if res["pieces_scored"]:
+        lines.append(f"high로 간 행 ±10% 적중: 품목 {_pct(res['pieces_w10'], res['pieces_scored'])},"
+                     f" 행(전 품목 정답 있음) {_pct(res['rows_w10'], res['rows_scored'])}")
+    else:
+        lines.append("high로 간 행 ±10% 적중: 채점 가능 품목 없음")
+    for r, qs, answers, errs in res["after_rows"][:top]:
+        got = " / ".join(f"{q.unit_price:,}" + (f"(실제 {a.unit_price:,})" if a is not None else "(정답 없음)")
+                         for q, a in zip(qs, answers))
+        lines.append(f"  [{r['tab']} {r['row']}행] {r['client']} {r['raw_spec_qty'] or r['raw_main_msg']!r:.70} → {got}")
+    return lines
+
+
+def run_plus(year: int, top: int = 10) -> dict:
+    from cases import load_job_lines
+    from config.settings import settings
+
+    db = (ROOT / settings.DB_PATH) if not Path(settings.DB_PATH).is_absolute() else Path(settings.DB_PATH)
+    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)  # DB 읽기 전용
+    index = LineIndex.build(load_job_lines(con, official_only=True))
+    res = score_plus(load_answer_rows(year), index)
+    print(f"== 다품목(+) 줄 전후 비교 {year}")
+    for line in report_plus(res, top):
+        print(("  " if not line.startswith("  ") else "") + line)
+    return res

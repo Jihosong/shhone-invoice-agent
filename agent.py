@@ -15,6 +15,7 @@
     python agent.py backtest build [--year 2026]  # 임가공 월 탭 전부(읽기만) + DB 실제 단가 → data/backtest/ 정답지
     python agent.py backtest run --no-ai  # 정답지 match≠none 행에 사다리(사전단가·동일품) 채점 → results_noai.csv
     python agent.py backtest run --ai --limit 200 --seed 0  # 미결 행 표본 Claude 견적 채점 → results_ai.csv
+    python agent.py backtest plus  # '+' 다품목 행만: 견적완료(high) 전후 비율 + high 행 품목별 ±10% 적중 (API 없음)
     python agent.py backtest inflation  # DB 같은 거래처·같은 품목 연도별 단가 변화율 → data/backtest/inflation.csv
     python agent.py notify test "문구"  # SMS 설정 확인용 실제 1통 발송 (.env NCP_*·SMS_*)
     python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
@@ -188,18 +189,34 @@ def _run_loop(args: argparse.Namespace) -> None:
             return
 
 
-def cmd_issue(args: argparse.Namespace) -> None:
-    if not args.dry_run:
-        _file_log()
-    _, w, p, iss = _pipeline(args.dry_run)
-    for _ in range(2):  # 첫 바퀴는 보호 모드 (지문 그대로인 행은 손대지 않음) → 평소 한 바퀴 더
-        _guarded(lambda: _quote_cycle(w, p))
-    path = iss.run_once(w.snapshots, bundle=True)
-    if not args.dry_run:
-        import notifier
+ISSUE_BUSY_MSG = "에이전트 실행 중 — 발행은 에이전트가 처리합니다"
 
-        notifier.tick(summary=False)
-    print(path if path else "새로 담을 명세표발행대기 묶음 없음")
+
+def cmd_issue(args: argparse.Namespace) -> None:
+    """수동 발행 한 번. run과 같은 잠금(data/agent.lock) — 에이전트가 돌고 있으면 안내만 하고 종료 코드 2
+    (둘이 같은 시트·outbox를 동시에 만지지 않게)."""
+    import ops
+
+    lock = ops.RunLock()
+    try:
+        lock.acquire()
+    except ops.AlreadyRunning:
+        print(ISSUE_BUSY_MSG)
+        raise SystemExit(2) from None
+    try:
+        if not args.dry_run:
+            _file_log()
+        _, w, p, iss = _pipeline(args.dry_run)
+        for _ in range(2):  # 첫 바퀴는 보호 모드 (지문 그대로인 행은 손대지 않음) → 평소 한 바퀴 더
+            _guarded(lambda: _quote_cycle(w, p))
+        path = iss.run_once(w.snapshots, bundle=True)
+        if not args.dry_run:
+            import notifier
+
+            notifier.tick(summary=False)
+        print(path if path else "새로 담을 명세표발행대기 묶음 없음")
+    finally:
+        lock.release()
 
 
 def cmd_outbox(args: argparse.Namespace) -> None:
@@ -341,6 +358,12 @@ def cmd_backtest_run(args: argparse.Namespace) -> None:
     backtest.run_scores(args.year, ai=args.ai, limit=args.limit, seed=args.seed, top=args.top)
 
 
+def cmd_backtest_plus(args: argparse.Namespace) -> None:
+    import backtest
+
+    backtest.run_plus(args.year, top=args.top)
+
+
 def cmd_backtest_inflation(args: argparse.Namespace) -> None:
     import sqlite3
     from pathlib import Path
@@ -452,6 +475,10 @@ def main() -> None:
     p_btr.add_argument("--limit", type=int, default=200, help="--ai: Claude로 채점할 미결 행 수")
     p_btr.add_argument("--seed", type=int, default=0)
     p_btr.add_argument("--top", type=int, default=20, help="틀린 것 상위 N건")
+    p_btp = p_bt.add_parser("plus", help="'+' 다품목 행 전후 비교 (견적완료 비율·±10% 적중, API 없음)")
+    p_btp.add_argument("--year", type=int, default=2026)
+    p_btp.add_argument("--top", type=int, default=10, help="high로 간 행 예시 N건")
+    p_btp.set_defaults(func=cmd_backtest_plus)
     p_bt.add_parser("inflation", help="DB 같은 거래처·같은 품목 연도별 단가 변화율 → data/backtest/inflation.csv"
                     ).set_defaults(func=cmd_backtest_inflation)
     p_nt = sub.add_parser("notify", help="문자 알림 (NCP SENS)").add_subparsers(dest="notify_cmd", required=True)

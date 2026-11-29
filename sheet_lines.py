@@ -4,8 +4,11 @@
 묶음이 명세표발행완료(AI)으로 마감되면, 그 행을 발행 줄과 같은 방식(issuer.excel_upload.job_lines)으로 줄로 만들어
 lines에 source='sheet', row_id=시트 행 id로 넣는다. 다음 견적부터 동일품·유사품 검색(cases.load_job_lines)에 쓰인다.
   - 같은 row_id의 sheet 줄은 지우고 다시 넣는다 (사람 확정 뒤 명세표발행완료(AI) 마감 = 같은 줄 갱신, 중복 없음).
+  - 한 행에 품목이 여럿('+' 다품목)이면 품목마다 한 줄 — row_id 같음, seq 1·2·3 (품목 순서).
   - 월간 import(feedback.main) 뒤 replace_by_official: 같은 거래처(사업자번호, 없으면 이름)·같은 날짜·
     같은 구경(±0.3mm, 구경 없는 줄은 둘 다 없을 때)의 공식 줄(source='export')이 있으면 sheet 줄은 지운다.
+    다품목 행(같은 row_id 줄 여럿)은 품목마다 따로: 공식 줄 하나는 그 행의 한 품목에만 짝지어지고,
+    양쪽에 기장이 있으면 ±5% 안이어야 짝 (Ø63.5 432L/534L/711L → 공식 줄도 셋 있어야 셋 다 지움).
   - 백테스트는 공식 줄만 본다 (load_job_lines(official_only=True)) — 시트에서 온 답이 섞이지 않게.
 """
 from __future__ import annotations
@@ -15,18 +18,19 @@ from datetime import date
 
 SOURCE = "sheet"
 DIA_TOL = 0.3   # pricer_job.SAME_DIA_TOL과 같음
+LEN_TOL = 0.05  # pricer_job.SAME_LEN_TOL과 같음 (다품목 행 품목 짝짓기)
 
 
 def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: str, day: date,
                     lines: list, note: str = "") -> int:
-    """시트 행 하나의 줄들(issuer.excel_upload.Line)을 lines(source='sheet')로. 같은 row_id 이전 줄은 교체.
-    반환 넣은 줄 수."""
+    """시트 행 하나의 줄들(issuer.excel_upload.Line)을 lines(source='sheet')로 (품목 순번 seq 1부터).
+    같은 row_id 이전 줄은 교체. 반환 넣은 줄 수."""
     import feedback
 
     feedback.ensure_columns(con)
     con.execute("DELETE FROM lines WHERE source=? AND row_id=?", (SOURCE, row_id))
     rows = []
-    for ln in lines:
+    for seq, ln in enumerate(lines, 1):
         spec = feedback.norm_text(ln.spec) or ""
         item = feedback.norm_text(ln.name) or ""
         p = feedback.parse_spec(spec, item)
@@ -34,10 +38,10 @@ def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: s
         rows.append((day.isoformat(), client, item, spec, float(ln.qty), int(ln.unit_price),
                      int(ln.unit_price) * int(ln.qty), note or None, kind, p["dia"], p["tol_lo"], p["tol_hi"],
                      p["length"], p["pipe_id"], p["pipe_od"], SOURCE, reg_no or None,
-                     feedback.normalize_spec(spec), feedback.category_of(item, kind), row_id))
+                     feedback.normalize_spec(spec), feedback.category_of(item, kind), row_id, seq))
     con.executemany("INSERT INTO lines(date,client,item,spec,qty,unit_price,supply,note,kind,dia,tol_lo,tol_hi,length,"
-                    "pipe_id,pipe_od,source,reg_no,spec_norm,category,row_id)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                    "pipe_id,pipe_od,source,reg_no,spec_norm,category,row_id,seq)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     return len(rows)
 
 
@@ -46,25 +50,42 @@ def replace_by_official(con: sqlite3.Connection) -> int:
     import feedback
 
     feedback.ensure_columns(con)
-    sheet = con.execute("SELECT id, date, client, reg_no, dia FROM lines WHERE source=?", (SOURCE,)).fetchall()
+    sheet = con.execute("SELECT id, date, client, reg_no, dia, length, row_id FROM lines WHERE source=?"
+                        " ORDER BY row_id, seq, id", (SOURCE,)).fetchall()
     if not sheet:
         return 0
     official: dict[str, list[tuple]] = {}
-    dates = sorted({d for _, d, *_ in sheet})
+    dates = sorted({ln[1] for ln in sheet})
     q = ",".join("?" * len(dates))
-    for d, client, reg, dia in con.execute(
-            f"SELECT date, client, reg_no, dia FROM lines WHERE source='export' AND date IN ({q})", dates):
-        official.setdefault(d, []).append((client, reg or "", dia))
+    for oid, d, client, reg, dia, length in con.execute(
+            f"SELECT id, date, client, reg_no, dia, length FROM lines WHERE source='export' AND date IN ({q})", dates):
+        official.setdefault(d, []).append((oid, client, reg or "", dia, length))
 
     def same_client(reg, client, o_client, o_reg):
         if reg and o_reg and not o_reg.startswith("동명:"):
             return reg == o_reg
         return client == o_client
 
-    gone = [lid for lid, d, client, reg, dia in sheet
-            if any(same_client(reg, client, oc, oreg)
-                   and ((dia is None and odia is None)
-                        or (dia is not None and odia is not None and abs(dia - odia) <= DIA_TOL + 1e-9))
-                   for oc, oreg, odia in official.get(d, []))]
+    def same_dia(dia, odia):
+        return (dia is None and odia is None) or (
+            dia is not None and odia is not None and abs(dia - odia) <= DIA_TOL + 1e-9)
+
+    def len_off(length, olen):
+        return bool(length and olen) and abs(olen - length) > LEN_TOL * length + 1e-9
+
+    by_row: dict[str, list[tuple]] = {}
+    for ln in sheet:
+        by_row.setdefault(ln[6] or f"#{ln[0]}", []).append(ln)
+    gone = []
+    for lns in by_row.values():
+        multi, used = len(lns) > 1, set()
+        for lid, d, client, reg, dia, length, _ in lns:
+            cands = [o for o in official.get(d, [])
+                     if same_client(reg, client, o[1], o[2]) and same_dia(dia, o[3])
+                     and not (multi and (o[0] in used or len_off(length, o[4])))]
+            if cands:
+                best = min(cands, key=lambda o: (abs((o[4] or 0) - (length or 0)), o[0]))
+                used.add(best[0])
+                gone.append(lid)
     con.executemany("DELETE FROM lines WHERE id=?", [(i,) for i in gone])
     return len(gone)
