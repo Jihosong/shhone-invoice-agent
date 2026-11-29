@@ -76,6 +76,7 @@ class Issuer:
         self._mode_logged = False
         self.web_uploader_factory = None   # 테스트용 (None = 브라우저)
         self.web_headless = None           # 테스트용 (None = 실제 세션 판정)
+        self.color_retry_web = None        # 테스트용 (None = GyeongriWeb) — 인쇄 뒤 색 재시도
 
     def log_mode_once(self) -> None:
         """첫 바퀴에 모드 한 줄 (agent.log)."""
@@ -140,7 +141,14 @@ class Issuer:
                 logger.exception("issuer sheet={} 처리 실패", key)
         if not self.dry_run:
             self.con.commit()
-        return self.bundle(snapshots, out_dir) if bundle else None
+        path = self.bundle(snapshots, out_dir) if bundle else None
+        if self.mode == "web" and not self.dry_run:
+            from issuer import web_mode
+            try:   # 인쇄는 됐는데 색(초록)이 안 바뀐 명세표 — 간격마다 다시 (대상 없으면 브라우저 안 엶)
+                web_mode.retry_print_colors(self, self.color_retry_web, self.web_headless)
+            except Exception:
+                logger.exception("인쇄 뒤 색 재시도 실패")
+        return path
 
     def _cell(self, scfg, r, name) -> str:
         cols = scfg["columns"]

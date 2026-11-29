@@ -191,6 +191,48 @@ def count_print_waiting(cfg: dict, days: int | None = None) -> int | None:
         web.detach()
 
 
+# ---------------------------------------------------------------- 인쇄 뒤 색 재시도
+def retry_print_colors(issuer, web_factory=None, headless=None, now=None) -> dict | None:
+    """인쇄는 됐는데(printed_at) 색이 아직인 명세표를 다시 초록으로 — 발행기 바퀴마다 부르되 issue.color_retry_min(기본 3분)
+    간격으로만, 인쇄 뒤 하루까지. 대상이 없으면 브라우저를 열지 않는다. 화면 없는 세션이면 건너뜀. → retry_colors 결과 또는 None."""
+    import time
+
+    from gyeongri import print_flow, record
+    from gyeongri.web import STEP_SEC, GyeongriWeb, headless_session
+    gap = float(issuer.icfg.get("color_retry_min", 3)) * 60
+    last = getattr(issuer, "_color_retry_at", None)
+    if last is not None and time.monotonic() - last < gap:
+        return None
+    issuer._color_retry_at = time.monotonic()
+    from datetime import datetime, timedelta
+    since = ((now or datetime.now()) - timedelta(hours=24)).isoformat(timespec="seconds")
+    if not record.color_retry_numbers(issuer.con, since):
+        return None
+    if (headless or headless_session)():
+        return None
+    import hangwatch
+    web = (web_factory or GyeongriWeb)()
+    try:
+        hangwatch.progress("색 재시도")
+        with web.limit(STEP_SEC):
+            web.begin_step("color")
+            res = web.open()
+            if res.ok:
+                res = web.ensure_logged_in()
+            if not res.ok:
+                logger.warning("인쇄 뒤 색 재시도: 경리나라 열기 실패 {}", res.note)
+                return None
+            return print_flow.retry_colors(issuer.con, issuer.cfg, web, now=now)
+    except Exception as e:  # noqa: BLE001 — StepTimeout 포함, 다음 간격에 다시
+        logger.warning("인쇄 뒤 색 재시도 예외: {}", e)
+        return None
+    finally:
+        try:
+            web.detach()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # ---------------------------------------------------------------- 파일 하나 처리
 def _block_dicts(cands, name: str) -> list[dict]:
     out = []

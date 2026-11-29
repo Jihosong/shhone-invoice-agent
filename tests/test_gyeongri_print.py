@@ -381,3 +381,170 @@ def test_summary_counts_printed():
     record.record_printed(con, ["N1", "N2"], now="2026-11-29T14:30:00")
     from datetime import date
     assert notifier.web_stats(con, date(2026, 11, 29))["printed"] == 2
+
+
+# ---------------------------------------------------------------- 번호 기준 줄 찾기 (show_row)
+OLD = "202611271205320310023177"   # 명세표 일자 11-27 (옛 규칙)
+NEW = "202611291353210310023210"   # 11-29
+
+
+class _Frame:
+    pass
+
+
+def _rowweb(screen_by_range, start=("2026-11-29", "2026-11-29")):
+    """목록 화면 흉내: 지금 조회 기간(cur)에 떠 있는 번호만 _row_index 가 찾는다."""
+    w = gweb.GyeongriWeb.__new__(gweb.GyeongriWeb)
+    st = {"cur": start, "calls": []}
+    fr = _Frame()
+
+    def find(a, client=None, total=None, end=None):
+        st["calls"].append((a, end))
+        st["cur"] = (a, end)
+        return [{"no": n} for n in screen_by_range.get((a, end), [])]
+    w.find_statements = find
+    w._list_frame = lambda: fr
+    w._row_index = lambda f, no: (screen_by_range.get(st["cur"], []).index(no)
+                                  if no in screen_by_range.get(st["cur"], []) else -1)
+    return w, st, fr
+
+
+def test_show_row_switches_range_when_row_not_on_screen():
+    # 5장 locate 뒤 화면은 마지막 조회 기간(11-29) — 11-27 줄은 그 화면에 없음 → 기록된 명세표 일자로 다시 조회
+    w, st, fr = _rowweb({("2026-11-27", "2026-11-27"): [OLD], ("2026-11-29", "2026-11-29"): [NEW]})
+    assert w.show_row(NEW, {}) == (fr, 0) and st["calls"] == []            # 화면에 있으면 조회 안 함
+    assert w.show_row(OLD, {OLD: "2026-11-27"}) == (fr, 0)
+    assert st["calls"] == [("2026-11-27", "2026-11-27")]
+
+
+def test_show_row_uses_range_locate_found():
+    w, st, fr = _rowweb({("2026-11-27", "2026-11-27"): [OLD, NEW], ("2026-11-29", "2026-11-29"): [NEW]})
+    assert set(w.locate([OLD, NEW], {OLD: "2026-11-27", NEW: "2026-11-29"})) == {OLD, NEW}
+    st["cur"], st["calls"] = ("2026-11-29", "2026-11-29"), []
+    assert w.show_row(OLD, None) == (fr, 0)                                  # 날짜 기록 없어도 locate 가 찾은 기간
+    assert st["calls"] == [("2026-11-27", "2026-11-27")]
+
+
+def test_show_row_widens_to_registration_day_then_wide(monkeypatch):
+    from datetime import date
+
+    import gyeongri.statements as gs
+    orig = gs.locate_ranges
+    monkeypatch.setattr(gs, "locate_ranges", lambda nos, hints: orig(nos, hints, today=date(2026, 11, 29)))
+    # 기록 날짜(11-25)에도 등록일(11-27)에도 없음 — 사람이 12-02 로 바꿈 → 넓은 기간에서 찾음
+    w, st, fr = _rowweb({("2026-08-27", "2026-12-30"): [NEW, OLD]})
+    assert w.show_row(OLD, {OLD: "2026-11-25"}) == (fr, 1)
+    assert st["calls"] == [("2026-11-25", "2026-11-25"), ("2026-11-27", "2026-11-27"), ("2026-08-27", "2026-12-30")]
+    w2, st2, _ = _rowweb({})
+    assert w2.show_row(OLD, {})[1] == -1                                     # 끝까지 없으면 -1 (예외 아님)
+
+
+def test_set_color_finds_row_outside_current_range():
+    w, st, fr = _rowweb({("2026-11-27", "2026-11-27"): [OLD], ("2026-11-29", "2026-11-29"): [NEW]})
+    w.cfg = {"colors": None, "color": {"icon": ".i"}, "list": {"row": "tr"}}
+    w.locate = lambda nos, dates=None: {n: {"no": n} for n in nos}
+    seen = []
+
+    def stop(no, dates=None):
+        seen.append(no)
+        return w.__class__.show_row(w, no, dates)
+    w.show_row = stop
+
+    class Row:
+        def locator(self, sel):
+            return self
+
+        def get_attribute(self, a):
+            return "ico_memo color_green"
+    fr.locator = lambda sel: type("L", (), {"nth": lambda self, i: Row()})()
+    out = w.set_color([OLD], "초록", {OLD: "2026-11-27"})
+    assert seen == [OLD] and out[0]["ok"] is True                            # '목록 줄 위치 못 찾음' 아님
+
+
+# ---------------------------------------------------------------- 인쇄·뒤처리 분리
+def test_color_failure_is_not_print_failure(monkeypatch):
+    con = _db_with_blocks()
+    monkeypatch.setattr(record, "write_sheets", lambda *a, **kw: {})
+    web = FakeWeb(color_ok=False)
+    blocks = record.blocks_by_numbers(con, ["N1", "N2"])
+    out = print_flow.finish(con, {}, web, web.print_statements(["N1", "N2"]), blocks)
+    assert out["ok"] == ["N1", "N2"] and out["fail"] == [] and out["color_fail"] == ["N1", "N2"]
+    assert record.unprinted_numbers(con) == []                                # printed_at 기록됨 → 다시 인쇄 안 함
+    assert con.execute("SELECT COUNT(*) FROM rows WHERE status=?", (ST_PRINTED,)).fetchone()[0] == 2
+    assert notifier.sent == ["[삼화AI] 인쇄 완료, 색 변경 실패 — 재시도: 테스트거래처(삼화) 165,000 외 1장"]
+    assert record.color_retry_numbers(con, "2000-01-01") == ["N1", "N2"]
+
+
+def test_color_exception_after_print_still_records_printed(monkeypatch):
+    con = _db_with_blocks()
+    monkeypatch.setattr(record, "write_sheets", lambda *a, **kw: {})
+
+    class Boom(FakeWeb):
+        def set_color(self, nos, color, dates=None):
+            raise RuntimeError("목록 화면 아님")
+    web = Boom()
+    out = print_flow.finish(con, {}, web, web.print_statements(["N1"]), record.blocks_by_numbers(con, ["N1"]))
+    assert out["ok"] == ["N1"] and out["color_fail"] == ["N1"] and record.unprinted_numbers(con) == ["N2"]
+
+
+def test_retry_colors_only_printed_uncolored_within_a_day(monkeypatch):
+    from datetime import datetime
+    con = _db_with_blocks()
+    record.record_printed(con, ["N1"], now="2026-11-29T14:30:00")
+    record.record_printed(con, ["N2"], now="2026-11-27T09:00:00")            # 하루 넘음 → 재시도 안 함
+    web = FakeWeb()
+    out = print_flow.retry_colors(con, {}, web, now=datetime(2026, 11, 29, 15, 0))
+    assert out == {"nos": ["N1"], "ok": ["N1"], "fail": []} and web.colored == [(["N1"], "초록")]
+    assert record.color_retry_numbers(con, "2000-01-01") == ["N2"]
+    web2 = FakeWeb()
+    assert print_flow.retry_colors(con, {}, web2, now=datetime(2026, 11, 29, 15, 1))["nos"] == []
+    assert web2.colored == []                                                # 대상 없으면 브라우저 안 건드림
+
+
+def test_finish_success_marks_colored(monkeypatch):
+    con = _db_with_blocks()
+    monkeypatch.setattr(record, "write_sheets", lambda *a, **kw: {})
+    web = FakeWeb()
+    print_flow.finish(con, {}, web, web.print_statements(["N1"]), record.blocks_by_numbers(con, ["N1"]))
+    assert record.color_retry_numbers(con, "2000-01-01") == []
+
+
+def test_retry_print_colors_throttle_and_no_browser_without_targets():
+    from datetime import datetime
+    con = _db_with_blocks()
+    opened = []
+
+    class W(FakeWeb):
+        def __init__(self):
+            super().__init__()
+            opened.append(self)
+
+        def open(self):
+            return gweb.StepResult(True, "")
+
+        def ensure_logged_in(self):
+            return gweb.StepResult(True, "")
+
+        def detach(self):
+            pass
+
+    class Iss:
+        icfg = {"color_retry_min": 3}
+        cfg = {}
+    iss = Iss()
+    iss.con = con
+    now = datetime(2026, 11, 29, 15, 0)
+    assert web_mode.retry_print_colors(iss, W, lambda: False, now=now) is None and opened == []   # 대상 없음
+    record.record_printed(con, ["N1"], now="2026-11-29T14:30:00")
+    assert web_mode.retry_print_colors(iss, W, lambda: False, now=now) is None and opened == []   # 간격 안
+    iss._color_retry_at = None
+    out = web_mode.retry_print_colors(iss, W, lambda: False, now=now)
+    assert out["ok"] == ["N1"] and len(opened) == 1 and opened[0].colored == [(["N1"], "초록")]
+
+
+# ---------------------------------------------------------------- print-pending 중복 방지
+def test_print_pending_targets_only_unprinted():
+    con = _db_with_blocks()
+    record.record_printed(con, ["N1"], now="2026-11-29T14:30:00")
+    assert record.unprinted_numbers(con) == ["N2"]
+    assert record.unprinted_among(con, ["N1", "N2", "없는번호"]) == ["N2"]

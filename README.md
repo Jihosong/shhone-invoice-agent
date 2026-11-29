@@ -297,7 +297,7 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 ```bash
 python agent.py gyeongri check    # 데스크톱 세션에서 (SSH면 일회성 예약 작업 /IT 로)
 python agent.py gyeongri print <명세표번호…>   # 인쇄 → 초록·명세표인쇄완료(AI)·printed_at (실패면 노랑 그대로 + 문자)
-python agent.py gyeongri print-pending         # 우리가 올린 것 중 노랑(인쇄 대기) 전부
+python agent.py gyeongri print-pending         # 우리가 올린 것 중 인쇄 기록 없는 노랑만 (재실행해도 중복 없음)
 ```
 
 - **인쇄**(`print_statements`, 2026-11-29 확인·실제 인쇄 2장): 목록에서 그 줄만 체크 → ☰ → 인쇄 → 거래명세표 인쇄 → 전체 →
@@ -310,6 +310,10 @@ python agent.py gyeongri print-pending         # 우리가 올린 것 중 노랑
   실패 + 남은 작업은 대기열에서 지움. 한 장 약 13초.
   (뷰어 인쇄 아이콘 → OZ 인쇄 대화상자 → 숨은 PDF → 크롬 인쇄 경로는 `--kiosk-printing`으로도 대기열에 작업이 안 생겨 버림.)
   자동 인쇄: `issue.auto_print: true`면 web 모드 업로드 성공 직후 바로 (문자 '명세표 등록·인쇄 완료' 또는 등록 + '인쇄 실패').
+  줄 찾기(인쇄 선택·색): 명세표번호로 `show_row` — 지금 화면에 없으면 locate가 찾은 기간 → 기록된 명세표 일자 → 번호 앞 8자리
+  등록일 → 92일 전~오늘+31일 순으로 다시 조회(날짜 하나만 보고 포기 안 함). 인쇄 성공과 뒤처리 분리: 인쇄 확인 즉시 printed_at +
+  명세표인쇄완료(AI), 그다음 색. 색만 실패하면 '인쇄 완료, 색 변경 실패 — 재시도' 문자, 에이전트가 `issue.color_retry_min`(3분)
+  간격으로 하루까지 다시(`print_color_at` 비어 있는 것, 대상 없으면 브라우저 안 엶).
 - **SumatraPDF**: 공식 배포처 https://www.sumatrapdfreader.org/download-free-pdf-viewer 의 3.6.1 64bit 포터블
   (`https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip`, sha256 `98b33a51…877a544`, 서명 Krzysztof Kowalczyk).
   exe가 20MB라 저장소에는 공식 zip(9.6MB)을 `tools/`에 두고, 처음 인쇄할 때 `tools/SumatraPDF.exe`로 풀어 쓴다(풀린 exe·설정 파일은 git 제외).

@@ -77,6 +77,7 @@ issue:
   #   실패 → 노랑·명세표발행완료(AI) 그대로 + 문자 '인쇄 실패(사유) — 직접 인쇄'. 재시작해야 반영.
   auto_print: true
   print_color: 초록
+  color_retry_min: 3              # 인쇄는 됐는데 색(초록) 실패한 명세표 — 이 간격으로 하루까지 재시도 (대상 없으면 브라우저 안 엶)
   print_wait_days: 31             # 일일 요약 '인쇄 대기(노랑)' — 목록 최근 이 날수에서 노랑 개수
   outbox_dir: data/outbox
   bundle_interval_min: 3

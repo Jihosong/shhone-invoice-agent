@@ -27,7 +27,8 @@ UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT", "auto_sta
 # statement_no: 경리나라 명세표번호 / gy_*: 그 번호로 경리나라 목록에서 다시 읽은 지금 값(agent.py gyeongri sync) —
 # 사람이 거래일·금액을 바꿔도 따라감. gy_status: 있음 | 못 찾음(지워졌거나 범위 밖 — 오류 아님)
 UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT", "gy_date": "TEXT", "gy_total": "INTEGER", "gy_status": "TEXT",
-                        "gy_checked_at": "TEXT", "printed_at": "TEXT"}   # printed_at: 그 명세표 인쇄 확인 시각
+                        "gy_checked_at": "TEXT", "printed_at": "TEXT",   # printed_at: 그 명세표 인쇄 확인 시각
+                        "print_color_at": "TEXT"}   # print_color_at: 인쇄 뒤 색(초록) 바꾼 시각 — 비면 색 재시도 대상
 SKIP_STATES = ("", None, "제외-월말일괄")
 
 
@@ -259,3 +260,29 @@ def record_printed(con: sqlite3.Connection, nos: list[str], now: str | None = No
             con.execute("UPDATE issue_files SET printed_at=COALESCE(printed_at, ?) WHERE file_name=?", (ts, f))
     con.commit()
     return changed
+
+
+def record_print_colored(con: sqlite3.Connection, nos: list[str], now: str | None = None) -> None:
+    """인쇄 뒤 색(초록)이 확인된 번호: issue_file_blocks.print_color_at (commit 포함)."""
+    if not nos:
+        return
+    ts = now or datetime.now().isoformat(timespec="seconds")
+    ensure_upload_columns(con)
+    for no in nos:
+        con.execute("UPDATE issue_file_blocks SET print_color_at=COALESCE(print_color_at, ?)"
+                    " WHERE statement_no=? AND removed_at IS NULL", (ts, str(no)))
+    con.commit()
+
+
+def color_retry_numbers(con: sqlite3.Connection, since: str) -> list[str]:
+    """인쇄는 됐는데(printed_at) 색이 아직 아닌(print_color_at 없음) 번호 — printed_at >= since 인 것만 (최대 하루 재시도)."""
+    ensure_upload_columns(con)
+    return [r[0] for r in con.execute(
+        "SELECT statement_no FROM issue_file_blocks WHERE statement_no IS NOT NULL AND removed_at IS NULL"
+        " AND printed_at IS NOT NULL AND printed_at >= ? AND print_color_at IS NULL ORDER BY rowid", (since,))]
+
+
+def unprinted_among(con: sqlite3.Connection, nos: list[str]) -> list[str]:
+    """nos 중 아직 인쇄 기록(printed_at)이 없는 번호 (순서 유지)."""
+    b = blocks_by_numbers(con, nos)
+    return [n for n in nos if n in b and not b[n]["printed_at"]]

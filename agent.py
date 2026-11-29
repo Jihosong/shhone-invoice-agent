@@ -29,7 +29,7 @@
     python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
     python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
     python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
-    python agent.py gyeongri print-pending  # 우리가 올린 것 중 노랑 전부 인쇄 + 초록
+    python agent.py gyeongri print-pending  # 우리가 올린 것 중 인쇄 기록 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
@@ -651,7 +651,7 @@ def main() -> None:
     p_gyp = p_gy.add_parser("print", help="명세표 인쇄(기본 프린터, 대기열 확인) → 초록·명세표인쇄완료(AI): print <번호…>")
     p_gyp.add_argument("nos", nargs="+", help="명세표번호(TRANS_STAT_SEQ)")
     p_gyp.set_defaults(func=cmd_gyeongri_print)
-    p_gypp = p_gy.add_parser("print-pending", help="우리가 올린 것 중 노랑(인쇄 대기) 전부 인쇄 + 초록")
+    p_gypp = p_gy.add_parser("print-pending", help="우리가 올린 것 중 인쇄 기록(printed_at) 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)")
     p_gypp.add_argument("--days", type=int, default=31, help="최근 며칠 안에 올린 것 (기본 31)")
     p_gypp.set_defaults(func=cmd_gyeongri_print_pending)
     p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")

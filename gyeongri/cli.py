@@ -262,7 +262,8 @@ def cmd_print(nos: list[str]) -> int:
         print(f"  {r['no']}  {who}  {'성공' if r['ok'] else '실패(' + r.get('reason', '') + ')'}  "
               f"{r.get('seconds', 0)}초  {r.get('queue', '')}")
     if out["ok"]:
-        print(f"색 {'초록' if out['color_ok'] else '초록 실패(직접)'} · 상태 명세표인쇄완료(AI) {len(out['ok'])}장")
+        print(f"인쇄 완료 {len(out['ok'])}장 · 상태 명세표인쇄완료(AI) · 색 "
+              + ("초록" if out["color_ok"] else f"변경 실패 {len(out['color_fail'])}장 — 에이전트가 재시도"))
     for m in out["messages"]:
         print("문자: " + m)
     print(f"전체 {time.monotonic() - t0:.1f}초")
@@ -270,7 +271,8 @@ def cmd_print(nos: list[str]) -> int:
 
 
 def cmd_print_pending(days: int = 31) -> int:
-    """우리가 올린 것 중 아직 노랑(인쇄 대기)인 명세표 전부 인쇄 + 초록. 인쇄 기록 없는 번호를 목록에서 색으로 다시 거른다."""
+    """우리가 올린 것 중 인쇄 기록(printed_at)이 없는 명세표만 인쇄 + 초록 — 다시 실행해도 이미 인쇄한 장은 대상이 아님
+    (중복 인쇄 없음). 후보를 목록에서 색으로 한 번 더 거른다(노랑만 — 사람이 직접 인쇄하고 색을 바꾼 장은 건너뜀)."""
     from datetime import timedelta
 
     from gyeongri import record
@@ -306,7 +308,12 @@ def cmd_print_pending(days: int = 31) -> int:
     if not yellow:
         print("인쇄할 노랑 명세표 없음")
         return 0
-    print(f"노랑 {len(yellow)}장 인쇄")
+    yellow = record.unprinted_among(con, yellow)   # 목록 보는 사이 다른 곳(에이전트)이 인쇄했으면 빠짐
+    if not yellow:
+        print("인쇄할 노랑 명세표 없음 (그새 인쇄 기록됨)")
+        return 0
+    print(f"노랑 {len(yellow)}장 인쇄: " + ", ".join(f"{n}({blocks[n]['client']} {blocks[n]['total']:,})"
+                                                 if n in blocks else n for n in yellow))
     return cmd_print(yellow)
 
 

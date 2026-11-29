@@ -1460,20 +1460,20 @@ class GyeongriWeb:
                 except Exception:  # noqa: BLE001
                     pass
             try:
-                out.append(self._print_one(no, found[no], queue, sender, float(pc.get("queue_wait_sec") or 60)))
+                out.append(self._print_one(no, found[no], queue, sender, float(pc.get("queue_wait_sec") or 60),
+                                            dates))
             except Exception as e:  # noqa: BLE001 — 한 장 실패가 나머지를 막지 않게
                 logger.exception("인쇄 예외 {}", no)
                 out.append({"no": no, "ok": False, "reason": f"예외 {type(e).__name__}", "seconds": 0.0})
                 self.close_viewers()
         return out
 
-    def download_pdf(self, no: str, row: dict) -> tuple[Path | None, str]:
+    def download_pdf(self, no: str, row: dict, dates: dict[str, str] | None = None) -> tuple[Path | None, str]:
         """목록 줄 → OZ 뷰어 → 저장 → PDF 다운로드 → 보관 경로. (경로, '') 또는 (None, 실패 사유)."""
         pc = self.cfg["print"]
-        fr = self._list_frame()
+        fr, idx = self.show_row(no, dates)
         if fr is None:
             return None, "목록 화면 아님"
-        idx = self._row_index(fr, no)
         if idx < 0:
             return None, "목록 줄 위치 못 찾음"
         self._uncheck_rows(fr)   # 그 한 줄만
@@ -1522,14 +1522,15 @@ class GyeongriWeb:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _print_one(self, no: str, row: dict, queue, sender, wait_sec: float) -> dict:
+    def _print_one(self, no: str, row: dict, queue, sender, wait_sec: float,
+                   dates: dict[str, str] | None = None) -> dict:
         from gyeongri.printer import pdf_pages
         t0 = time.monotonic()
         work = self.page
         out = {"no": no, "ok": False, "reason": "", "seconds": 0.0}
         self.close_viewers()
         try:
-            pdf, why = self.download_pdf(no, row)
+            pdf, why = self.download_pdf(no, row, dates)
         finally:
             self.close_viewers()
             self.page = work if work is not None and not work.is_closed() else (self._main_page() or self.page)
@@ -1708,6 +1709,41 @@ class GyeongriWeb:
                 continue
         return -1
 
+    def _seen_range(self) -> dict[str, tuple[str, str]]:
+        if not hasattr(self, "_ranges"):
+            self._ranges: dict[str, tuple[str, str]] = {}
+        return self._ranges
+
+    def show_row(self, no: str, dates: dict[str, str] | None = None):
+        """그 번호의 줄을 지금 목록에 띄우고 → (목록 frame, 줄 index). 지금 화면에 있으면 그대로, 없으면 조회 기간을
+        넓혀 가며: locate 가 찾았던 기간 → locate_ranges(기록된 명세표 일자 → 번호 앞 8자리 등록일 → 92일 전~오늘+31일).
+        날짜 하나만 보고 포기하지 않는다. 못 찾으면 (frame 또는 None, -1)."""
+        from gyeongri.statements import locate_ranges
+        no = str(no)
+        fr = self._list_frame()
+        if fr is not None:
+            idx = self._row_index(fr, no)
+            if idx >= 0:
+                return fr, idx
+        tried: list[tuple[str, str]] = []
+        first = self._seen_range().get(no)
+        for a, b in ([first] if first else []) + [(a, b) for a, b, _ in locate_ranges([no], dates or {})]:
+            if (a, b) in tried:
+                continue
+            tried.append((a, b))
+            rows = self.find_statements(a, end=b)   # 기간 설정 + 끝까지 불러오기(read_list)
+            if isinstance(rows, StepResult):
+                return self._list_frame(), -1
+            if not any(r["no"] == no for r in rows):
+                continue
+            fr = self._list_frame()
+            idx = self._row_index(fr, no) if fr is not None else -1
+            if idx >= 0:
+                self._seen_range()[no] = (a, b)
+                return fr, idx
+        logger.warning("명세표 {} 목록 줄 못 띄움 (기간 {})", no, ", ".join(f"{a}~{b}" for a, b in tried))
+        return self._list_frame(), -1
+
     def locate(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict] | StepResult:
         """명세표번호(TRANS_STAT_SEQ)로 목록 줄 찾기 — 날짜·거래처·합계로 맞추지 않는다. 사람이 거래일을 바꿔도 따라가도록
         조회 기간을 넓혀 가며(locate_ranges) 번호가 다 나올 때까지. → {번호: 줄 요약}. 못 찾은 번호는 빠질 뿐 오류 아님
@@ -1725,6 +1761,7 @@ class GyeongriWeb:
             for r in rows:
                 if r["no"] in want:
                     found[r["no"]] = r
+                    self._seen_range()[r["no"]] = (a, b)   # show_row 가 그 줄을 다시 띄울 때 먼저 쓰는 기간
             if all(n in found for n in pending):
                 break
         missing = [n for n in pending if n not in found]
@@ -1792,9 +1829,8 @@ class GyeongriWeb:
             if no not in found:
                 out.append({"no": no, "ok": False, "note": "목록에서 못 찾음"})
                 continue
-            fr = self._list_frame()
-            idx = self._row_index(fr, no)
-            if idx < 0:
+            fr, idx = self.show_row(no, dates)
+            if fr is None or idx < 0:
                 out.append({"no": no, "ok": False, "note": "목록 줄 위치 못 찾음"})
                 continue
             row = fr.locator(self.cfg["list"]["row"]).nth(idx)
