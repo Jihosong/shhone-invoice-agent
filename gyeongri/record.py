@@ -1,6 +1,6 @@
 """경리나라 웹 업로드 성공 뒤 기록: DB(issue_files·issue_file_blocks·rows) · 시트(상태·명세표번호·작성자) · 파일 이동.
 
-agent.py gyeongri upload 가 '성공'일 때만 부른다 (dry-run·실패·불명·이미 등록됨은 기록 안 함).
+agent.py gyeongri upload 가 '성공'일 때만 부른다 (dry-run·실패·불명·중복 의심은 기록 안 함).
 - issue_files.uploaded_at / statement_nos(JSON) — 업로드 시각·명세표번호들
 - issue_file_blocks.statement_no / issued_at — 묶음(=명세표 한 장)마다 명세표번호
 - rows: 묶음 행 상태 명세표발행완료(AI)·issued_at, 첫 행 작성자 AI
@@ -21,7 +21,7 @@ from loguru import logger
 
 from gyeongri.statements import norm_reg
 
-# uploaded_at·statement_nos: 업로드 성공 / auto_*: 에이전트 web 모드 자동 업로드 결과(성공·실패·불명·이미 등록됨·보류)
+# uploaded_at·statement_nos: 업로드 성공 / auto_*: 에이전트 web 모드 자동 업로드 결과(성공·실패·불명·중복 의심·보류·사람 업로드)
 UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT", "auto_status": "TEXT", "auto_step": "TEXT",
                        "auto_at": "TEXT"}
 UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT"}

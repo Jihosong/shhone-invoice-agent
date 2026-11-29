@@ -130,7 +130,11 @@ CREATE TABLE IF NOT EXISTS issue_file_blocks(
   removed_at TEXT, issued_at TEXT);
 """
 # issue_file_blocks: 파일에 담긴 뒤 사람 작성자 → 사람처리-명세표중복확인 표시한 때 / 사람이 상태 칸을 비워 확인한 때
-FILE_BLOCK_EXTRA = {"human_flag_at": "TEXT", "human_ack_at": "TEXT"}
+FILE_BLOCK_EXTRA = {"human_flag_at": "TEXT", "human_ack_at": "TEXT",
+                    # block_date = 명세표 일자(발행일 — issue.statement_date: issue), intake_date = 입고일(블록 A열)
+                    "intake_date": "TEXT"}
+# issue_files: issue_date = 발행일(파일 만든 날), intake_dates = 담긴 묶음 입고일들(쉼표)
+ISSUE_FILE_EXTRA = {"issue_date": "TEXT", "intake_dates": "TEXT"}
 # 기존 DB에는 없을 수 있는 열 → 없으면 ALTER
 EXTRA_COLUMNS = {"work_end_state": "TEXT", "shipped_state": "TEXT", "work_end_flipped_at": "TEXT",
                  "legacy": "INTEGER", "block_id": "TEXT", "client_resolved": "TEXT", "client_note": "TEXT",
@@ -264,6 +268,18 @@ def ensure_columns(con: sqlite3.Connection) -> None:
     for name, typ in FILE_BLOCK_EXTRA.items():
         if name not in have:
             con.execute(f"ALTER TABLE issue_file_blocks ADD COLUMN {name} {typ}")
+            if name == "intake_date":  # 칸을 처음 만들 때: 그 전 기록은 명세표 일자 = 입고일(예전 규칙)
+                con.execute("UPDATE issue_file_blocks SET intake_date=block_date")
+    have = {r[1] for r in con.execute("PRAGMA table_info(issue_files)")}
+    for name, typ in ISSUE_FILE_EXTRA.items():
+        if name not in have:
+            con.execute(f"ALTER TABLE issue_files ADD COLUMN {name} {typ}")
+            if name == "issue_date":
+                con.execute("UPDATE issue_files SET issue_date=substr(created_at, 1, 10)")
+            elif name == "intake_dates":
+                con.execute("UPDATE issue_files SET intake_dates=(SELECT group_concat(d, ',') FROM (SELECT DISTINCT"
+                            " b.block_date AS d FROM issue_file_blocks b WHERE b.file_name=issue_files.file_name"
+                            " ORDER BY d))")
     migrate_status_names(con)
     con.commit()
 

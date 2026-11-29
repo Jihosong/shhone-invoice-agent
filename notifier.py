@@ -185,20 +185,24 @@ def summary_text(day: date, st: dict) -> str:
             f"{web_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
 
 
+AUTO_FAIL_STATES = ("실패", "불명", "중복 의심", "보류")
+
+
 def web_stats(con: sqlite3.Connection | None, day: date) -> dict:
-    """web 모드 자동 업로드 집계: 성공(이미 등록됨 포함) 명세표 장 수, 실패(실패·불명·보류) 파일 수."""
+    """web 모드 자동 업로드 집계: 성공 명세표 장 수, 실패(실패·불명·중복 의심·보류) 파일 수.
+    '사람 업로드'(agent.py outbox archive) 같은 다른 표시는 세지 않는다."""
     out = {"ok": 0, "fail": 0}
     if con is None:
         return out
     try:
         for status, nos in con.execute("SELECT auto_status, statement_nos FROM issue_files WHERE auto_at LIKE ?",
                                        (day.isoformat() + "%",)):
-            if status in ("성공", "이미 등록됨"):
+            if status == "성공":
                 try:
                     out["ok"] += len(json.loads(nos or "[]")) or 1
                 except ValueError:
                     out["ok"] += 1
-            elif status:
+            elif status in AUTO_FAIL_STATES:
                 out["fail"] += 1
     except sqlite3.OperationalError:  # 컬럼 없음 (web 모드 전 DB)
         pass

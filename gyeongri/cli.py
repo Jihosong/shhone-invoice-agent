@@ -67,9 +67,10 @@ def cmd_upload(xls: str, dry_run: bool = False, color: str | None = None) -> int
     if not path.exists():
         print(f"파일 없음: {path}")
         return 2
+    from gyeongri.statements import known_statement_nos
     web = GyeongriWeb()
     try:
-        res = web.upload_file(path, dry_run=dry_run)
+        res = web.upload_file(path, dry_run=dry_run, known_nos=known_statement_nos(_db()))
         t_up = time.time() - t0
         print(f"파일: {path.name}{'  (dry-run)' if dry_run else ''}")
         for s in res.get("ours") or []:

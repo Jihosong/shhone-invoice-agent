@@ -45,6 +45,24 @@ def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: s
     return len(rows)
 
 
+def statement_day_by_row(con: sqlite3.Connection) -> dict[str, str]:
+    """row_id → 그 행이 담긴 묶음의 명세표 일자 (issue_file_blocks, 뺀 묶음 제외)."""
+    import json
+    out: dict[str, str] = {}
+    try:
+        rows = con.execute("SELECT row_ids, block_date FROM issue_file_blocks WHERE removed_at IS NULL").fetchall()
+    except sqlite3.OperationalError:
+        return out
+    for ids, d in rows:
+        try:
+            for rid in json.loads(ids or "[]"):
+                if d:
+                    out[rid] = d
+        except ValueError:
+            continue
+    return out
+
+
 def replace_by_official(con: sqlite3.Connection) -> int:
     """공식 줄로 대체된 sheet 줄 삭제. 반환 지운 줄 수."""
     import feedback
@@ -54,6 +72,11 @@ def replace_by_official(con: sqlite3.Connection) -> int:
                         " ORDER BY row_id, seq, id", (SOURCE,)).fetchall()
     if not sheet:
         return 0
+    # 파일에 담겨 발행된 행은 그 묶음의 명세표 일자(issue_file_blocks.block_date — 발행일)로 공식 줄과 맞춘다
+    # (시트 행 ↔ 명세표 연결은 row_id·issue_files 로 — 입고일로 맞추지 않음)
+    stmt_day = statement_day_by_row(con)
+    sheet = [(lid, stmt_day.get(rid, d), client, reg, dia, length, rid)
+             for lid, d, client, reg, dia, length, rid in sheet]
     official: dict[str, list[tuple]] = {}
     dates = sorted({ln[1] for ln in sheet})
     q = ",".join("?" * len(dates))

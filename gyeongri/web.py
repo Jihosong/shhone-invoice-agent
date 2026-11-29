@@ -1719,12 +1719,13 @@ class GyeongriWeb:
         return StepResult(True, f"화면에 {len(cells)}줄 읽힘", self.screenshot("upload_grid"),
                           data={"cells": cells, "dialogs": msgs})
 
-    def upload_file(self, path: str | Path, dry_run: bool = False) -> dict:
-        """우리 엑셀일괄등록 파일 업로드. 순서: 파일 읽기 → 로그인 확인 → 중복 확인(같은 날짜·거래처·합계가 목록에 있으면
-        중단 '이미 등록됨') → 엑셀일괄등록 → 파일 넣기 → 화면에 읽힌 내용 대조(다르면 등록 안 함) →
+    def upload_file(self, path: str | Path, dry_run: bool = False, known_nos=()) -> dict:
+        """우리 엑셀일괄등록 파일 업로드. 순서: 파일 읽기 → 로그인 확인 → 중복 확인(파일의 명세표 일자(=발행일) 목록에서
+        같은 날짜·거래처·합계 — 우리가 이미 올려 기록한 명세표번호 known_nos 는 빼고 — 가 있으면 중단 '중복 의심') →
+        엑셀일괄등록 → 파일 넣기 → 화면에 읽힌 내용 대조(다르면 등록 안 함) →
         dry_run 이면 여기서 화면 비우고 끝 → 저장 → 알림 해석 + 목록 재조회로 새 명세표 확인.
         결과를 못 읽으면 '불명'으로 끝낸다(재시도 없음).
-        → {'status': 성공|실패|불명|이미 등록됨|dry-run 일치, 'step', 'note', 'screenshot', 'ours', 'grid', 'nos', …}"""
+        → {'status': 성공|실패|불명|중복 의심|dry-run 일치, 'step', 'note', 'screenshot', 'ours', 'grid', 'nos', …}"""
         from gyeongri.statements import (compare_upload, final_upload_status, find_duplicates, grid_statements,
                                          interpret_save_result, read_xls_statements)
         path = Path(path)
@@ -1751,10 +1752,11 @@ class GyeongriWeb:
             if isinstance(got, StepResult):
                 return fail(got.data.get("step", "find"), "중복 확인 실패: " + got.note, got.screenshot)
             listed_before += got
-        dups = find_duplicates(ours, listed_before)
+        dups = find_duplicates(ours, listed_before, known_nos)
         if dups:
-            return {"status": "이미 등록됨", "step": "duplicate", "ours": ours,
-                    "note": "; ".join(f"{s['date']} {s['client']} {s['total']:,} → 명세표번호 {r['no']}" for s, r in dups),
+            return {"status": "중복 의심", "step": "duplicate", "ours": ours,
+                    "note": "중복 의심 — 확인: " + "; ".join(
+                        f"{s['date']} {s['client']} {s['total']:,} → 기존 명세표번호 {r['no']}" for s, r in dups),
                     "nos": [r["no"] for _, r in dups], "duplicates": dups}
         # ---- 파일 넣기 → 대조
         res = self.load_upload_file(path)

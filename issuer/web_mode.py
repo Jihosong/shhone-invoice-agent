@@ -7,8 +7,8 @@ Issuer.bundle 이 파일을 만든 직후 handle_new_file() 을 부른다(파일
 - 실패·불명: 파일은 outbox 그대로, 상태 명세표발행대기 유지, 산출근거 끝 "[자동업로드 실패: 단계명]", 문자 4번
   "[삼화AI] 자동 업로드 실패(단계명) — 직접 업로드 필요: 파일명". 같은 파일은 자동으로 다시 시도하지 않는다
   (업로드는 파일을 만든 직후 한 번뿐) — 사람이 agent.py gyeongri upload <파일> 로 재시도하거나 직접 올리고 작성자 AI(1단계 마감).
-- 이미 등록됨(파일의 모든 명세표가 목록에 이미 있음): 파일 → uploaded/dup_<파일>, 상태 명세표발행완료(AI)·그 명세표번호,
-  문자에 "(기존 명세표에 연결)". 일부만 이미 있으면 실패로 다룬다.
+- 중복 의심(명세표 일자=발행일 목록에 같은 거래처·같은 합계가 있는데 우리가 기록한 명세표번호가 아님): 업로드 안 함,
+  파일·상태 그대로 + 산출근거 "[자동업로드 실패: 중복 의심 — 확인]", 문자 "[삼화AI] 자동 업로드 중단(중복 의심 — 확인): 파일명 …".
 - 화면 없음(SSH·세션 0): 업로드를 시도하지 않고 파일은 outbox에, 산출근거 "[자동업로드 보류: 화면 없음]", 문자 4번.
 """
 from __future__ import annotations
@@ -29,7 +29,7 @@ HOLD_TAG = "[자동업로드 보류: 화면 없음]"
 STEP_LABELS = {  # upload_file 단계 → 사람이 읽을 단계명
     "read_file": "파일 읽기", "open": "크롬 열기", "login": "로그인", "duplicate": "중복 확인", "find": "목록 조회",
     "list": "목록 조회", "list_dates": "목록 기간", "excel_upload": "엑셀일괄등록 이동", "upload": "파일 넣기",
-    "compare": "대조", "save": "저장", "verify": "저장 확인", "exception": "예외",
+    "compare": "대조", "save": "저장", "verify": "저장 확인", "exception": "예외", "duplicate": "중복 의심 — 확인",
 }
 
 
@@ -54,13 +54,21 @@ def first_label(statements) -> str:
     return f"{client} {total:,}{more}"
 
 
-def success_message(statements, linked: bool = False, color_ok: bool = True) -> str:
-    tail = " (기존 명세표에 연결)" if linked else (" — 인쇄 대기(노랑)" if color_ok else " — 인쇄 대기(색 지정 실패, 직접 노랑)")
+def success_message(statements, color_ok: bool = True) -> str:
+    tail = " — 인쇄 대기(노랑)" if color_ok else " — 인쇄 대기(색 지정 실패, 직접 노랑)"
     return f"{PREFIX} 명세표 등록: {first_label(statements)}{tail}"
 
 
 def failure_message(step: str, file_name: str) -> str:
     return f"{PREFIX} 자동 업로드 실패({step}) — 직접 업로드 필요: {file_name}"
+
+
+def duplicate_message(file_name: str, dups) -> str:
+    first = ""
+    if dups:
+        s, r = dups[0]
+        first = f" — {s['client']} {s['total']:,} 기존 {r['no']}" + (f" 외 {len(dups) - 1}장" if len(dups) > 1 else "")
+    return f"{PREFIX} 자동 업로드 중단(중복 의심 — 확인): {file_name}{first}"
 
 
 def hold_message(file_name: str) -> str:
@@ -75,11 +83,11 @@ class BrowserUploader:
         self.color = color
         self.web = None
 
-    def upload(self, path: Path) -> dict:
+    def upload(self, path: Path, known_nos=()) -> dict:
         from gyeongri.web import GyeongriWeb
         self.web = GyeongriWeb()
         try:
-            return self.web.upload_file(path)
+            return self.web.upload_file(path, known_nos=known_nos)
         except Exception as e:  # noqa: BLE001
             logger.exception("자동 업로드 예외 {}", path.name)
             return {"status": "실패", "step": "exception", "note": f"{type(e).__name__}: {e}"}
@@ -172,7 +180,7 @@ def _tag_basis(issuer, snapshots: dict, cands, tag: str) -> None:
 def handle_new_file(issuer, path: Path, cands, snapshots: dict,
                     uploader_factory: Callable[[], object] | None = None,
                     headless: Callable[[], bool] | None = None) -> str:
-    """bundle 이 만든 파일 하나를 자동 업로드하고 결과대로 기록. → 결과 상태 (성공·실패·불명·이미 등록됨·보류)."""
+    """bundle 이 만든 파일 하나를 자동 업로드하고 결과대로 기록. → 결과 상태 (성공·실패·불명·중복 의심·보류)."""
     from gyeongri import record
     from gyeongri.web import headless_session
     con: sqlite3.Connection = issuer.con
@@ -190,36 +198,28 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
     up = (uploader_factory or (lambda: BrowserUploader(color)))()
     try:
         logger.info("issuer web 모드: {} 자동 업로드 시작 (명세표 {}장)", name, len(cands))
-        res = up.upload(path)
+        from gyeongri.statements import known_statement_nos
+        res = up.upload(path, known_statement_nos(con))
         status, step = res.get("status"), res.get("step", "")
         logger.info("issuer web 모드: {} → {} [{}] {}", name, status, step, res.get("note", ""))
         blocks = _block_dicts(cands, name)
         ours = _stmt_dicts(cands)
-        if status == "이미 등록됨":
-            assigned, missing = record.match_blocks(blocks, res.get("duplicates") or [])
-            if missing:
-                status, step = "실패", "duplicate"
-                res["note"] = f"일부만 이미 등록됨 ({len(assigned)}/{len(blocks)}) — " + res.get("note", "")
-            else:
-                _finish(issuer, snapshots, cands, name, assigned, path, dup=True)
-                record.set_auto_status(con, name, "이미 등록됨", "duplicate")
-                notifier.uploaded(success_message(ours, linked=True))
-                return "이미 등록됨"
         if status == "성공":
             assigned, missing = record.match_blocks(blocks, res.get("matched") or [])
             for b in missing:
                 logger.warning("issuer web 모드: {} 묶음 {} 명세표번호 못 짝지음 — 시트 확인 필요", name, b["block_id"])
-            _finish(issuer, snapshots, cands, name, assigned, path, dup=False)
+            _finish(issuer, snapshots, cands, name, assigned, path)
             color_ok = up.set_color([b["no"] for b in assigned], {b["no"]: b["block_date"] for b in assigned}) \
                 if assigned else False
             record.set_auto_status(con, name, "성공", "" if color_ok else "색 실패")
             notifier.uploaded(success_message(ours, color_ok=color_ok))
             return "성공"
-        # 실패·불명 → 1단계로 후퇴 (파일·상태 그대로)
-        label = step_label(step) + (" — 결과 불명" if status == "불명" else "")
+        # 실패·불명·중복 의심 → 1단계로 후퇴 (파일·상태 그대로)
+        label = step_label("duplicate" if status == "중복 의심" else step) + (" — 결과 불명" if status == "불명" else "")
         record.set_auto_status(con, name, status or "실패", label)
         _tag_basis(issuer, snapshots, cands, FAIL_TAG.format(step=label))
-        notifier.upload_failed(failure_message(label, name))
+        notifier.upload_failed(duplicate_message(name, res.get("duplicates")) if status == "중복 의심"
+                               else failure_message(label, name))
         logger.warning("issuer web 모드: {} 자동 업로드 {}({}) — 파일 outbox 그대로, 직접 업로드 필요. {} {}", name, status,
                        label, res.get("note", ""), res.get("screenshot", ""))
         return status or "실패"
@@ -230,8 +230,8 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
             pass
 
 
-def _finish(issuer, snapshots, cands, name, assigned, path: Path, dup: bool) -> None:
-    """성공·이미 등록됨 공통: DB·시트(SheetWriter)·파일 이동·줄 학습."""
+def _finish(issuer, snapshots, cands, name, assigned, path: Path) -> None:
+    """성공: DB·시트(SheetWriter)·파일 이동·줄 학습."""
     from gyeongri import record
     con = issuer.con
     record.record_upload_db(con, name, assigned, issuer.ai)
@@ -244,7 +244,7 @@ def _finish(issuer, snapshots, cands, name, assigned, path: Path, dup: bool) -> 
         logger.exception("issuer web 모드: 시트 쓰기 실패 {} — DB엔 기록됨, 다음 바퀴에 watcher가 상태를 맞춤", e)
     dest_dir = issuer.outbox_dir() / "uploaded"
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / (f"dup_{name}" if dup else name)
+    dest = dest_dir / name
     try:
         path.replace(dest)
         con.execute("UPDATE issue_files SET path=? WHERE file_name=?", (str(dest), name))

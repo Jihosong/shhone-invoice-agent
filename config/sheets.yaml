@@ -69,6 +69,9 @@ issue:
   #   (issuer/web_mode.py — 성공: 명세표발행완료(AI)·명세표번호·작성자 AI·색 web_color, 실패·불명: 파일·상태 그대로 + 산출근거
   #   '[자동업로드 실패: 단계]' + 오류 문자, 같은 파일 자동 재시도 없음). 재시작해야 반영.
   mode: web
+  # 명세표 일자(거래일자·품목월일): issue = 파일 만드는 날(발행일, 기본) | intake = 블록 A열 입고일(예전 동작).
+  #   입고일은 issue_file_blocks.intake_date·issue_files.intake_dates 에만 기록. 재시작해야 반영.
+  statement_date: issue
   web_color: 노랑                 # 자동 등록한 명세표 메모 색 = 인쇄 대기 표시
   print_wait_days: 31             # 일일 요약 '인쇄 대기(노랑)' — 목록 최근 이 날수에서 노랑 개수
   outbox_dir: data/outbox

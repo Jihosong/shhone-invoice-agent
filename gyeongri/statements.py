@@ -243,16 +243,39 @@ def match_row(summary: dict, day: str | None = None, client: str | None = None, 
     return client_matches(summary, client)
 
 
-def find_duplicates(ours: list[dict], listed: list[dict]) -> list[tuple[dict, dict]]:
-    """업로드하려는 명세표 중 목록에 이미 있는 것 → [(우리 것, 목록 줄)]. 같은 날짜·사업자번호(없으면 이름)·합계."""
+def find_duplicates(ours: list[dict], listed: list[dict], exclude_nos=()) -> list[tuple[dict, dict]]:
+    """우리 명세표 ↔ 목록 줄 짝 → [(우리 것, 목록 줄)]. 같은 날짜·사업자번호(없으면 이름)·합계.
+    목록 줄 하나는 한 번만 짝지음(같은 날 같은 거래처·같은 합계 명세표가 둘일 수 있음).
+    exclude_nos: 우리가 이미 올려 기록한 명세표번호(issue_files) — 중복 판정에서 뺀다."""
+    skip = {str(n) for n in exclude_nos}
+    pool = [r for r in listed if str(r.get("no")) not in skip]
     out = []
     for s in ours:
         key = s["reg_no"] if len(norm_reg(s["reg_no"])) == 10 else s["client"]
-        for r in listed:
+        for r in pool:
             if match_row(r, s["date"], key, s["total"]):
                 out.append((s, r))
+                pool.remove(r)
                 break
     return out
+
+
+def known_statement_nos(con) -> set[str]:
+    """우리가 올려 issue_files / issue_file_blocks 에 기록한 명세표번호 전부 (중복 판정 제외용)."""
+    import json
+    nos: set[str] = set()
+    for sql in ("SELECT statement_nos FROM issue_files WHERE statement_nos IS NOT NULL",
+                "SELECT statement_no FROM issue_file_blocks WHERE statement_no IS NOT NULL"):
+        try:
+            for (v,) in con.execute(sql):
+                try:
+                    vals = json.loads(v) if str(v).startswith("[") else [v]
+                except ValueError:
+                    vals = [v]
+                nos.update(str(x) for x in vals if x)
+        except Exception:  # noqa: BLE001 — 칸 없음(옛 DB)
+            continue
+    return nos
 
 
 def manager_available(name: str, users: list[str]) -> bool:

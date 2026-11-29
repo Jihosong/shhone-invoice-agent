@@ -259,7 +259,9 @@ LINES_EXTRA = {"reg_no": "TEXT", "spec_norm": "TEXT", "category": "TEXT", "row_i
 # ceo_name: 대표자명 (거래처 목록 import) — 시트 '거래처(대표명)'으로 동명 구분
 CLIENTS_EXTRA = {"source": "TEXT", "ceo_name": "TEXT"}
 # issued_by: 'AI' = 공통메모가 '(AI)'로 끝남(발행기 파일로 올린 명세표) — 중복·단가 대조용. 열이 없으면 NULL
-STATEMENTS_EXTRA = {"issued_by": "TEXT"}
+# date = 명세표 일자(경리나라 거래일 — issue.statement_date: issue 이후 = 발행일). 아래는 우리 기록(issue_file_blocks)과
+# 짝지어 붙임(link_issued): intake_date = 입고일(블록 A열), statement_no = 경리나라 명세표번호, block_id = 시트 묶음(→ row_ids)
+STATEMENTS_EXTRA = {"issued_by": "TEXT", "intake_date": "TEXT", "statement_no": "TEXT", "block_id": "TEXT"}
 KEEP_SOURCES = ("manual", "list")  # 명세표 import가 지우지 않는 등록 (같은 번호가 import에 오면 import로 덮어씀)
 
 
@@ -410,6 +412,40 @@ def write_master(con, out_path):
     return len(lines), len(clients), len(dup)
 
 
+def link_issued(con) -> tuple[int, int]:
+    """import한 AI 명세표(issued_by='AI') ↔ 우리 발행 기록 issue_file_blocks 짝짓기 → statements.intake_date·statement_no·block_id.
+    짝: 명세표 일자(statements.date) = 묶음 block_date(명세표 일자 — 발행일) · 사업자번호(숫자) · 합계(공급가액+세액).
+    같은 날 같은 거래처·같은 합계가 여럿이면 묶음 하나는 명세표 하나에만 (먼저 온 순서). 시트 행은 block_id → row_ids 로 찾는다
+    (입고일로 맞추지 않음). → (연결 수, AI 명세표 수)"""
+    import re as _re
+    ensure_columns(con)
+    try:
+        have = {r[1] for r in con.execute("PRAGMA table_info(issue_file_blocks)")}
+    except sqlite3.OperationalError:
+        have = set()
+    if not have:
+        return 0, 0
+    intake = "intake_date" if "intake_date" in have else "NULL"
+    stno = "statement_no" if "statement_no" in have else "NULL"
+    blocks = con.execute(f"SELECT block_id, block_date, reg_no, COALESCE(supply,0)+COALESCE(tax,0), {intake}, {stno}"
+                         " FROM issue_file_blocks WHERE removed_at IS NULL ORDER BY rowid").fetchall()
+    digits = lambda v: _re.sub(r"\D", "", str(v or ""))  # noqa: E731
+    pool: dict[tuple, list] = {}
+    for bid, bdate, reg, total, ind, no in blocks:
+        pool.setdefault((bdate, digits(reg), int(total or 0)), []).append((bid, ind, no))
+    ai = con.execute("SELECT id, date, reg_no, total FROM statements WHERE issued_by='AI' AND source='export'"
+                     " ORDER BY date, id").fetchall()
+    n = 0
+    for sid, d, reg, total in ai:
+        cands = pool.get((d, digits(reg), int(total or 0)))
+        if not cands:
+            continue
+        bid, ind, no = cands.pop(0)
+        con.execute("UPDATE statements SET intake_date=?, statement_no=?, block_id=? WHERE id=?", (ind, no, bid, sid))
+        n += 1
+    return n, len(ai)
+
+
 def main(stm_path, line_path, db_path, master_path=None):
     st = load_statements(stm_path)
     ln = load_lines(line_path)
@@ -446,6 +482,9 @@ def main(stm_path, line_path, db_path, master_path=None):
                      regs.get(client), normalize_spec(r.spec), category_of(r.item, p["kind"])))
     con.executemany("INSERT INTO lines(date,client,item,spec,qty,unit_price,supply,note,kind,dia,tol_lo,tol_hi,length,pipe_id,pipe_od,"
                     "reg_no,spec_norm,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    n_link, n_ai = link_issued(con)
+    if n_ai:
+        print("AI 명세표 ↔ 우리 발행 기록(issue_file_blocks) 연결=%d / %d (명세표 일자=발행일·거래처·합계)" % (n_link, n_ai))
     import sheet_lines
 
     n_pipe, n_job = reclassify_pipe_lines(con)  # 시트 학습 줄(source=sheet) 중 옛 규칙으로 분류된 줄

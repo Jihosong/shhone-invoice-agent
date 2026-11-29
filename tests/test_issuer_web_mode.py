@@ -1,6 +1,6 @@
 """발행기 web 모드 (issue.mode: web): outbox 파일을 만든 자리에서 자동 업로드 — 브라우저는 가짜(uploader mock).
 
-성공 / 실패 / 불명 / 이미 등록됨 / 화면 없음 경로, 실패 뒤 자동 재시도 없음·사람 마감(1단계 후퇴), 문자 문구, 일일 요약 집계.
+성공 / 실패 / 불명 / 중복 의심 / 화면 없음 경로, 실패 뒤 자동 재시도 없음·사람 마감(1단계 후퇴), 문자 문구, 일일 요약 집계.
 """
 from datetime import date, datetime
 
@@ -26,13 +26,14 @@ class FakeUploader:
         self.colored = None
         self.closed = False
 
-    def upload(self, path):
+    def upload(self, path, known_nos=()):
         FakeUploader.calls.append(path.name)
+        self.known = set(known_nos)
         ours = read_xls_statements(path)
         res = {"status": self.status, "step": self.step, "note": "가짜", "ours": ours}
         if self.status == "성공":
             res["matched"] = [(s, {"no": f"{self.no}{i}"}) for i, s in enumerate(ours)]
-        if self.status == "이미 등록됨":
+        if self.status == "중복 의심":
             res["duplicates"] = [(s, {"no": f"OLD{i}"}) for i, s in enumerate(ours)]
         return res
 
@@ -149,14 +150,28 @@ def test_failure_not_retried_and_human_close_works(tmp_path):
     assert rig.col("status") == [ST_ISSUED]
 
 
-# ---------------------------------------------------------------- 이미 등록됨
-def test_already_registered_links_existing(tmp_path):
-    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("이미 등록됨", "duplicate"))
-    assert (tmp_path / "uploaded" / f"dup_{path.name}").exists() and not path.exists()
-    assert rig.col("status") == [ST_ISSUED] and rig.col("statement_no") == ["OLD0"] and rig.col("author") == ["AI"]
-    assert rig.up.colored is None                      # 기존 명세표 색은 안 건드림
-    assert notifier.sent[0].endswith("(기존 명세표에 연결)") and "명세표 등록:" in notifier.sent[0]
-    assert auto(rig, path.name)[0] == "이미 등록됨"
+# ---------------------------------------------------------------- 중복 의심
+def test_duplicate_suspected_stops_like_failure(tmp_path):
+    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("중복 의심", "duplicate"))
+    assert path.exists() and not (tmp_path / "uploaded").exists()
+    assert rig.col("status") == [ST_PENDING] and rig.col("statement_no") == [""]
+    assert rig.col("basis")[0].endswith("[자동업로드 실패: 중복 의심 — 확인]")
+    assert auto(rig, path.name)[:2] == ("중복 의심", "중복 의심 — 확인")
+    assert notifier.sent[0].startswith(f"[삼화AI] 자동 업로드 중단(중복 의심 — 확인): {path.name} — {ti.CLIENT} ")
+    assert notifier.sent[0].endswith(" 기존 OLD0")
+
+
+def test_known_numbers_passed_to_uploader(tmp_path):
+    rig, path = go(ti.A_ROWS, tmp_path)
+    assert rig.up.known == set()
+    rig2 = WebRig(ti.C_ROWS, tmp_path / "b")
+    from gyeongri import record
+    record.ensure_upload_columns(rig2.w.con)
+    rig2.w.con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total, statement_nos)"
+                       " VALUES('old.xls', 't', 'p', 1, 1, 0, '[\"N1\"]')")
+    rig2.quoted().finish()
+    rig2.cycle(bundle=True, out=tmp_path / "b")
+    assert rig2.up.known == {"N1"}
 
 
 # ---------------------------------------------------------------- 화면 없음
@@ -196,7 +211,7 @@ def test_messages():
     sts = [{"client": "(주)선기산업", "total": 525800}, {"client": "엠디에스 (MDS)", "total": 3630000}]
     assert web_mode.success_message(sts[:1]) == "[삼화AI] 명세표 등록: (주)선기산업 525,800 — 인쇄 대기(노랑)"
     assert web_mode.success_message(sts) == "[삼화AI] 명세표 등록: (주)선기산업 525,800 외 1장 — 인쇄 대기(노랑)"
-    assert web_mode.success_message(sts[:1], linked=True) == "[삼화AI] 명세표 등록: (주)선기산업 525,800 (기존 명세표에 연결)"
+    assert web_mode.duplicate_message("a.xls", [(sts[0], {"no": "N9"})]) ==         "[삼화AI] 자동 업로드 중단(중복 의심 — 확인): a.xls — (주)선기산업 525,800 기존 N9"
     assert web_mode.failure_message("저장", "20261129_0944.xls") == \
         "[삼화AI] 자동 업로드 실패(저장) — 직접 업로드 필요: 20261129_0944.xls"
     assert web_mode.step_label("excel_upload") == "엑셀일괄등록 이동" and web_mode.step_label("새단계") == "새단계"
@@ -243,19 +258,20 @@ def test_summary_web_counts(tmp_path):
     from gyeongri import record
     con = sqlite3.connect(":memory:")
     record.ensure_upload_columns(con)
-    rows = [("a.xls", "성공", '["N1","N2"]', "2026-11-29T10:00:00"), ("b.xls", "이미 등록됨", '["N3"]', "2026-11-29T11:00:00"),
+    rows = [("a.xls", "성공", '["N1","N2"]', "2026-11-29T10:00:00"), ("b.xls", "중복 의심", None, "2026-11-29T11:00:00"),
+            ("m.xls", "사람 업로드", None, "2026-11-29T11:30:00"),
             ("c.xls", "실패", None, "2026-11-29T12:00:00"), ("d.xls", "보류", None, "2026-11-29T13:00:00"),
             ("e.xls", "성공", '["N9"]', "2026-11-28T13:00:00")]
     for fn, st, nos, at in rows:
         con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total, auto_status,"
                     " statement_nos, auto_at) VALUES(?,?,?,1,1,0,?,?,?)", (fn, at, "p", st, nos, at))
-    assert notifier.web_stats(con, date(2026, 11, 29)) == {"ok": 3, "fail": 2}
+    assert notifier.web_stats(con, date(2026, 11, 29)) == {"ok": 2, "fail": 3}
     n, _ = _notifier(con, datetime(2026, 11, 29, 17, 40))
     n.print_wait_counter = lambda: 4
     st = n.stats(date(2026, 11, 29))
-    assert st["web"] == {"ok": 3, "fail": 2, "yellow": 4}
+    assert st["web"] == {"ok": 2, "fail": 3, "yellow": 4}
     text = notifier.summary_text(date(2026, 11, 29), st)
-    assert " / 자동 등록 3건 / 실패 2건 / 인쇄 대기(노랑) 4건 / " in text
+    assert " / 자동 등록 2건 / 실패 3건 / 인쇄 대기(노랑) 4건 / " in text
     n.print_wait_counter = None
     assert "인쇄 대기(노랑) ?건" in notifier.summary_text(date(2026, 11, 29), n.stats(date(2026, 11, 29)))
     n2, _ = _notifier(con, datetime(2026, 11, 29, 17, 40), mode="file")

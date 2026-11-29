@@ -58,9 +58,10 @@ class Statement:
     block_id: str
     client: str         # 마스터 정식명
     reg_no: str         # 000-00-00000
-    day: date           # 거래일자 = 품목월일
+    day: date           # 거래일자 = 품목월일 = 명세표 일자 (issue.statement_date: issue → 발행일(파일 만든 날), intake → 입고일)
     lines: list[Line] = field(default_factory=list)
     sheet: str = ""
+    intake: date | None = None   # 입고일 (블록 첫 행 A열) — 기록용, 명세표에는 안 씀(issue 모드)
 
     @property
     def supply(self) -> int:

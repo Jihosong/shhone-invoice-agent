@@ -7,6 +7,7 @@
     python agent.py issue       # 한 바퀴 돌고 명세표발행대기 묶음을 data/outbox/YYYYMMDD_HHMM.xls 한 파일로
     python agent.py issue --dry-run  # 파일만 임시 폴더에 (시트·DB 안 건드림)
     python agent.py outbox      # outbox 파일별 포함 묶음·상태
+    python agent.py outbox archive <파일…>  # 사람이 이미 올린 파일 → data/outbox/uploaded/manual_<파일>, '사람 업로드' 표시
     python agent.py aliases check     # config/client_aliases.yaml 검사 (틀린 줄 표시)
     python agent.py aliases suggest   # 시트의 미해석 거래처 → 마스터 후보 (yaml 주석 형식)
     python agent.py clients find <검색어>  # 마스터 이름 부분일치: 정식명/사업자번호/최근거래/올해 건수
@@ -240,10 +241,19 @@ def cmd_issue(args: argparse.Namespace) -> None:
 
 def cmd_outbox(args: argparse.Namespace) -> None:
     import watcher
-    from issuer.outbox import format_outbox
+    from issuer.outbox import Issuer, archive_manual, format_outbox
 
     con = _db()
     watcher.ensure_columns(con)
+    if args.action == "archive":
+        if not args.files:
+            raise SystemExit("사용: agent.py outbox archive <파일…>")
+        outbox = Issuer(watcher.load_config(), con).outbox_dir()
+        for f in args.files:
+            print(archive_manual(con, outbox, f))
+        return
+    if args.action:
+        raise SystemExit(f"모르는 동작: {args.action} (archive 만 있음)")
     for line in format_outbox(con):
         print(line)
 
@@ -510,7 +520,10 @@ def main() -> None:
     p_iss = sub.add_parser("issue", help="명세표발행대기 묶음 → data/outbox/YYYYMMDD_HHMM.xls (경리나라 엑셀일괄등록)")
     p_iss.add_argument("--dry-run", action="store_true", help="파일만 임시 폴더에 만들고 시트·DB 안 건드림")
     p_iss.set_defaults(func=cmd_issue)
-    sub.add_parser("outbox", help="outbox 파일별 포함 묶음·상태").set_defaults(func=cmd_outbox)
+    p_ob = sub.add_parser("outbox", help="outbox 파일별 포함 묶음·상태 / archive <파일…>: 사람이 올린 파일 정리")
+    p_ob.add_argument("action", nargs="?", help="archive: data/outbox/uploaded/manual_<파일>로 옮기고 '사람 업로드' 표시")
+    p_ob.add_argument("files", nargs="*")
+    p_ob.set_defaults(func=cmd_outbox)
     p_al = sub.add_parser("aliases", help="거래처 별칭표").add_subparsers(dest="aliases_cmd", required=True)
     p_chk = p_al.add_parser("check", help="client_aliases.yaml 검사")
     p_chk.add_argument("--file", help="검사할 yaml (기본 config/client_aliases.yaml)")

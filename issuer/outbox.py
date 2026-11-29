@@ -103,6 +103,26 @@ class Issuer:
         return {bid: (fn, rm, iss) for bid, fn, rm, iss in self.con.execute(
             "SELECT block_id, file_name, removed_at, issued_at FROM issue_file_blocks WHERE sheet=?", (sheet,))}
 
+    @property
+    def statement_date_mode(self) -> str:
+        """issue.statement_date: issue(기본 — 명세표 일자 = 파일 만든 날) | intake(예전 — 블록 A열 입고일)."""
+        v = str(self.icfg.get("statement_date") or "issue").strip().lower()
+        return v if v in ("issue", "intake") else "issue"
+
+    def issue_day(self) -> date:
+        return self.today or date.today()
+
+    def statement_day(self, intake: date) -> date:
+        return intake if self.statement_date_mode == "intake" else self.issue_day()
+
+    def filed_statement_day(self, block_id: str) -> date | None:
+        """이미 파일에 담긴 묶음의 명세표 일자 (issue_file_blocks.block_date)."""
+        r = self.con.execute("SELECT block_date FROM issue_file_blocks WHERE block_id=?", (block_id,)).fetchone()
+        try:
+            return date.fromisoformat(r[0]) if r and r[0] else None
+        except ValueError:
+            return None
+
     def grace(self, scfg: dict) -> timedelta:
         """명세표발행대기 → 파일 담기 유예. 시트 설정 bundle_grace_min > issue.bundle_grace_min > 0."""
         v = scfg.get("bundle_grace_min", self.icfg.get("bundle_grace_min", 0))
@@ -223,7 +243,8 @@ class Issuer:
             raise LineError("거래처 미해석")
         if not REG_NO_RE.match(reg_no):
             raise LineError(f"사업자번호 없음/형식 아님({reg_no!r})")
-        day = block_date(first.get("block_date") or "", getattr(snap.get("ws"), "title", ""), self.today)
+        intake = block_date(first.get("block_date") or "", getattr(snap.get("ws"), "title", ""), self.today)
+        day = self.statement_day(intake)   # 명세표 일자 = 품목월일 (여러 입고일 묶음이어도 하나)
         builder = LINE_BUILDERS[scfg["kind"]]
         ctx = LineCtx(client, reg_no, day, self.job_index() if scfg["kind"] == "job" else None)
         lines = []
@@ -232,7 +253,7 @@ class Issuer:
                 lines.extend(builder(lambda name, r=r: self._cell(scfg, r, name), ctx))
             except LineError as e:
                 raise LineError(f"row={r['rownum']} {e}") from None
-        return Statement(block_id, client, reg_no, day, lines, sheet=key)
+        return Statement(block_id, client, reg_no, day, lines, sheet=key, intake=intake)
 
     def job_index(self):
         """임가공 이력 표기용 DB lines(kind=job) 색인. 줄 수·마지막 id가 바뀌면 다시 만든다."""
@@ -283,11 +304,15 @@ class Issuer:
         client, reg_no = first.get("client_resolved") or "", first.get("client_reg_no") or ""
         if not client:
             return
-        try:
-            day = block_date(first.get("block_date") or "", getattr(snap.get("ws"), "title", ""), self.today)
-        except LineError as e:
-            logger.warning("명세표발행완료(AI) 줄 학습 건너뜀 묶음 {}: {}", first.get("block_id"), e)
-            return
+        # 학습 줄 날짜 = 명세표 일자 (월간 import 공식 줄과 같은 날짜) — 파일에 담긴 묶음이면 그 기록, 아니면 지금 규칙
+        day = self.filed_statement_day(first.get("block_id") or "")
+        if day is None:
+            try:
+                day = self.statement_day(block_date(first.get("block_date") or "", getattr(snap.get("ws"), "title", ""),
+                                                    self.today))
+            except LineError as e:
+                logger.warning("명세표발행완료(AI) 줄 학습 건너뜀 묶음 {}: {}", first.get("block_id"), e)
+                return
         ctx = LineCtx(client, reg_no, day, self.job_index())
         n = 0
         for r in rows:
@@ -393,14 +418,18 @@ class Issuer:
             write_xls(statements, path, self.memo_text)
         else:
             try:
-                self.con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total)"
-                                 " VALUES(?,?,?,?,?,?)", (name, now_iso(), str(path), len(cands), n_lines, total))
+                intakes = sorted({c.statement.intake.isoformat() for c in cands if c.statement.intake})
+                self.con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total,"
+                                 " issue_date, intake_dates) VALUES(?,?,?,?,?,?,?,?)",
+                                 (name, now_iso(), str(path), len(cands), n_lines, total,
+                                  self.issue_day().isoformat(), ",".join(intakes)))
                 self.con.executemany(
                     "INSERT INTO issue_file_blocks(block_id, file_name, sheet, tab, client, reg_no, block_date,"
-                    " n_lines, supply, tax, row_ids) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    " n_lines, supply, tax, row_ids, intake_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     [(c.statement.block_id, name, c.sheet, c.tab, c.statement.client, c.statement.reg_no,
                       c.statement.day.isoformat(), len(c.statement.lines), c.statement.supply, c.statement.tax,
-                      json.dumps([r["row_id"] for r in c.rows])) for c in cands])
+                      json.dumps([r["row_id"] for r in c.rows]),
+                      c.statement.intake.isoformat() if c.statement.intake else None) for c in cands])
                 write_xls(statements, path, self.memo_text)
                 self.con.commit()
             except Exception:
@@ -446,6 +475,32 @@ class Issuer:
 
 
 # ---------------------------------------------------------------- agent.py outbox
+MANUAL_STATUS = "사람 업로드"
+
+
+def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: str | None = None) -> str:
+    """사람이 1단계로 이미 업로드한 outbox 파일 정리: data/outbox/<파일> → data/outbox/uploaded/manual_<파일>,
+    issue_files.auto_status='사람 업로드'. 시트·상태는 건드리지 않음. → 결과 한 줄."""
+    from gyeongri import record
+    name = Path(file_name).name
+    src = outbox / name
+    dest_dir = outbox / "uploaded"
+    dest = dest_dir / f"manual_{name}"
+    if dest.exists():
+        return f"{name}: 이미 정리됨 ({dest})"
+    if not src.exists():
+        return f"{name}: outbox에 파일 없음 — 건너뜀"
+    record.ensure_upload_columns(con)
+    known = con.execute("SELECT 1 FROM issue_files WHERE file_name=?", (name,)).fetchone()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    src.replace(dest)
+    if known:
+        con.execute("UPDATE issue_files SET path=?, auto_status=?, auto_step=?, auto_at=? WHERE file_name=?",
+                    (str(dest), MANUAL_STATUS, "", now or now_iso(), name))
+    con.commit()
+    return f"{name} → {dest}" + ("" if known else "  (issue_files 기록 없음 — 파일만 옮김)")
+
+
 def format_outbox(con: sqlite3.Connection) -> list[str]:
     lines = []
     files = con.execute("SELECT file_name, created_at, n_blocks, n_lines, total FROM issue_files"
