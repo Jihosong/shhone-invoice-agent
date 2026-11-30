@@ -335,6 +335,10 @@ python agent.py gyeongri print-pending         # 우리가 올린 것 중 인쇄
   등록일 → 92일 전~오늘+31일 순으로 다시 조회(날짜 하나만 보고 포기 안 함). 인쇄 성공과 뒤처리 분리: 인쇄 확인 즉시 printed_at +
   명세표인쇄완료(AI), 그다음 색. 색만 실패하면 '인쇄 완료, 색 변경 실패 — 재시도' 문자, 에이전트가 `issue.color_retry_min`(3분)
   간격으로 하루까지 다시(`print_color_at` 비어 있는 것, 대상 없으면 브라우저 안 엶).
+- **인쇄 여백** (`gyeongri.print_margin_mm` {top, bottom, left, right} mm, 기본 0): 0이 아니면 받은 PDF 내용을 pypdf로 평행이동한
+  사본(`data/print_tmp/`)을 인쇄 — 보관 PDF는 원본 그대로. 왼쪽 3 = 오른쪽으로 3mm, 위 2 = 아래로 2mm(오른쪽·아래는 반대 방향).
+  맞추기: `scripts\desktop_run.bat gyeongri print-test` → A4 눈금 시험지 1장(가장자리에서 1mm 눈금·5mm마다 숫자, 0·5·10mm 테두리)
+  — 종이 가장자리에 처음 보이는 숫자가 그쪽에서 잘린 mm. (SumatraPDF에는 임의 여백 이동 설정이 없어 pypdf로.)
 - **SumatraPDF**: 공식 배포처 https://www.sumatrapdfreader.org/download-free-pdf-viewer 의 3.6.1 64bit 포터블
   (`https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip`, sha256 `98b33a51…877a544`, 서명 Krzysztof Kowalczyk).
   exe가 20MB라 저장소에는 공식 zip(9.6MB)을 `tools/`에 두고, 처음 인쇄할 때 `tools/SumatraPDF.exe`로 풀어 쓴다(풀린 exe·설정 파일은 git 제외).

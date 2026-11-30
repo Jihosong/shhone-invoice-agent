@@ -498,3 +498,31 @@ def cmd_login_test(restart: bool = False, logout: bool = True, grant: bool = Tru
     finally:
         web.detach()
     return 0 if ok_all else 1
+
+
+# ---------------------------------------------------------------- print-test
+def cmd_print_test() -> int:
+    """여백 눈금 시험지 1장을 기본 프린터로 (gyeongri.print_margin_mm 적용) — 대기열 확인까지. 화면 필요(SumatraPDF)."""
+    from gyeongri import web as gw
+    from gyeongri.printer import PrinterQueue, SumatraSender, apply_margin, margin_offset, margin_test_pdf
+    if gw.headless_session():
+        print(_no_screen("gyeongri print-test"))
+        return 1
+    margin = gw.load_config().get("print_margin_mm") or {}
+    dx, dy = margin_offset(margin)
+    pdf = margin_test_pdf(PROBE_DIR / f"margin_test_{datetime.now():%Y%m%d_%H%M%S}.pdf")
+    to_print = apply_margin(pdf, margin, ROOT / "data" / "print_tmp")
+    print(f"시험지 {pdf} · 여백 {margin} → 평행이동 오른쪽 {dx:+.1f}mm 위 {dy:+.1f}mm" + ("" if to_print == pdf else f" ({to_print})"))
+    queue = PrinterQueue()
+    ready = queue.check_ready()
+    if ready:
+        print(f"프린터 {ready} — 인쇄 안 함")
+        return 1
+    sender = SumatraSender()
+    before = queue.job_ids()
+    proc = sender.start(to_print)
+    w = queue.watch(before, timeout=60, appear_timeout=30)
+    rc, err = sender.finish(proc)
+    print(f"인쇄 {'성공' if w.ok else '실패(' + w.reason + (' / ' + err if err else '') + ')'} — {w.summary()}")
+    print("종이 네 가장자리에 처음 보이는 숫자 = 그쪽이 잘린 mm. 내용을 옮기려면 sheets.yaml gyeongri.print_margin_mm")
+    return 0 if w.ok else 1

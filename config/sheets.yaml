@@ -301,3 +301,6 @@ gyeongri:
     path:
       - [기초정보, 사용자관리]
   pace: [0.4, 1.5]                   # 사람 속도: 클릭·입력 사이 무작위 초
+  # 인쇄 여백 (mm): 명세표 PDF 내용을 평행이동해 인쇄 (pypdf, 보관 PDF는 원본). 왼쪽 3 = 오른쪽으로 3mm, 위 2 = 아래로 2mm
+  #   (오른쪽·아래는 반대 방향). 맞추기: agent.py gyeongri print-test 로 눈금 시험지 1장 → 가장자리에 처음 보이는 숫자 확인.
+  print_margin_mm: {top: 0, bottom: 0, left: 0, right: 0}

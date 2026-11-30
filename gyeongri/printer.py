@@ -275,3 +275,93 @@ class SumatraSender:
             proc.kill()
             return None, f"SumatraPDF {int(self.timeout)}초 응답 없음"
         return rc, "" if rc == 0 else f"SumatraPDF 종료 코드 {rc}"
+
+
+# ---------------------------------------------------------------- 인쇄 여백 (gyeongri.print_margin_mm)
+MM = 72 / 25.4   # PDF 포인트 / mm
+
+
+def margin_offset(margin: dict | None) -> tuple[float, float]:
+    """print_margin_mm {top, bottom, left, right} (mm) → 평행이동 (dx, dy) mm. 왼쪽 3 = 오른쪽으로 3mm, 위 2 = 아래로 2mm
+    (오른쪽·아래 값은 반대 방향). 모두 0(기본)이면 (0, 0) = 손대지 않음."""
+    m = {k: float((margin or {}).get(k) or 0) for k in ("top", "bottom", "left", "right")}
+    return m["left"] - m["right"], m["bottom"] - m["top"]
+
+
+def shift_pdf(src, dst, dx_mm: float, dy_mm: float) -> Path:
+    """PDF 모든 쪽 내용을 (dx, dy) mm 평행이동해 dst 로 (원본은 그대로 — 보관용). pypdf."""
+    from pypdf import PdfReader, PdfWriter, Transformation
+    reader = PdfReader(str(src))
+    writer = PdfWriter()
+    for page in reader.pages:
+        page.add_transformation(Transformation().translate(dx_mm * MM, dy_mm * MM))
+        writer.add_page(page)
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(dst, "wb") as f:
+        writer.write(f)
+    return dst
+
+
+def apply_margin(pdf, margin: dict | None, out_dir=None) -> Path:
+    """여백 설정이 있으면 평행이동한 사본(<원본>_m.pdf 또는 out_dir) 경로, 없으면 원본 그대로."""
+    dx, dy = margin_offset(margin)
+    if not dx and not dy:
+        return Path(pdf)
+    src = Path(pdf)
+    dst = (Path(out_dir) if out_dir else src.parent) / f"{src.stem}_m.pdf"
+    return shift_pdf(src, dst, dx, dy)
+
+
+def margin_test_pdf(path, width_mm: float = 210, height_mm: float = 297) -> Path:
+    """여백 눈금 시험지 (A4 1쪽): 네 가장자리에서 안쪽으로 1mm 눈금(5mm 긴 눈금 + 숫자 0~20)·가장자리 테두리·가운데 십자.
+    인쇄해서 종이 가장자리에 처음 보이는 숫자 = 그쪽이 잘리는 mm → print_margin_mm 로 조정."""
+    w, h = width_mm * MM, height_mm * MM
+    ops = ["0.3 w 0 0 0 RG 0 0 0 rg"]
+
+    def line(x1, y1, x2, y2):
+        ops.append(f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S")
+
+    def text(x, y, s, size=6):
+        ops.append(f"BT /F1 {size} Tf {x:.2f} {y:.2f} Td ({s}) Tj ET")
+
+    for mm in range(0, 21):
+        d = mm * MM
+        long_ = 6 * MM if mm % 5 == 0 else 3 * MM
+        for c in (0.5, 0.75):   # 가로 위치 두 곳 (좌우 눈금), 세로 위치 두 곳 (위아래 눈금)
+            line(d, h * c, d + 0.01, h * c + long_)                       # 왼쪽 가장자리에서 mm
+            line(w - d, h * c, w - d - 0.01, h * c + long_)               # 오른쪽
+            line(w * c, d, w * c + long_, d + 0.01)                       # 아래
+            line(w * c, h - d, w * c + long_, h - d - 0.01)               # 위
+        if mm % 5 == 0 and mm:
+            text(d + 0.5, h * 0.5 + long_ + 2, str(mm))
+            text(w - d - 6, h * 0.5 + long_ + 2, str(mm))
+            text(w * 0.5 + long_ + 2, d + 0.5, str(mm))
+            text(w * 0.5 + long_ + 2, h - d - 6, str(mm))
+    for mm in (0, 5, 10):   # 가장자리에서 0·5·10mm 테두리
+        d = mm * MM
+        ops.append(f"{d:.2f} {d:.2f} {w - 2 * d:.2f} {h - 2 * d:.2f} re S")
+    line(w / 2 - 20, h / 2, w / 2 + 20, h / 2)
+    line(w / 2, h / 2 - 20, w / 2, h / 2 + 20)
+    text(w / 2 - 120, h / 2 - 40, "Margin test: first visible number at each edge = mm clipped", 9)
+    text(w / 2 - 120, h / 2 - 54, "sheets.yaml gyeongri.print_margin_mm {top, bottom, left, right}", 9)
+    content = "\n".join(ops).encode("latin-1")
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2f} {h:.2f}] /Contents 4 0 R "
+            f"/Resources << /Font << /F1 5 0 R >> >> >>".encode(),
+            b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out = bytearray(b"%PDF-1.4\n")
+    offs = []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += f"{i} 0 obj\n".encode() + o + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offs)
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+    return path

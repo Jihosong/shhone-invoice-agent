@@ -20,3 +20,4 @@ pillow
 loguru
 requests
 pytest
+pypdf

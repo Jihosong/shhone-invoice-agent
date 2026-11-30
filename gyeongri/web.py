@@ -1826,8 +1826,15 @@ class GyeongriWeb:
             return out
         if pages != 1:
             logger.warning("인쇄 {} PDF {}쪽 (1쪽 예상) — 그대로 인쇄", no, pages)
+        to_print = pdf
+        margin = self.cfg.get("print_margin_mm")
+        try:   # gyeongri.print_margin_mm 이 0이 아니면 평행이동한 사본을 인쇄 (보관 PDF는 원본 그대로)
+            from gyeongri.printer import apply_margin
+            to_print = apply_margin(pdf, margin, ROOT / "data" / "print_tmp")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("인쇄 여백 적용 실패 — 원본 그대로 인쇄: {}", e)
         before = queue.job_ids()              # 인쇄 명령 전: 대기열·스풀러 인쇄 수
-        proc = sender.start(pdf)
+        proc = sender.start(to_print)
         w = queue.watch(before, timeout=wait_sec, appear_timeout=min(30.0, wait_sec))
         rc, err = sender.finish(proc)
         out["queue"] = w.summary()

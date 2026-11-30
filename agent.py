@@ -31,6 +31,7 @@
     scripts/desktop_run.bat <위 인자…>  # SSH(화면 없음)에서 화면 필요 명령을 데스크톱 세션에서 실행·출력·종료 코드
     python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
     python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
+    python agent.py gyeongri print-test     # 여백 눈금 시험지 1장 (sheets.yaml gyeongri.print_margin_mm 으로 조정)
     python agent.py gyeongri print-pending  # 우리가 올린 것 중 인쇄 기록 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
@@ -569,6 +570,14 @@ def cmd_gyeongri_login_test(args: argparse.Namespace) -> None:
     sys.exit(cli.cmd_login_test(restart=args.restart, logout=not args.no_logout, grant=not args.no_grant))
 
 
+def cmd_gyeongri_print_test(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_print_test())
+
+
 def cmd_gyeongri_status(args: argparse.Namespace) -> None:
     import sys
 
@@ -690,6 +699,8 @@ def main() -> None:
     p_gypp = p_gy.add_parser("print-pending", help="우리가 올린 것 중 인쇄 기록(printed_at) 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)")
     p_gypp.add_argument("--days", type=int, default=31, help="최근 며칠 안에 올린 것 (기본 31)")
     p_gypp.set_defaults(func=cmd_gyeongri_print_pending)
+    p_gy.add_parser("print-test", help="여백 눈금 시험지 1장 인쇄 (gyeongri.print_margin_mm 적용)"
+                    ).set_defaults(func=cmd_gyeongri_print_test)
     p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")
     p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
     p_gys.set_defaults(func=cmd_gyeongri_sync)
