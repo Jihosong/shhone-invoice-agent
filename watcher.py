@@ -117,8 +117,15 @@ HOLD_PREFIX = "보류-"
 # 산출근거 칸 맨 앞 묶음 표시 "[거래처(비고) 날짜 n/총줄수] "
 # 뒤에 붙는 안내 "[동명확인: …]" / "[수동처리: …]" / "[주의: …]" / 발행 파일 "[→ 20261126_1430.xls]",
 # 맨 앞 "[발행 후 변경: …]"도 에이전트 표시로 함께 뗀다
-BLOCK_TAG_RE = re.compile(
-    r"^(?:\[(?:[^\[\]]* \d+/\d+|(?:동명확인|수동처리|주의|발행 후 변경):[^\[\]]*|→ [^\[\]]*)\] ?)+")
+# 거래처 이름에 괄호가 든 경우('주]한영산업', '[주]한영산업', '○○산업[주]')도 표시 하나로 봄: 이름 안의 짝 맞는 [..],
+# 또는 바로 뒤가 글자인 외짝 '['·']'까지 허용 (이걸 못 떼면 매 바퀴 표시가 하나씩 앞에 쌓임 — 2026-11-30 한영산업)
+_TAG_INNER = r"(?:[^\[\]]|\[[^\[\]\s]*\]|[\[\]](?=[^\s\[\]]))*"
+_BLOCK_MARK = (rf"\[(?:{_TAG_INNER} \d+/\d+|(?:동명확인|수동처리|주의|발행 후 변경):{_TAG_INNER}|→ [^\[\]]*)\]")
+BLOCK_TAG_RE = re.compile(rf"^(?:{_BLOCK_MARK} ?)+")
+# 산출근거·상태 칸의 에이전트 표시 전부 (멱등 정리용): 묶음 표시·안내·[→ 파일]·[자동업로드 …]·[견적만]·
+# [검수완료 — 단가 확인 필요]·[변경 …]·[… — 단가 재확인]. 같은 표시가 한 칸에 둘 이상이면 첫 것만 남김.
+AGENT_MARK_RE = re.compile(rf"({_BLOCK_MARK}|\[자동업로드 [^\[\]]*\]|\[견적만\]|\[검수완료 — 단가 확인 필요\]"
+                           r"|\[변경 [^\[\]]*\]|\[[^\[\]]* — 단가 재확인\])( ?)")
 ROW_ID_RE = re.compile(r"^[0-9a-f]{8}$")
 
 SCHEMA = """
@@ -163,12 +170,32 @@ INSPECTION_NOTE = "검수완료 — 단가 확인 필요"
 
 def split_status(text: str, known: set[str] | frozenset = frozenset()) -> tuple[str, str]:
     """상태 칸 → (상태, 안내). '견적확인필요 [검수완료 — 단가 확인 필요]' → ('견적확인필요', '검수완료 — 단가 확인 필요').
-    known을 주면 앞부분이 아는 상태일 때만 나눔 (사람이 쓴 모르는 글자는 그대로)."""
+    known을 주면 앞부분이 아는 상태일 때만 나눔 (사람이 쓴 모르는 글자는 그대로).
+    끝 안내가 여러 개 쌓였으면('… [a] [a]') 전부 떼고 마지막 것 하나만 안내로 (다음 쓰기에 하나로 정리됨)."""
     text = (text or "").strip()
-    m = STATUS_NOTE_RE.match(text)
-    if not m or (known and m.group(1).strip() not in known):
+    head, notes = text, []
+    while (m := STATUS_NOTE_RE.match(head)):
+        head = m.group(1).strip()
+        notes.append(m.group(2).strip())
+        if known and head in known:
+            break
+    if not notes or (known and head not in known):
         return text, ""
-    return m.group(1).strip(), m.group(2).strip()
+    return head, notes[0]
+
+
+def dedupe_marks(text: str) -> str:
+    """칸 안의 같은 에이전트 표시는 하나만 (첫 것). 바뀐 게 없으면 원문 그대로."""
+    seen: set[str] = set()
+
+    def rep(m: re.Match) -> str:
+        if m.group(1) in seen:
+            return ""
+        seen.add(m.group(1))
+        return m.group(0)
+
+    out = AGENT_MARK_RE.sub(rep, text or "")
+    return out.rstrip() if out != (text or "") else (text or "")
 
 
 def status_cell(status: str, note: str = "") -> str:
@@ -340,8 +367,9 @@ def strip_block_tag(basis: str) -> str:
 
 
 def with_block_tag(tag: str, basis: str) -> str:
+    """산출근거 맨 앞 묶음 표시를 tag로 (멱등: 이미 붙은 표시는 떼고 다시, 같은 표시 중복은 하나로)."""
     rest = strip_block_tag(basis)
-    return f"{tag} {rest}" if rest else tag
+    return dedupe_marks(f"{tag} {rest}" if rest else tag)
 
 
 def load_config(path: Path = SHEETS_YAML) -> dict:
@@ -889,6 +917,14 @@ class SheetWriter:
             if target != rownum:
                 logger.info("sheet={} row_id={} 행 이동 {}→{} ({} 쓰기를 새 위치로)",
                             self.label, row_id, rownum, target, name)
+            if name == "status" and (target, name) in updates:
+                # 같은 바퀴 앞선 쓰기(감시기·pricer — 사람 확인·수정 처리)가 이김: 견적완료 계열을 뒤에서 견적확인필요로 못 내림
+                prev = split_status(str(updates[(target, name)]["values"][0][0]))[0]
+                if prev in QUOTED_STATES and split_status(str(value))[0] == ST_CHECK:
+                    logger.warning("sheet={} row={} row_id={} 상태 {} → {} 쓰기 무시 (같은 바퀴 앞선 {} 유지)",
+                                   self.label, target, row_id or "-", prev, value, prev)
+                    dropped += 1
+                    continue
             updates.pop((target, name), None)
             updates[(target, name)] = {"range": rowcol_to_a1(target, self.cols[name]), "values": [[value]]}
             if name == "status" and row_id:
@@ -1133,6 +1169,35 @@ class Watcher:
             self.notify((key, "tab"), None)
         self.process_tab(key, scfg, ws, label, today, reserved_ids=quote_ids)
 
+    @staticmethod
+    def cleanup_marks(writer: "SheetWriter", values: list[list[str]], scfg: dict, label: str) -> tuple[int, int]:
+        """시작 첫 바퀴 1회: 산출근거·상태 칸에 같은 에이전트 표시가 쌓인 줄(옛 버그 — 묶음 표시 누적 등)을
+        하나씩만 남기게 정리. 사람 글은 그대로. → (산출근거 줄 수, 상태 줄 수)."""
+        cols = scfg["columns"]
+        width = max(cols.values())
+        n_basis = n_status = 0
+        for idx in range(scfg["data_start_row"] - 1, len(values)):
+            row = list(values[idx]) + [""] * (width - len(values[idx]))
+            rid = row[cols["row_id"] - 1].strip() if "row_id" in cols else ""
+            rid = rid if ROW_ID_RE.match(rid) else None
+            fp = fingerprint([row[cols[c] - 1].strip() for c in scfg["hash_columns"]])
+            for name in ("basis", "status"):
+                if name not in cols:
+                    continue
+                cur = row[cols[name] - 1].strip()
+                new = dedupe_marks(cur)
+                if new != cur:
+                    writer.add(idx + 1, name, new, row, row_id=rid, expect_fp=fp)
+                    if name == "basis":
+                        n_basis += 1
+                    else:
+                        n_status += 1
+        if n_basis or n_status:
+            logger.warning("sheet={} 시작 정리: 중복 표시 제거 산출근거 {}줄, 상태 {}줄", label, n_basis, n_status)
+        else:
+            logger.info("sheet={} 시작 정리: 중복 표시 없음", label)
+        return n_basis, n_status
+
     def process_tab(self, key: str, scfg: dict, ws, label: str, today: date, quote: bool = False,
                     reserved_ids: set[str] = frozenset()) -> set[str]:
         """탭 하나 처리 → 이 탭의 행ID 집합. quote=True면 '견적' 탭 (견적만):
@@ -1226,6 +1291,9 @@ class Watcher:
                 writer.add(rownum, "row_id", row_id, row, row_id=row_id)
             seen_ids.add(row_id)
             return row_id
+
+        if first:
+            self.cleanup_marks(writer, values, scfg, label)
 
         if not len(master):
             logger.warning("sheet={} 거래처 마스터 비어 있음 → 모든 묶음 보류-미등록 (agent.py import 필요)", label)
@@ -1515,6 +1583,10 @@ class Watcher:
                                   # 보류-미등록 가견적 (임가공): 묶음이 안정화된 뒤에만 — 입력 중엔 견적 안 함
                                   "unreg_quote": (e["new_status"] == ST_UNREG and not e["unknown_status"]
                                                   and now - block_last >= settle),
+                                  # 견적확인필요였던 줄에 사람이 '확인'/비움 → pricer는 산출근거 모양과 상관없이
+                                  # 적힌 단가로 견적완료(사람확인) (표시가 꼬여도 지난 견적 복원으로 되돌리지 않음)
+                                  "human_ok": (e["db_status"] == ST_CHECK and not e["status"]
+                                               and not e["unknown_status"]),
                                   "block_tag": tag})
 
         block: dict | None = None

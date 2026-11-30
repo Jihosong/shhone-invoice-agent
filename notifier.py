@@ -604,8 +604,13 @@ class Notifier:
         if base not in CHECK_STATUSES:
             self.con.execute("DELETE FROM notified WHERE row_id=?", (row_id,))
             return
-        if self.con.execute("SELECT 1 FROM notified WHERE row_id=? AND status=?", (row_id, status)).fetchone():
-            return
+        got = self.con.execute("SELECT status FROM notified WHERE row_id=?", (row_id,)).fetchone()
+        if got:
+            old_base, old_note = status_base(got[0])
+            # 같은 상태·같은 안내는 다시 안 보냄. 안내만 빠진 같은 상태(다른 쓰기가 안내 없이 덮음)도 이미 알린 것 —
+            # 안 그러면 '견적확인필요' ↔ '견적확인필요 [검수완료 — …]'가 오갈 때마다 문자가 감
+            if got[0] == status or (old_base == base and (not note or old_note == note)):
+                return
         self.con.execute("DELETE FROM notified WHERE row_id=?", (row_id,))
         self.con.execute("INSERT INTO notified(row_id, status, at) VALUES(?,?,?)", (row_id, status, at))
         if self.on("check_needed"):   # 안내 붙은 것('… [검수완료 — 단가 확인 필요]')은 즉시(check_now)

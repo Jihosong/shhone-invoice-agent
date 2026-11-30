@@ -35,15 +35,15 @@ E60 = "Ø60 +0.0~+0.03 / 300 / 1개"   # HighAi → 20000 low → 견적확인�
 
 
 class Rig:
-    def __init__(self, *specs, k="FALSE", i="FALSE"):
+    def __init__(self, *specs, k="FALSE", i="FALSE", client="가사"):
         rows = [[""] * W]
         for n, spec in enumerate(specs):
             row = [""] * W
             if n == 0:
-                row[0], row[1] = "11/30", "가사"
+                row[0], row[1] = "11/30", client
             row[E], row[I], row[J], row[K] = spec, i, "FALSE", k
             rows.append(row)
-        self.w = make_watcher(rows, clients=[("가사", REG, 5)], scfg=SCFG, header=[""] * W)
+        self.w = make_watcher(rows, clients=[(client, REG, 5)], scfg=SCFG, header=[""] * W)
         self.w.ws = RecWS(self.w.ws.values[1:], [""] * W)
         self.w.gc.ws = self.w.ws
         self.w.cfg = {"sheets": {"imgagong": SCFG}}

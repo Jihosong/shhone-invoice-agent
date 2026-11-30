@@ -901,8 +901,9 @@ class Pricer:
                 learn = True
                 msg = f"사람 단가 {price_cell} → {new_status}"
             elif (status == ST_CONFIRMED and prev is not None and prev[1] == (r.get("fp") or "")
-                  and human_price and awaiting_human(body)):
-                # 가견적(또는 재확인) 행인데 내용 그대로 확정으로 돌아옴 = 사람이 상태 칸을 비움 → 적힌 단가로 견적완료
+                  and human_price and (awaiting_human(body) or r.get("human_ok"))):
+                # 가견적(또는 재확인) 행, 또는 견적확인필요였던 행(human_ok)인데 내용 그대로 확정으로 돌아옴
+                # = 사람이 상태 칸을 비움/'확인' → 적힌 단가로 견적완료
                 # 단가도 고쳤으면 사람수정, 상태 칸만 비웠으면 사람확인
                 same = human_price == prev[0]
                 new_status = ST_QUOTED_OK if same else ST_QUOTED_EDIT
