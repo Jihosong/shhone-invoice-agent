@@ -9,16 +9,19 @@ lines에 source='sheet', row_id=시트 행 id로 넣는다. 다음 견적부터 
     같은 구경(±0.3mm, 구경 없는 줄은 둘 다 없을 때)의 공식 줄(source='export')이 있으면 sheet 줄은 지운다.
     다품목 행(같은 row_id 줄 여럿)은 품목마다 따로: 공식 줄 하나는 그 행의 한 품목에만 짝지어지고,
     양쪽에 기장이 있으면 ±5% 안이어야 짝 (Ø63.5 432L/534L/711L → 공식 줄도 셋 있어야 셋 다 지움).
+  - 날짜(명세표 일자)로부터 UNMATCHED_DAYS(90일)가 지나도 공식 줄이 안 온 sheet 줄은 lines.unmatched에 표시만
+    ('미대조' — 경리나라에서 지워졌거나 금액·구경이 달라짐). 지우지 않고 견적에도 계속 쓴다. import 요약에 건수.
   - 백테스트는 공식 줄만 본다 (load_job_lines(official_only=True)) — 시트에서 온 답이 섞이지 않게.
 """
 from __future__ import annotations
 
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 
 SOURCE = "sheet"
 DIA_TOL = 0.3   # pricer_job.SAME_DIA_TOL과 같음
 LEN_TOL = 0.05  # pricer_job.SAME_LEN_TOL과 같음 (다품목 행 품목 짝짓기)
+UNMATCHED_DAYS = 90
 
 
 def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: str, day: date,
@@ -112,3 +115,23 @@ def replace_by_official(con: sqlite3.Connection) -> int:
                 gone.append(lid)
     con.executemany("DELETE FROM lines WHERE id=?", [(i,) for i in gone])
     return len(gone)
+
+
+def mark_unmatched(con: sqlite3.Connection, today: date | None = None, days: int = UNMATCHED_DAYS) -> int:
+    """replace_by_official 뒤에도 남은 sheet 줄 중 날짜(파일에 담긴 행은 묶음 명세표 일자)가 days일 넘은 것 → unmatched=오늘
+    (이미 표시된 줄은 그대로). 삭제 안 함. 반환 새로 표시한 줄 수."""
+    import feedback
+
+    feedback.ensure_columns(con)
+    today = today or date.today()
+    cut = (today - timedelta(days=days)).isoformat()
+    stmt_day = statement_day_by_row(con)
+    ids = [lid for lid, d, rid in con.execute(
+        "SELECT id, date, row_id FROM lines WHERE source=? AND unmatched IS NULL", (SOURCE,))
+        if (stmt_day.get(rid) or d or "9999") < cut]
+    con.executemany("UPDATE lines SET unmatched=? WHERE id=?", [(today.isoformat(), i) for i in ids])
+    return len(ids)
+
+
+def count_unmatched(con: sqlite3.Connection) -> int:
+    return con.execute("SELECT COUNT(*) FROM lines WHERE source=? AND unmatched IS NOT NULL", (SOURCE,)).fetchone()[0]

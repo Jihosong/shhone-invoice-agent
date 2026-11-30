@@ -192,3 +192,21 @@ def test_ai_issue_close_learns_block_rows(monkeypatch):
     # 한 번 더 돌아도 (이미 명세표발행완료(AI)) 중복 없음
     iss.process_sheet("imgagong", JOB, s)
     assert len(sheet_rows(con)) == 3
+
+
+def test_unmatched_after_90_days_marked_not_deleted():
+    con = con_db()
+    today = date(2026, 11, 30)
+    old, recent = today - timedelta(days=91), today - timedelta(days=89)
+    sheet_lines.add_sheet_lines(con, "OLD", "가사", REG, old, [Line("시린더호닝", "Ø50 / 300", 2, 45000)])
+    sheet_lines.add_sheet_lines(con, "NEW", "가사", REG, recent, [Line("시린더호닝", "Ø60 / 300", 1, 30000)])
+    sheet_lines.add_sheet_lines(con, "GONE", "가사", REG, old, [Line("시린더호닝", "Ø70 / 300", 1, 50000)])
+    export_line(con, old, 50000, dia=70.0)                  # GONE은 같은 행 공식 줄이 옴 → 대체(삭제)
+    assert sheet_lines.replace_by_official(con) == 1
+    assert sheet_lines.mark_unmatched(con, today) == 1      # OLD만 미대조, NEW는 아직 90일 안
+    got = dict(con.execute("SELECT row_id, unmatched FROM lines WHERE source='sheet'"))
+    assert got == {"OLD": today.isoformat(), "NEW": None}
+    assert sheet_lines.mark_unmatched(con, today + timedelta(days=5)) == 1   # NEW도 이제 90일 넘음
+    assert sheet_lines.mark_unmatched(con, today + timedelta(days=6)) == 0   # 이미 표시된 줄은 그대로
+    assert sheet_lines.count_unmatched(con) == 2
+    assert sorted(x.unit_price for x in load_job_lines(con)) == [30000, 45000, 50000]   # 지우지 않음·견적에 계속 씀

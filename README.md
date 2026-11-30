@@ -287,6 +287,8 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 - 월말 import(`feedback.py`): `statements.date`는 경리나라 명세표 일자(=발행일). AI 명세표는 `link_issued`가 우리 기록과
   명세표 일자·사업자번호·합계로 짝지어 `statements.intake_date·statement_no·block_id`를 붙인다(시트 행은 block_id → row_ids, 입고일로
   맞추지 않음). 시트 학습 줄 대체(`sheet_lines.replace_by_official`)도 파일에 담긴 행은 그 묶음의 명세표 일자로 공식 줄과 맞춘다.
+  공식 줄이 오면 그 행의 sheet 줄은 지우고(대체), 날짜로부터 90일이 지나도 공식 줄이 없으면 `lines.unmatched`에 '미대조' 표시만
+  (지우지 않고 견적에도 계속 씀 — 경리나라에서 지워졌거나 금액·구경이 달라진 경우). import 요약에 `미대조(90일 넘게 공식 줄 없음)=N`.
 - `agent.py outbox archive <파일…>`: 사람이 1단계로 이미 올린 파일 정리 — **안전장치(2026-11-30)**: 파일 안 명세표마다
   (명세표 일자·사업자번호·합계) 경리나라 목록에서 찾아, 있으면 `issue_file_blocks.statement_no` 기록(다른 묶음에 이미 쓴 번호는 안 씀).
   파일의 명세표가 **모두** 있을 때만 `data/outbox/uploaded/manual_<파일>` + `issue_files.auto_status='사람 업로드'`, 하나라도 없으면
