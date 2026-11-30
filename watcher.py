@@ -1023,7 +1023,8 @@ class Watcher:
         self.defer_flush = False
         Path(settings.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(settings.DB_PATH)
-        ensure_columns(self.con)
+        import schema
+        schema.migrate(self.con)   # 시작 때 한 번 (agent.main 에서 이미 했으면 즉시 반환)
         # 시트별 마지막 바퀴 결과 (pricer 등 후속 단계가 사용)
         self.snapshots: dict[str, dict] = {}
         self.alias_path: Path | None = ALIASES_YAML  # 매 바퀴 다시 읽음 (고치면 재시작 없이 반영)

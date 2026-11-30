@@ -499,30 +499,14 @@ class Pricer:
     # price·fp는 마지막으로 확인된 단가(사람 확정 뒤엔 사람 단가) — 판정용.
     # agent_*는 에이전트 견적 그대로 남기고 human_*는 사람 확정 단가 → "에이전트 vs 사람" 교정 세션 재료.
     # human_spec·human_fp: 사람 확정 때의 사양 서명(spec_sig)·지문 — 재견적 대신 사람 단가 복원 판정 (human_restore)
-    JOB_QUOTES_EXTRA = {"agent_price": "TEXT", "agent_method": "TEXT", "agent_conf": "TEXT",
-                        "human_price": "TEXT", "human_at": "TEXT", "human_spec": "TEXT", "human_fp": "TEXT"}
+    # 표 정의: 모듈 끝 JOB_QUOTES_CREATE / JOB_QUOTES_EXTRA / ensure_job_quotes
 
     def _job_quotes_table(self) -> None:
+        """런타임 확인만 (만들기·칸 추가는 시작 때 schema.migrate → ensure_job_quotes)."""
         if getattr(self, "_jq_ready", False):
             return
         import dbmigrate
-        create = ("CREATE TABLE IF NOT EXISTS job_quotes (row_id TEXT PRIMARY KEY, price TEXT, fp TEXT,"
-                  " method TEXT, confidence TEXT, basis TEXT, quoted_at TEXT)")
-        dbmigrate.before_migration(self.con, create, {"job_quotes": self.JOB_QUOTES_EXTRA})   # 바뀔 게 있으면 먼저 백업
-        self.con.execute(create)
-        have = {r[1] for r in self.con.execute("PRAGMA table_info(job_quotes)")}
-        new = [c for c in self.JOB_QUOTES_EXTRA if c not in have]
-        for c in new:
-            self.con.execute(f"ALTER TABLE job_quotes ADD COLUMN {c} {self.JOB_QUOTES_EXTRA[c]}")
-        if set(new) & {"agent_price", "human_price"}:  # 옛 행 채우기: 에이전트 견적 행은 그대로, 사람 행은 산출근거 '(에이전트 X)'에서
-            self.con.execute("UPDATE job_quotes SET agent_price=price, agent_method=method, agent_conf=confidence"
-                             " WHERE agent_price IS NULL AND method NOT IN ('사람수정', '사람확인')")
-            for rid, basis, price in self.con.execute(
-                    "SELECT row_id, basis, price FROM job_quotes WHERE method IN ('사람수정', '사람확인')").fetchall():
-                m = re.search(r"\(에이전트 ([^)]*)\)", basis or "")
-                agent = (m.group(1) if m else price) if (m or (basis or "").startswith("사람 확인")) else None
-                self.con.execute("UPDATE job_quotes SET agent_price=?, human_price=? WHERE row_id=?",
-                                 (None if agent in (None, "없음") else norm_price_cell(agent), price, rid))
+        dbmigrate.require(self.con, JOB_QUOTES_CREATE, {"job_quotes": JOB_QUOTES_EXTRA}, "pricer.job_quotes")
         self._jq_ready = True
 
     def job_quote_get(self, row_id) -> tuple[str, str] | None:
@@ -999,3 +983,30 @@ class Pricer:
         logger.info("pricer sheet={} 견적완료={} (사람수정 {} 사람확인 {}) 견적확인필요={} 동명확인가견적={} 미등록가견적={}{}", label,
                     sum(counts[s] for s in QUOTED_STATES), counts[ST_QUOTED_EDIT], counts[ST_QUOTED_OK],
                     counts[ST_CHECK], counts[ST_HCHECK], counts["미등록가견적"], tail)
+
+
+# 에이전트가 적은 임가공 단가·그때 지문 — 사람이 상태를 비웠는지/단가를 고쳤는지 판정용 (Pricer.job_quote_*).
+JOB_QUOTES_CREATE = ("CREATE TABLE IF NOT EXISTS job_quotes (row_id TEXT PRIMARY KEY, price TEXT, fp TEXT,"
+                     " method TEXT, confidence TEXT, basis TEXT, quoted_at TEXT)")
+JOB_QUOTES_EXTRA = {"agent_price": "TEXT", "agent_method": "TEXT", "agent_conf": "TEXT",
+                    "human_price": "TEXT", "human_at": "TEXT", "human_spec": "TEXT", "human_fp": "TEXT"}
+
+
+def ensure_job_quotes(con) -> None:
+    """job_quotes 표·칸 맞춤 + 옛 행 채우기. 시작 때만 (schema.migrate)."""
+    import dbmigrate
+    dbmigrate.before_migration(con, JOB_QUOTES_CREATE, {"job_quotes": JOB_QUOTES_EXTRA})   # 바뀔 게 있으면 먼저 백업
+    con.execute(JOB_QUOTES_CREATE)
+    have = {r[1] for r in con.execute("PRAGMA table_info(job_quotes)")}
+    new = [c for c in JOB_QUOTES_EXTRA if c not in have]
+    for c in new:
+        con.execute(f"ALTER TABLE job_quotes ADD COLUMN {c} {JOB_QUOTES_EXTRA[c]}")
+    if set(new) & {"agent_price", "human_price"}:  # 옛 행 채우기: 에이전트 견적 행은 그대로, 사람 행은 산출근거 '(에이전트 X)'에서
+        con.execute("UPDATE job_quotes SET agent_price=price, agent_method=method, agent_conf=confidence"
+                    " WHERE agent_price IS NULL AND method NOT IN ('사람수정', '사람확인')")
+        for rid, basis, price in con.execute(
+                "SELECT row_id, basis, price FROM job_quotes WHERE method IN ('사람수정', '사람확인')").fetchall():
+            m = re.search(r"\(에이전트 ([^)]*)\)", basis or "")
+            agent = (m.group(1) if m else price) if (m or (basis or "").startswith("사람 확인")) else None
+            con.execute("UPDATE job_quotes SET agent_price=?, human_price=? WHERE row_id=?",
+                        (None if agent in (None, "없음") else norm_price_cell(agent), price, rid))

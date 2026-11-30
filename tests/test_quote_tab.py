@@ -1,5 +1,6 @@
 """임가공 '견적' 탭 — 당월 탭과 같은 열 배치로 견적만 (사다리·사람 확인·즉시 학습 동일, 작업완료·발행 없음),
 30일 지난 행은 '[견적만]' 붙이고 동결, 견적 탭 학습 단가가 당월 탭 같은 사양 행에 동일품 high로."""
+import schema
 from datetime import date, timedelta
 
 import pytest
@@ -50,7 +51,7 @@ class Rig:
         self.w.common["status_values"] = watcher.load_config()["common"]["status_values"]
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True
-        feedback.ensure_columns(self.w.con)
+        schema.migrate(self.w.con)
         self.p = pricer.Pricer({"sheets": {"imgagong": JOB_SCFG}}, self.w.con)
         self.p._ai = StubAi()   # 이력 없음 → AI 20000 low → 견적확인필요
 

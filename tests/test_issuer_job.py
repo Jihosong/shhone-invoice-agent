@@ -1,4 +1,5 @@
 """임가공 발행: 줄 만들기(job_lines — 품목명·규격·수량·단가) + 발행 조건 + 호닝파이프와 한 파일에 섞기."""
+import schema
 import sqlite3
 from datetime import date
 from types import SimpleNamespace
@@ -146,8 +147,7 @@ JOB = {"kind": "job", "data_start_row": 3, "columns": JOB_COLS, "hash_columns": 
 
 def con_db():
     con = sqlite3.connect(":memory:")
-    watcher.ensure_columns(con)
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     return con
 
 

@@ -1,4 +1,5 @@
 """월간 import: 명세표 목록의 공통메모가 '(AI)'로 끝나면 statements.issued_by='AI'."""
+import schema
 import sqlite3
 
 import pandas as pd
@@ -81,5 +82,5 @@ def test_existing_db_gets_issued_by_column(tmp_path):
     con.execute("CREATE TABLE statements(id INTEGER PRIMARY KEY, date TEXT, client TEXT, reg_no TEXT, item TEXT,"
                 " spec TEXT, extra_lines INTEGER, supply INTEGER, tax INTEGER, total INTEGER, color TEXT, memo TEXT,"
                 " source TEXT DEFAULT 'export')")
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     assert "issued_by" in {r[1] for r in con.execute("PRAGMA table_info(statements)")}

@@ -1,4 +1,5 @@
 """동명 규칙(homonyms: 법인/개인 표시) + 동명확인 + manual_clients + clients add (수동 등록)."""
+import schema
 import sqlite3
 from datetime import date
 from decimal import Decimal
@@ -201,7 +202,7 @@ def test_watcher_manual_client_human_with_reason(tmp_path):
 @pytest.fixture
 def db():
     con = sqlite3.connect(":memory:")
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     con.executemany("INSERT INTO clients(name, reg_no, n_statements, first_date, last_date, source)"
                     " VALUES(?,?,?,?,?,'import')", [(n, reg, cnt, None, last) for n, reg, cnt, last in DAEYANG])
     return con

@@ -283,6 +283,12 @@ def ensure_tables(con: sqlite3.Connection) -> None:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {c} {decl}")
 
 
+def require_tables(con: sqlite3.Connection) -> None:
+    """런타임 확인만 — 모자라면 dbmigrate.SchemaNotReady."""
+    import dbmigrate
+    dbmigrate.require(con, SCHEMA, QUEUE_COLUMNS, "notifier")
+
+
 # ---------------------------------------------------------------- 발송기
 class Notifier:
     def __init__(self, cfg: dict | None, con: sqlite3.Connection | None, creds: dict | None = None,
@@ -312,8 +318,7 @@ class Notifier:
         self._busy: dict | None = None    # 지금 전송 중인 일 {job, since(monotonic), gen}
         self._lock = threading.Lock()
         if con is not None:
-            ensure_tables(con)
-            con.commit()
+            require_tables(con)   # 마이그레이션은 시작 때 schema.migrate
 
     # ------------------------------------------------------------ 설정·시간
     def missing(self) -> list[str]:
@@ -940,7 +945,7 @@ def daily_alert(text: str, cfg: dict | None = None) -> bool:
     try:
         inst = _inst or _standalone(cfg)
         if inst.con is not None:
-            ensure_tables(inst.con)
+            require_tables(inst.con)
             if inst.con.execute("SELECT 1 FROM sms_log WHERE at LIKE ? AND body=? AND ok=1",
                                 (date.today().isoformat() + "%", text)).fetchone():
                 logger.info("오늘 이미 보낸 문자 — 생략: {}", text)
@@ -972,7 +977,7 @@ def row_label(row: list[str], cols: dict) -> tuple[str, str]:
 
 
 def format_log(con: sqlite3.Connection, today_only: bool = False, limit: int = 50) -> list[str]:
-    ensure_tables(con)
+    require_tables(con)
     q = "SELECT at, kind, ok, n_to, type, body, detail FROM sms_log"
     args: tuple = ()
     if today_only:

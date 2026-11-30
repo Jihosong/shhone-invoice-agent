@@ -2,6 +2,7 @@
 
 성공 / 실패 / 불명 / 중복 의심 / 화면 없음 경로, 실패 뒤 자동 재시도 없음·사람 마감(1단계 후퇴), 문자 문구, 일일 요약 집계.
 """
+import schema
 from datetime import date, datetime
 
 import pytest
@@ -166,7 +167,7 @@ def test_known_numbers_passed_to_uploader(tmp_path):
     assert rig.up.known == set()
     rig2 = WebRig(ti.C_ROWS, tmp_path / "b")
     from gyeongri import record
-    record.ensure_upload_columns(rig2.w.con)
+    schema.migrate(rig2.w.con)
     rig2.w.con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total, statement_nos)"
                        " VALUES('old.xls', 't', 'p', 1, 1, 0, '[\"N1\"]')")
     rig2.quoted().finish()
@@ -224,6 +225,7 @@ class Resp:
 
 
 def _notifier(con, now, mode="web"):
+    notifier.ensure_tables(con)
     sent = []
     creds = {"NCP_ACCESS_KEY": "a", "NCP_SECRET_KEY": "b", "NCP_SERVICE_ID": "c", "SMS_FROM": "010", "SMS_TO": "010"}
     n = notifier.Notifier({"issue": {"mode": mode}, "notify": {}}, con, creds=creds, now=lambda: now,
@@ -257,7 +259,7 @@ def test_summary_web_counts(tmp_path):
 
     from gyeongri import record
     con = sqlite3.connect(":memory:")
-    record.ensure_upload_columns(con)
+    schema.migrate(con)
     rows = [("a.xls", "성공", '["N1","N2"]', "2026-11-29T10:00:00"), ("b.xls", "중복 의심", None, "2026-11-29T11:00:00"),
             ("m.xls", "사람 업로드", None, "2026-11-29T11:30:00"),
             ("c.xls", "실패", None, "2026-11-29T12:00:00"), ("d.xls", "보류", None, "2026-11-29T13:00:00"),

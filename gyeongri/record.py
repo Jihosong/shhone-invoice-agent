@@ -32,6 +32,14 @@ UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT", "gy_date": "TEXT", "gy_total": "
 SKIP_STATES = ("", None, "제외-월말일괄")
 
 
+def require_upload_columns(con: sqlite3.Connection) -> None:
+    """런타임 확인만 — 마이그레이션은 시작 때 schema.migrate. 모자라면 dbmigrate.SchemaNotReady."""
+    import dbmigrate
+    import watcher
+    dbmigrate.require(con, watcher.SCHEMA, {"issue_files": UPLOAD_FILE_COLUMNS, "issue_file_blocks": UPLOAD_BLOCK_COLUMNS},
+                      "gyeongri.record")
+
+
 def ensure_upload_columns(con: sqlite3.Connection) -> None:
     import dbmigrate
     import watcher
@@ -80,7 +88,7 @@ def record_upload_db(con: sqlite3.Connection, file_name: str, assigned: list[dic
     """DB 기록 (commit 포함)."""
     from watcher import ST_ISSUED
     ts = now or datetime.now().isoformat(timespec="seconds")
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     con.execute("UPDATE issue_files SET uploaded_at=?, statement_nos=? WHERE file_name=?",
                 (ts, json.dumps([b["no"] for b in assigned]), file_name))
     for b in assigned:
@@ -101,7 +109,7 @@ def record_upload_db(con: sqlite3.Connection, file_name: str, assigned: list[dic
 
 def set_auto_status(con: sqlite3.Connection, file_name: str, status: str, step: str = "",
                     now: str | None = None) -> None:
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     con.execute("UPDATE issue_files SET auto_status=?, auto_step=?, auto_at=? WHERE file_name=?",
                 (status, step, now or datetime.now().isoformat(timespec="seconds"), file_name))
     con.commit()
@@ -161,7 +169,7 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
 
 def numbered_blocks(con: sqlite3.Connection, since: str | None = None) -> list[dict]:
     """명세표번호가 기록된 묶음 (since=YYYY-MM-DD 이후 파일만). → [{block_id, statement_no, block_date, total, gy_date, …}]"""
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     sql = ("SELECT b.block_id, b.statement_no, b.block_date, COALESCE(b.supply,0)+COALESCE(b.tax,0), b.gy_date, b.gy_total,"
            " b.gy_status, b.client FROM issue_file_blocks b JOIN issue_files f ON f.file_name=b.file_name"
            " WHERE b.statement_no IS NOT NULL AND b.removed_at IS NULL")
@@ -214,7 +222,7 @@ def move_uploaded(con: sqlite3.Connection, path: Path, outbox: Path) -> Path:
 def blocks_by_numbers(con: sqlite3.Connection, nos: list[str]) -> dict[str, dict]:
     """명세표번호 → 묶음 {no, block_id, file_name, sheet, tab, client, block_date, total, row_ids, printed_at}.
     우리가 올린 것만 (DB에 없는 번호는 빠짐)."""
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     out = {}
     for no in nos:
         r = con.execute("SELECT block_id, file_name, sheet, tab, client, block_date, COALESCE(supply,0)+COALESCE(tax,0),"
@@ -229,7 +237,7 @@ def blocks_by_numbers(con: sqlite3.Connection, nos: list[str]) -> dict[str, dict
 
 def unprinted_numbers(con: sqlite3.Connection, since: str | None = None) -> list[str]:
     """우리가 올린(명세표번호 있는) 것 중 아직 인쇄 기록이 없는 번호 (since=YYYY-MM-DD 이후 업로드)."""
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     sql = ("SELECT b.statement_no FROM issue_file_blocks b JOIN issue_files f ON f.file_name=b.file_name"
            " WHERE b.statement_no IS NOT NULL AND b.removed_at IS NULL AND b.printed_at IS NULL")
     args: tuple = ()
@@ -244,7 +252,7 @@ def record_printed(con: sqlite3.Connection, nos: list[str], now: str | None = No
     파일의 명세표가 다 인쇄됐으면 issue_files.printed_at. (commit 포함) → 상태를 바꾼 row_id 목록."""
     from watcher import ST_ISSUED, ST_PRINTED
     ts = now or datetime.now().isoformat(timespec="seconds")
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     changed, files = [], set()
     for no, b in blocks_by_numbers(con, nos).items():
         con.execute("UPDATE issue_file_blocks SET printed_at=COALESCE(printed_at, ?) WHERE block_id=?", (ts, b["block_id"]))
@@ -267,7 +275,7 @@ def record_print_colored(con: sqlite3.Connection, nos: list[str], now: str | Non
     if not nos:
         return
     ts = now or datetime.now().isoformat(timespec="seconds")
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     for no in nos:
         con.execute("UPDATE issue_file_blocks SET print_color_at=COALESCE(print_color_at, ?)"
                     " WHERE statement_no=? AND removed_at IS NULL", (ts, str(no)))
@@ -276,7 +284,7 @@ def record_print_colored(con: sqlite3.Connection, nos: list[str], now: str | Non
 
 def color_retry_numbers(con: sqlite3.Connection, since: str) -> list[str]:
     """인쇄는 됐는데(printed_at) 색이 아직 아닌(print_color_at 없음) 번호 — printed_at >= since 인 것만 (최대 하루 재시도)."""
-    ensure_upload_columns(con)
+    require_upload_columns(con)
     return [r[0] for r in con.execute(
         "SELECT statement_no FROM issue_file_blocks WHERE statement_no IS NOT NULL AND removed_at IS NULL"
         " AND printed_at IS NOT NULL AND printed_at >= ? AND print_color_at IS NULL ORDER BY rowid", (since,))]

@@ -2,6 +2,7 @@
 AI 참고 사례의 공통 입력)는 kind와 무관하게 뺀다. 파이프 판매 = 품목명이 호닝파이프/소관파이프/H.P로 시작, 또는
 파이프 말·파이프 규격(두 지름+길이)이 있고 작업 단어(호닝·용접·면작업·수리·연마·도금)가 없는 줄.
 원인 사례: 2026-11-11 선기산업 '호닝파이프 160-190-2340' 860,000원 — '-' 구분자라 옛 규칙에서 job으로 분류."""
+import schema
 import sqlite3
 from datetime import date
 
@@ -64,7 +65,7 @@ def test_pipe_spec(spec, ok):
 
 def db():
     con = sqlite3.connect(":memory:")
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     return con
 
 

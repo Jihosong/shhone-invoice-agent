@@ -1,4 +1,5 @@
 """상태 이름 변경(명세표…) + 옛 이름 자동 치환 + 사람 '확인'/단가 수정 한 바퀴 처리 + API 호출 수 기록."""
+import schema
 import sqlite3
 
 import pytest
@@ -44,10 +45,10 @@ def test_sheets_yaml_uses_new_names_and_intervals():
 
 def test_db_migration_renames_old_status():
     con = sqlite3.connect(":memory:")
-    ensure_columns(con)
+    schema.migrate(con)
     con.executemany("INSERT INTO rows(row_id, status) VALUES(?,?)",
                     [(f"r{i}", old) for i, old in enumerate(sorted(OLD))] + [("keep", "견적완료")])
-    ensure_columns(con)  # 시작할 때마다 (두 번째부터는 바꿀 것 없음)
+    schema.migrate(con)  # 시작할 때마다 (두 번째부터는 바꿀 것 없음)
     got = dict(con.execute("SELECT row_id, status FROM rows"))
     assert got["keep"] == "견적완료"
     assert sorted(v for k, v in got.items() if k != "keep") == sorted(LEGACY_STATUS_NAMES[o] for o in OLD)
@@ -131,7 +132,7 @@ class JobRig:
         self.w.common["status_values"] = load_config()["common"]["status_values"]
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True  # agent.py run과 같음
-        feedback.ensure_columns(self.w.con)
+        schema.migrate(self.w.con)
         self.p = pricer.Pricer({"sheets": {"imgagong": JOB_SCFG}}, self.w.con)
         self.p._ai = StubAi()
 

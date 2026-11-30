@@ -280,7 +280,7 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
     name = path.name
     for c in cands:
         c.file_name = name
-    record.ensure_upload_columns(con)
+    record.require_upload_columns(con)
     if (headless or headless_session)():
         logger.warning("issuer web 모드: 화면 없음 — 업로드 보류 {} (파일은 outbox에, 데스크톱에서 사람이 재시도)", name)
         record.set_auto_status(con, name, "보류", "화면 없음")

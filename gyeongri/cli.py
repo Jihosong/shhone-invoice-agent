@@ -101,7 +101,7 @@ def cmd_upload(xls: str, dry_run: bool = False, color: str | None = None) -> int
         t1 = time.time()
         cfg = _cfg()
         con = _db()
-        record.ensure_upload_columns(con)
+        record.require_upload_columns(con)
         blocks = record.file_blocks(con, path.name)
         assigned, missing = record.match_blocks(blocks, res.get("matched") or [])
         if not blocks:

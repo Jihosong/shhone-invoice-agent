@@ -1,4 +1,5 @@
 """시트 확정 단가 즉시 학습 (lines source='sheet') + 월간 import 때 공식 줄로 대체 + job_quotes 에이전트 vs 사람."""
+import schema
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -139,7 +140,7 @@ def test_monthly_import_replaces_sheet_lines(tmp_path, monkeypatch):
     import sqlite3
 
     con = sqlite3.connect(db)
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     d = date(2026, 11, 26)
     sheet_lines.add_sheet_lines(con, "R1", "가사", REG, d, [Line("시린더호닝", "Ø50+0.0~+0.05 / 300", 2, 45000)])
     sheet_lines.add_sheet_lines(con, "R2", "가사", REG, d, [Line("시린더호닝", "Ø63.5", 1, 70000)])

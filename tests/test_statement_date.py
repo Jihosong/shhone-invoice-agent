@@ -3,6 +3,7 @@
 발행일 적용·여러 입고일 묶음 → 한 날짜·intake 되돌림·기록(발행일·입고일)·중복 판정 강화(우리 명세표번호 제외, 같은 날 둘)·
 월말 import 연결(link_issued)·시트 학습 줄 대체(row_id → 묶음 명세표 일자)·outbox archive.
 """
+import schema
 import json
 import sqlite3
 from datetime import date
@@ -101,7 +102,7 @@ def test_duplicates_same_day_twice_each_row_once():
 
 def test_known_statement_nos():
     con = sqlite3.connect(":memory:")
-    record.ensure_upload_columns(con)
+    schema.migrate(con)
     con.execute("INSERT INTO issue_files(file_name, statement_nos) VALUES('a', '[\"N1\", \"N2\"]')")
     con.execute("INSERT INTO issue_file_blocks(block_id, file_name, statement_no) VALUES('b', 'a', 'N3')")
     assert st.known_statement_nos(con) == {"N1", "N2", "N3"}
@@ -111,8 +112,7 @@ def test_known_statement_nos():
 # ---------------------------------------------------------------- 월말 import 연결
 def _import_db():
     con = sqlite3.connect(":memory:")
-    record.ensure_upload_columns(con)
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     for bid, bdate, intake, reg, sup, tax, no, rids in (
             ("b1", "2026-11-29", "2026-11-24", "134-81-73862", 478000, 47800, "N1", ["r1"]),
             ("b2", "2026-11-29", "2026-11-25", "134-81-73862", 478000, 47800, "N2", ["r2"]),
@@ -139,7 +139,7 @@ def test_link_issued_by_statement_date_reg_total():
 
 def test_replace_by_official_uses_block_statement_day():
     con = _import_db()
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     # 시트 학습 줄: 입고일(11-24)로 들어가 있던 r1, 묶음 명세표 일자는 11-29 / 공식 줄은 11-29
     con.execute("INSERT INTO lines(date, client, reg_no, dia, source, row_id, seq) VALUES"
                 " ('2026-11-24', 'x', '134-81-73862', 160, 'sheet', 'r1', 1)")
@@ -156,7 +156,7 @@ def test_replace_by_official_uses_block_statement_day():
 # ---------------------------------------------------------------- outbox archive
 def test_archive_manual(tmp_path):
     con = sqlite3.connect(":memory:")
-    record.ensure_upload_columns(con)
+    schema.migrate(con)
     con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total)"
                 " VALUES('20261126_1324.xls', 't', 'p', 1, 1, 0)")
     (tmp_path / "20261126_1324.xls").write_text("x")

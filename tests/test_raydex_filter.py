@@ -4,6 +4,7 @@
   산출근거 맨 앞 '※레이덱스 유사품 (…) ' + 최대 mid(견적확인필요) + AI 프롬프트 참고 문구.
 - 거래처가 (주)레이덱스 본인 → 묶음 사람처리 + '[수동처리: 레이덱스 — 거래 단절]' + WARNING.
 """
+import schema
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -56,7 +57,7 @@ class Rig:
         self.w.common["quote_settle_sec"] = 15
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True
-        feedback.ensure_columns(self.w.con)
+        schema.migrate(self.w.con)
         self.w.con.execute(
             "INSERT INTO lines(date, client, item, spec, qty, unit_price, supply, kind, dia, tol_lo, tol_hi, length,"
             " source, reg_no) VALUES('2026-11-19', '(주)레이덱스', 'SUS 사각 시린더호닝', 'Ø28 +0.05~+0.06 / 300',"

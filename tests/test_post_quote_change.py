@@ -6,6 +6,7 @@ post_quote_recheck: true(기본) — 큰 변경(D·E·F, H 치대 ≥ 0.4%·1mm)
 high → 견적완료 '연마량 반영 재견적 a→b', 아니면 견적확인필요), 사람 단가 행 단가 유지 + 견적확인필요.
 S 변경·작은 H·명세표발행대기 이후는 표시만. 견적 전 행은 재견적. 파일에 담긴 명세표발행대기는 '-수정됨' 그대로.
 """
+import schema
 import re
 
 import pytest
@@ -65,7 +66,7 @@ class Rig:
         self.w.common["status_values"] = load_config()["common"]["status_values"]
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True
-        feedback.ensure_columns(self.w.con)
+        schema.migrate(self.w.con)
         self.p = pricer.Pricer({"sheets": {"imgagong": SCFG}}, self.w.con)
         self.p._ai = ai or StubAi()
 

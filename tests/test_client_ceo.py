@@ -1,4 +1,5 @@
 """동명 거래처를 괄호 안 대표자명으로 구분 + 거래처 목록(대표자명) import."""
+import schema
 import sqlite3
 from datetime import date
 
@@ -121,7 +122,6 @@ def test_homonyms_yaml_beats_ceo():
 # ---------------------------------------------------------------- watcher: 산출근거 표시
 def test_watcher_basis_shows_ceo_match():
     w = make([r("11/25", "대진엔지니어링 ( 김영주 )"), r("", "", "50x60")])
-    w.con.execute("ALTER TABLE clients ADD COLUMN ceo_name TEXT")
     w.con.executemany("INSERT INTO clients(name, reg_no, n_statements, last_date, ceo_name) VALUES(?,?,?,?,?)", DAEJIN)
     w.alias_path = None
     snap = poll(w)
@@ -133,7 +133,7 @@ def test_watcher_basis_shows_ceo_match():
 @pytest.fixture
 def db():
     con = sqlite3.connect(":memory:")
-    feedback.ensure_columns(con)
+    schema.migrate(con)
     con.execute("INSERT INTO clients(name, reg_no, n_statements, last_date, source) VALUES"
                 " ('대진엔지니어링', '111-11-11111', 5, '2026-11-01', 'import')")
     return con

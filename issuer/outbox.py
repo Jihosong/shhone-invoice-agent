@@ -529,7 +529,7 @@ def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: s
         return f"{name}: 이미 정리됨 ({dest})"
     if not src.exists():
         return f"{name}: outbox에 파일 없음 — 건너뜀"
-    record.ensure_upload_columns(con)
+    record.require_upload_columns(con)
     known = con.execute("SELECT 1 FROM issue_files WHERE file_name=?", (name,)).fetchone()
     dest_dir.mkdir(parents=True, exist_ok=True)
     src.replace(dest)
@@ -547,7 +547,7 @@ def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web
     → (종료 코드 0 = 모두 정리, 1 = 남은 것·실패, 출력 줄들)."""
     from gyeongri import record
     from gyeongri.web import StepResult
-    record.ensure_upload_columns(con)
+    record.require_upload_columns(con)
     used = {str(n) for (n,) in con.execute("SELECT statement_no FROM issue_file_blocks WHERE statement_no IS NOT NULL")}
     out, rc = [], 0
     for f in names:

@@ -1,5 +1,6 @@
 """gyeongri 업로드·목록·색·담당자 판별 로직 (브라우저 없음): 파일·화면 대조, 저장 결과 해석, 중복 판단, 색 매핑,
 목록 줄 요약, 업로드 뒤 DB 기록, 프로필 설정."""
+import schema
 import json
 import sqlite3
 from datetime import date
@@ -164,7 +165,7 @@ def test_manager_available():
 # ---------------------------------------------------------------- 업로드 뒤 기록
 def _db():
     con = sqlite3.connect(":memory:")
-    record.ensure_upload_columns(con)
+    schema.migrate(con)
     con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total)"
                 " VALUES ('f.xls', 't', 'p', 2, 2, 0)")
     for bid, client, reg, day, sup, tax, rids in (("b1", "(주)선기산업", "134-81-73862", "2026-11-27", 478000, 47800,

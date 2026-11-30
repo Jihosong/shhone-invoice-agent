@@ -30,7 +30,7 @@ def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: s
     같은 row_id 이전 줄은 교체. 반환 넣은 줄 수."""
     import feedback
 
-    feedback.ensure_columns(con)
+    feedback.require_columns(con)   # 마이그레이션·백업은 시작 때만 (런타임 백업 = 멈춤 원인)
     con.execute("DELETE FROM lines WHERE source=? AND row_id=?", (SOURCE, row_id))
     rows = []
     for seq, ln in enumerate(lines, 1):
@@ -70,7 +70,7 @@ def replace_by_official(con: sqlite3.Connection) -> int:
     """공식 줄로 대체된 sheet 줄 삭제. 반환 지운 줄 수."""
     import feedback
 
-    feedback.ensure_columns(con)
+    feedback.require_columns(con)   # 마이그레이션·백업은 시작 때만 (런타임 백업 = 멈춤 원인)
     sheet = con.execute("SELECT id, date, client, reg_no, dia, length, row_id FROM lines WHERE source=?"
                         " ORDER BY row_id, seq, id", (SOURCE,)).fetchall()
     if not sheet:
@@ -122,7 +122,7 @@ def mark_unmatched(con: sqlite3.Connection, today: date | None = None, days: int
     (이미 표시된 줄은 그대로). 삭제 안 함. 반환 새로 표시한 줄 수."""
     import feedback
 
-    feedback.ensure_columns(con)
+    feedback.require_columns(con)   # 마이그레이션·백업은 시작 때만 (런타임 백업 = 멈춤 원인)
     today = today or date.today()
     cut = (today - timedelta(days=days)).isoformat()
     stmt_day = statement_day_by_row(con)

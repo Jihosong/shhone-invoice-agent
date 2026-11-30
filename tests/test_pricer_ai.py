@@ -163,6 +163,8 @@ class StubAi:
 
 
 def mk_pricer(ai, dry_run=False, con=None):
+    if con is not None:
+        pricer.ensure_job_quotes(con)   # 시작 때 마이그레이션 (런타임은 확인만)
     p = pricer.Pricer({}, con, dry_run=dry_run)
     p._ai = ai
     return p

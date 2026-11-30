@@ -147,7 +147,7 @@ _PIPE_DIMS_RE = re.compile(r"(?<![\d.])(\d+\.?\d*)\s*[/xX×*\-]\s*(\d+\.?\d*)\s*
 def reclassify_pipe_lines(con) -> tuple[int, int]:
     """기존 DB를 파이프 판매 규칙(is_pipe_line)으로 다시 분류 — 양방향. 규격을 다시 파싱해 kind·치수·category 갱신.
     반환 (job→pipe 줄 수, pipe→job 줄 수)."""
-    ensure_columns(con)
+    require_columns(con)
     to_pipe, to_job = [], []
     for lid, item, spec, kind in con.execute("SELECT id, item, spec, kind FROM lines"):
         pipe = is_pipe_line(item, spec)
@@ -283,11 +283,18 @@ def ensure_columns(con):
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
 
 
+def require_columns(con):
+    """런타임 확인만 — 마이그레이션은 시작 때 schema.migrate. 모자라면 dbmigrate.SchemaNotReady."""
+    import dbmigrate
+    dbmigrate.require(con, SCHEMA, {"lines": LINES_EXTRA, "clients": CLIENTS_EXTRA, "statements": STATEMENTS_EXTRA},
+                      "feedback")
+
+
 def replace_clients(con, imported):
     """import 거래처로 clients 교체. 수동 등록(source='manual')·거래처 목록 전용(source='list')은 남기되,
     같은 사업자번호가 import에 들어오면 import 정보로 덮어씀. 대표자명(ceo_name)은 사업자번호 기준으로 유지.
     imported = [(이름, 번호, 명세표수, 첫거래, 최근거래)] → (덮어쓴 수동 수, 남은 수동 수)"""
-    ensure_columns(con)
+    require_columns(con)
     ceo = {reg: c for reg, c in con.execute("SELECT reg_no, ceo_name FROM clients WHERE ceo_name IS NOT NULL")}
     keep = ",".join("?" * len(KEEP_SOURCES))
     con.execute(f"DELETE FROM clients WHERE COALESCE(source, '') NOT IN ({keep})", KEEP_SOURCES)
@@ -353,7 +360,7 @@ def load_client_list(path):
 def import_client_list(con, entries):
     """거래처 목록 → clients. 사업자번호 기준: 있으면 대표자명 갱신(이름은 명세표 표기 유지), 없으면 추가
     (source='list', 명세표 0건). 반환 (갱신 행 수, 추가 수, 대표자명 빈 수)."""
-    ensure_columns(con)
+    require_columns(con)
     updated = added = no_ceo = 0
     for name, reg, ceo in entries:
         no_ceo += not ceo
@@ -370,6 +377,8 @@ def import_client_list(con, entries):
 
 def main_clients(path, db_path):
     con = sqlite3.connect(db_path)
+    import schema
+    schema.migrate(con)
     entries = load_client_list(path)
     updated, added, no_ceo = import_client_list(con, entries)
     print("거래처 목록 %d건: 대표자명 갱신=%d 추가(source=list)=%d 대표자명 빈칸=%d" % (len(entries), updated, added, no_ceo))
@@ -378,7 +387,7 @@ def main_clients(path, db_path):
 def add_manual_client(con, name, reg_no):
     """clients에 수동 등록 (source='manual'). 같은 번호가 이미 있으면: 수동이면 이름 갱신, import면 거절.
     반환 (결과 문구, 성공 여부)."""
-    ensure_columns(con)
+    require_columns(con)
     name = norm_text(name)
     row = con.execute("SELECT name, COALESCE(source, '') FROM clients WHERE reg_no=?", (reg_no,)).fetchone()
     if row and row[1] != "manual":
@@ -425,7 +434,7 @@ def link_issued(con) -> tuple[int, int]:
     같은 날 같은 거래처·같은 합계가 여럿이면 묶음 하나는 명세표 하나에만 (먼저 온 순서). 시트 행은 block_id → row_ids 로 찾는다
     (입고일로 맞추지 않음). → (연결 수, AI 명세표 수)"""
     import re as _re
-    ensure_columns(con)
+    require_columns(con)
     try:
         have = {r[1] for r in con.execute("PRAGMA table_info(issue_file_blocks)")}
     except sqlite3.OperationalError:
@@ -461,7 +470,8 @@ def main(stm_path, line_path, db_path, master_path=None):
     st = load_statements(stm_path)
     ln = load_lines(line_path)
     con = sqlite3.connect(db_path)
-    ensure_columns(con)
+    import schema
+    schema.migrate(con)   # 독립 실행(python feedback.py) 진입 — agent.py 안에서는 이미 했으면 즉시 반환
     con.execute("DELETE FROM statements WHERE source='export'"); con.execute("DELETE FROM lines WHERE source='export'")
     g = st.groupby(["거래처명", "등록번호"]).agg(n=("거래일", "size"), f=("거래일", "min"), l=("거래일", "max")).reset_index()
     n_rep, n_manual = replace_clients(con, [(norm_text(r.거래처명), str(r.등록번호), int(r.n), r.f, r.l)

@@ -1,4 +1,5 @@
 """문자 알림 (notifier.py): 서명, SMS/LMS, 10분 묶음·중복 억제, 일일 한도, 조용 시간 이월, 요약 문구, 미설정 미전송."""
+import schema
 import base64
 import hashlib
 import hmac
@@ -68,7 +69,7 @@ def logs():
 def make(tmp_path, now=MON, creds=CREDS, post=None, rows=True, **opts):
     con = sqlite3.connect(":memory:")
     if rows:
-        ensure_columns(con)
+        schema.migrate(con)
     clock = Clock(now)
     post = post or Post()
     n = notifier.Notifier({"notify": opts}, con, creds=dict(creds), now=clock, post=post, log_dir=tmp_path)

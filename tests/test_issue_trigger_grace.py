@@ -5,6 +5,7 @@
 - 명세표발행대기 뒤 bundle_grace_min(2분) 안에 H·D·E·F가 바뀌면 견적완료 이후 변경 규칙(큰 H 재견적 등) + 유예 다시 셈.
 - 파일에 담긴 뒤·발행완료 뒤 단가 칸 변경 → 발행후수정-확인, '확인' → 원래 상태. S 변경은 표시만.
 """
+import schema
 from datetime import datetime, timedelta
 
 import xlrd
@@ -49,7 +50,7 @@ class Rig:
         self.w.common["status_values"] = load_config()["common"]["status_values"]
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True
-        feedback.ensure_columns(self.w.con)
+        schema.migrate(self.w.con)
         self.p = pricer.Pricer({"sheets": {"imgagong": SCFG}}, self.w.con)
         self.p._ai = ai or HighAi()
         cfg = {"sheets": {"imgagong": SCFG}, "common": {"author_ai_value": "AI"},

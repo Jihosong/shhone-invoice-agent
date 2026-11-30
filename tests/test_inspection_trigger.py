@@ -6,6 +6,7 @@
   사람이 '확인'/단가 수정 → 다음 바퀴 명세표발행대기.
 - 유예 bundle_grace_sec 15초, bundle_now: 유예가 지나면 bundle_interval_min을 기다리지 않고 바로 파일.
 """
+import schema
 from datetime import datetime, timedelta
 
 from gspread.utils import a1_to_rowcol
@@ -49,7 +50,7 @@ class Rig:
         self.w.common["status_values"] = load_config()["common"]["status_values"]
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True
-        feedback.ensure_columns(self.w.con)
+        schema.migrate(self.w.con)
         self.p = pricer.Pricer({"sheets": {"imgagong": SCFG}}, self.w.con)
         self.p._ai = HighAi()
         self.iss = Issuer({"sheets": {"imgagong": SCFG}, "common": {"author_ai_value": "AI"},
@@ -167,6 +168,7 @@ def test_split_status():
 def test_notifier_note_is_immediate(tmp_path):
     import sqlite3
     con = sqlite3.connect(":memory:")
+    notifier.ensure_tables(con)
     sent = []
     n = notifier.Notifier({"notify": {"quiet_start": "23:59", "quiet_end": "00:00"}}, con,
                           creds={k: "x" for k in notifier.CRED_KEYS}, now=lambda: datetime(2026, 11, 30, 10, 0),

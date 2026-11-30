@@ -3,6 +3,7 @@
 대기열 관찰(들어왔다 빠짐·안 들어옴·용지 없음으로 막힘), 프린터 상태 글자, 성공 → 초록·명세표인쇄완료(AI)·printed_at,
 실패 → 노랑·명세표발행완료(AI) 그대로 + 문자, 자동 인쇄 문자, PDF 쪽 수·SumatraPDF 명령.
 """
+import schema
 import sqlite3
 from contextlib import contextmanager
 
@@ -193,7 +194,7 @@ def test_pdf_archive_path():
 # ---------------------------------------------------------------- 기록 (DB)
 def _db_with_blocks():
     con = sqlite3.connect(":memory:")
-    record.ensure_upload_columns(con)
+    schema.migrate(con)
     con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total, uploaded_at)"
                 " VALUES('f.xls','2026-11-29T13:52:45','p',2,2,0,'2026-11-29T13:53:39')")
     for bid, no, rid, client, sup in (("b1", "N1", "r1", "테스트거래처(삼화)", 150000),

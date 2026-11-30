@@ -1,4 +1,6 @@
 """문자 전송 시간 제한·재시도·전송 스레드 분리 (notifier): 전송이 느리거나 멈춰도 메인 루프(tick)는 바로 돌아온다."""
+import schema
+import dbmigrate
 import socket
 import sqlite3
 import threading
@@ -68,7 +70,7 @@ def logs():
 
 def make(post, background=False, now=MON):
     con = sqlite3.connect(":memory:", check_same_thread=True)
-    ensure_columns(con)
+    schema.migrate(con)
     clock = Clock(now)
     n = notifier.Notifier({"notify": {}}, con, creds=dict(CREDS), now=clock, post=post, background=background,
                           retry_wait=0)
@@ -141,6 +143,7 @@ def test_real_http_read_timeout(monkeypatch):
     monkeypatch.setattr(notifier, "HTTP_TIMEOUT", (1, 1))
     try:
         con = sqlite3.connect(":memory:")
+        notifier.ensure_tables(con)
         n = notifier.Notifier({}, con, creds=dict(CREDS), retry_wait=0)
         t0 = time.monotonic()
         assert n.send("error", "x") is False
@@ -212,6 +215,9 @@ def test_queue_migration_adds_columns(tmp_path):
                 " status TEXT, text TEXT)")
     con.execute("INSERT INTO notify_queue(at, kind, ref, status, text) VALUES('2026-11-29T12:55:00','file','x','','x')")
     con.commit()
+    with pytest.raises(dbmigrate.SchemaNotReady):   # 런타임(Notifier)은 확인만 — 마이그레이션 안 함
+        notifier.Notifier({}, con, creds=dict(CREDS))
+    schema.migrate(con)                              # 시작 때 한 번
     notifier.Notifier({}, con, creds=dict(CREDS))
     cols = {r[1] for r in con.execute("PRAGMA table_info(notify_queue)")}
     assert {"tries", "retry_at"} <= cols

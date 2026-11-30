@@ -1,4 +1,5 @@
 """C: outbox archive 안전장치(경리나라 목록에 실제로 있는 명세표만 '사람 업로드'·번호 기록) + 일일 요약 '오래된 발행대기'."""
+import schema
 import json
 import sqlite3
 from datetime import datetime, timedelta
@@ -12,8 +13,7 @@ from watcher import ST_PENDING, ensure_columns
 
 def setup_db(tmp_path, blocks, created="2026-11-29T20:23:34"):
     con = sqlite3.connect(":memory:")
-    ensure_columns(con)
-    record.ensure_upload_columns(con)
+    schema.migrate(con)
     con.execute("INSERT INTO issue_files(file_name, created_at, path, n_blocks, n_lines, total) VALUES(?,?,?,?,?,?)",
                 ("f.xls", created, str(tmp_path / "f.xls"), len(blocks), len(blocks), 0))
     for bid, client, reg, total in blocks:

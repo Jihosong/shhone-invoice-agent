@@ -1,4 +1,5 @@
 """기존건 규칙 + 작성자 우선순위 (watcher.process_sheet를 가짜 시트·메모리 DB로 구동)."""
+import schema
 import sqlite3
 from datetime import date
 
@@ -51,9 +52,9 @@ def make_watcher(rows, skip_clients=(), clients=("가", "나", "다"), scfg=SCFG
     w.ws = FakeWS(rows, header)
     w.gc = FakeGC(w.ws)
     w.con = sqlite3.connect(":memory:")
-    ensure_columns(w.con)
     w.con.execute("CREATE TABLE clients(name TEXT, reg_no TEXT, n_statements INTEGER, first_date TEXT,"
                   " last_date TEXT)")
+    schema.migrate(w.con)   # 시작 때 마이그레이션 (런타임 경로는 확인만)
     # 거래처: 이름 | (이름, 번호, 명세표수) | (이름, 번호, 명세표수, 최근거래일)
     w.con.executemany("INSERT INTO clients(name, reg_no, n_statements, last_date) VALUES(?,?,?,?)",
                       [(c + (None,))[:4] if isinstance(c, tuple) else (c, "", 1, None) for c in clients])

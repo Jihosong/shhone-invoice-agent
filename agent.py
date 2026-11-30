@@ -261,7 +261,6 @@ def cmd_outbox(args: argparse.Namespace) -> None:
     from issuer.outbox import Issuer, format_outbox
 
     con = _db()
-    watcher.ensure_columns(con)
     if args.action == "archive":
         # 안전장치: 파일 안 명세표가 경리나라 목록에 실제로 있는 것만 '사람 업로드'로 (화면 필요 — SSH면 desktop_run)
         import sys
@@ -710,7 +709,16 @@ def main() -> None:
     p_ait.set_defaults(func=cmd_ai_test)
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
+    _migrate_at_start()
     args.func(args)
+
+
+def _migrate_at_start() -> None:
+    """DB 스키마 맞추기 — 모든 명령 진입 때 한 번 (런타임 경로는 확인만: dbmigrate.require)."""
+    import schema
+    from config.settings import settings
+
+    schema.migrate_path(settings.DB_PATH)
 
 
 if __name__ == "__main__":
