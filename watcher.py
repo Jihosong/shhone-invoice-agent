@@ -391,9 +391,13 @@ def fingerprint(values: list[str]) -> str:
     return hashlib.sha1("|".join(values).encode("utf-8")).hexdigest()
 
 
-def header_problems(values: list[list[str]], scfg: dict) -> list[str]:
-    """열 밀림 안전장치: 시트 설정 header_check {열 이름: 기대 머리글}을 헤더 행(header_rows의 마지막 행)과 비교
-    (공백 무시, 포함 비교). 다른 칸 → ['T열(status) 기대 '상태' 실제 '총 작업 시간'', …]. 설정이 없으면 []."""
+def col_letter(col: int) -> str:
+    return re.sub(r"\d", "", rowcol_to_a1(1, col))
+
+
+def header_changes(values: list[list[str]], scfg: dict) -> list[tuple[str, str, str, str]]:
+    """시트 설정 header_check {열 이름: 기대 머리글}과 헤더 행(header_rows의 마지막 행) 비교 (공백 무시, 포함 비교).
+    다른 칸 → [(열 글자, 열 이름, 기대, 실제)]. 설정 없으면 []. 열 이름 설정이 없으면 열 글자 '?'."""
     expect = scfg.get("header_check") or {}
     if not expect:
         return []
@@ -403,12 +407,120 @@ def header_problems(values: list[list[str]], scfg: dict) -> list[str]:
     for name, want in expect.items():
         col = (scfg.get("columns") or {}).get(name)
         if not col:
-            out.append(f"{name} 열 설정 없음")
+            out.append(("?", name, str(want), ""))
             continue
         got = header[col - 1] if col - 1 < len(header) else ""
         if re.sub(r"\s+", "", str(want)) not in re.sub(r"\s+", "", got or ""):
-            letter = re.sub(r"\d", "", rowcol_to_a1(1, col))
-            out.append(f"{letter}열({name}) 기대 {want!r} 실제 {(got or '').strip()!r}")
+            out.append((col_letter(col), name, str(want), (got or "").strip()))
+    return out
+
+
+def header_problems(values: list[list[str]], scfg: dict) -> list[str]:
+    """머리글 글자 불일치 설명 ['T열(status) 기대 '상태' 실제 '총 작업 시간'', …] — WARNING용 (처리는 계속).
+    열 밀림 판정은 column_shift (내용 기준)."""
+    return [f"{name} 열 설정 없음" if letter == "?" else f"{letter}열({name}) 기대 {want!r} 실제 {got!r}"
+            for letter, name, want, got in header_changes(values, scfg)]
+
+
+CHECKBOX_FIELDS = ("work_start", "work_end", "inspection", "shipped")   # 값이 TRUE/FALSE여야 하는 칸
+SHIFT_MIN_BAD_STATUS = 3   # 상태 칸의 '상태 아닌 값'이 이 수 이상 + 채워진 칸의 절반 넘으면 열 밀림
+_HEX_LETTER_RE = re.compile(r"[a-f]")
+_default_known: set[str] | None = None
+
+
+def _data_rows(values: list[list[str]], scfg: dict) -> list[list[str]]:
+    start = int(scfg.get("data_start_row") or 2) - 1
+    return [r for r in values[start:] if any(str(c).strip() for c in r)]
+
+
+def _cells(rows: list[list[str]], col: int) -> list[str]:
+    return [v for r in rows if (v := (str(r[col - 1]) if col - 1 < len(r) else "").strip())]
+
+
+def status_text_known(text: str, known: set[str]) -> bool:
+    """상태 칸 글자가 상태로 보이는지 (아는 상태 + 끝 안내, 옛 이름, 사람 '확인'/ok, 보류-*)."""
+    head = split_status(text, known | set(LEGACY_STATUS_NAMES))[0]
+    return (head in known or head in LEGACY_STATUS_NAMES or head.casefold() in HUMAN_OK_WORDS
+            or head.startswith(HOLD_PREFIX))
+
+
+def _known_default() -> set[str]:
+    """SheetWriter처럼 common 설정이 없는 곳: sheets.yaml status_values (읽기 실패면 코드 상수만)."""
+    global _default_known
+    if _default_known is None:
+        try:
+            _default_known = known_states((load_config().get("common") or {}).get("status_values") or [])
+        except Exception:  # noqa: BLE001
+            _default_known = known_states([])
+    return _default_known
+
+
+def column_shift(values: list[list[str]], scfg: dict, known: set[str] | None = None) -> list[str]:
+    """열 밀림 판정 (머리글 글자가 아니라 내용으로). 문제 설명 목록 — 하나라도 있으면 그 탭은 읽기·쓰기 중단.
+    시트 설정 header_check가 있는 시트만 (안전장치를 켠 시트). 데이터 행이 없으면 [].
+    - 행ID: 우리 형식(8자리 16진) 값이 설정한 row_id 열보다 다른 열에 같거나 더 많으면 밀림.
+      다른 열은 a~f 글자가 든 값만 셈 (날짜 '20261130' 같은 8자리 숫자 오인 방지).
+      아직 행ID가 하나도 없는 새 탭은 쓰는 칸(row_id·status) 머리글로만 확인.
+    - 상태: 채워진 상태 칸 중 상태가 아닌 글자가 SHIFT_MIN_BAD_STATUS개 이상이고 절반 넘으면 밀림."""
+    if not scfg.get("header_check"):
+        return []
+    rows = _data_rows(values, scfg)
+    if not rows:
+        return []
+    cols = scfg.get("columns") or {}
+    out = []
+    id_col = cols.get("row_id")
+    if id_col:
+        counts: Counter = Counter()
+        for r in rows:
+            for i, c in enumerate(r):
+                v = str(c).strip()
+                if ROW_ID_RE.match(v) and (i == id_col - 1 or _HEX_LETTER_RE.search(v)):
+                    counts[i + 1] += 1
+        mine = counts.pop(id_col, 0)
+        stray = sorted((c, n) for c, n in counts.items() if n >= max(1, mine))
+        if stray:
+            where = ", ".join(f"{col_letter(c)}열 {n}개" for c, n in stray)
+            out.append(f"행ID 값이 {where}에 있음 (설정 {col_letter(id_col)}열 {mine}개)")
+        elif not mine:
+            out += [f"행ID 없는 탭 — {letter}열({name}) 머리글 기대 {want!r} 실제 {got!r}"
+                    for letter, name, want, got in header_changes(values, scfg) if name in ("row_id", "status")]
+    st_col = cols.get("status")
+    if st_col:
+        known = known if known is not None else _known_default()
+        vals = _cells(rows, st_col)
+        odd = [v for v in vals if not status_text_known(v, known)]
+        if len(odd) >= SHIFT_MIN_BAD_STATUS and len(odd) * 2 > len(vals):
+            out.append(f"{col_letter(st_col)}열(상태)에 상태가 아닌 값 {len(odd)}/{len(vals)}개 (예: {odd[0]!r})")
+    return out
+
+
+def column_hints(values: list[list[str]], scfg: dict, today: date | None = None) -> list[str]:
+    """보조 확인 (WARNING만, 처리는 계속): 체크박스 칸(작업시작·작업완료·검수완료·출고완료)이 TRUE/FALSE,
+    날짜 칸이 날짜 형식인지. 채워진 칸의 절반 넘게 안 맞을 때만. header_check가 있는 시트만."""
+    if not scfg.get("header_check"):
+        return []
+    rows = _data_rows(values, scfg)
+    cols = scfg.get("columns") or {}
+    out = []
+    for name in CHECKBOX_FIELDS:
+        if name in cols:
+            vals = _cells(rows, cols[name])
+            odd = [v for v in vals if v.upper() not in ("TRUE", "FALSE")]
+            if odd and len(odd) * 2 > len(vals):
+                out.append(f"{col_letter(cols[name])}열({name}) TRUE/FALSE 아닌 값 {len(odd)}/{len(vals)}개 "
+                           f"(예: {odd[0]!r})")
+    if "date" in cols:
+        today = today or date.today()
+        vals = _cells(rows, cols["date"])
+        odd = []
+        for v in vals:
+            try:
+                block_date(v, "", today)
+            except Exception:  # noqa: BLE001 — LineError 등 해석 못 함
+                odd.append(v)
+        if odd and len(odd) * 2 > len(vals):
+            out.append(f"{col_letter(cols['date'])}열(date) 날짜 아닌 값 {len(odd)}/{len(vals)}개 (예: {odd[0]!r})")
     return out
 
 
@@ -888,7 +1000,7 @@ class SheetWriter:
     def __init__(self, cols: dict, data_start_row: int, hash_columns: list[str], label: str = "",
                  check: dict | None = None):
         self.cols = cols
-        self.check = check   # 시트 설정 (header_check·header_rows) — 주면 쓰기 직전 머리글이 다르면 아무것도 안 씀
+        self.check = check   # 시트 설정 (header_check 등) — 주면 쓰기 직전 열 밀림(column_shift)이면 아무것도 안 씀
         self.data_start_row = data_start_row
         self.hash_columns = hash_columns
         self.label = label
@@ -967,9 +1079,9 @@ class SheetWriter:
             return 0
         self.unwritten_ids = set(self.new_ids)   # 다시 읽기·쓰기가 실패하면 전부 못 쓴 것
         fresh = ws.get_all_values()
-        bad = header_problems(fresh, self.check) if self.check else []
+        bad = column_shift(fresh, self.check) if self.check else []
         if bad:   # 열 밀림 — 엉뚱한 칸에 쓰지 않음 (watcher가 바퀴마다 ERROR·문자)
-            logger.error("sheet={} 쓰기 {}건 안 함 — 열 머리글이 설정과 다름: {}", self.label or getattr(ws, "title", ""),
+            logger.error("sheet={} 쓰기 {}건 안 함 — 열 밀림 감지: {}", self.label or getattr(ws, "title", ""),
                          len(self.items), "; ".join(bad))
             return 0
         updates, _ = self.resolve(fresh)
@@ -1237,18 +1349,28 @@ class Watcher:
         if quote:
             label = f"{label}/{ws.title.strip()}"
         values = ws.get_all_values()
-        bad = header_problems(values, scfg)
+        bad = column_shift(values, scfg, known_states(self.common.get("status_values") or []))
         if bad:
-            # 열이 밀림(시트 열을 옮겼는데 sheets.yaml을 안 고침) → 이 탭은 읽기·쓰기 전부 중단. 지난 바퀴 스냅샷도 버림
-            # (pricer·issuer가 옛 열 번호로 쓰지 않게)
+            # 열이 밀림(시트 열을 옮겼는데 sheets.yaml을 안 고침 — 내용으로 판정) → 이 탭은 읽기·쓰기 전부 중단.
+            # 지난 바퀴 스냅샷도 버림 (pricer·issuer가 옛 열 번호로 쓰지 않게)
             self.snapshots.pop(snap_key, None)
-            msg = f"'{ws.title}' 탭 머리글이 설정과 다름 → 이 탭 처리 중단 (sheets.yaml 열 번호 확인): " + "; ".join(bad)
+            msg = f"'{ws.title}' 탭 열 밀림 감지 → 이 탭 처리 중단 (sheets.yaml 열 번호 확인): " + "; ".join(bad)
             self._log_on_change((snap_key, "header"), "ERROR", "sheet={} {}", label, msg)
-            self.notify((snap_key, "header"), f"[{label}] 열 머리글 불일치 '{ws.title}' 탭 처리 중단: " + "; ".join(bad[:3]),
+            self.notify((snap_key, "header"), f"[{label}] 열 밀림 감지 '{ws.title}' 탭 처리 중단: " + "; ".join(bad[:3]),
                         error=True)
             return set()
         self._log_on_change((snap_key, "header"), None)
         self.notify((snap_key, "header"), None)
+        # 머리글 글자만 바뀜·체크박스/날짜 칸 모양 이상 → WARNING 1회 (내용이 같을 때 반복 없음) + 일일 요약 한 줄, 처리 계속
+        changes = [c for c in header_changes(values, scfg) if c[0] != "?"]
+        hints = header_problems(values, scfg) + column_hints(values, scfg, today)
+        if hints:
+            self._log_on_change((snap_key, "header_warn"), "WARNING", "sheet={} '{}' 탭 열 확인 (처리는 계속): {}",
+                                label, ws.title, "; ".join(hints))
+        else:
+            self._log_on_change((snap_key, "header_warn"), None)
+        if changes:
+            notifier.summary_note("머리글 변경됨: " + ", ".join(f"{letter}열 '{got}'" for letter, _, _, got in changes))
         # 재시작 첫 바퀴(보호 모드): 지문이 DB와 같은 행은 상태·쓰기 없음 (RESTART_GUARD 설명)
         first = snap_key not in self.__dict__.setdefault("_first_done", set())
         gid = None if getattr(ws, "id", None) is None else str(ws.id)  # 탭 정체성 (이름이 같아도 다른 탭 구분)

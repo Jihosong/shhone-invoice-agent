@@ -213,7 +213,8 @@ def summary_text(day: date, st: dict) -> str:
         old_txt = f" / 오래된 발행대기 {len(old)}건({', '.join(names[:3])}{' 외' if len(names) > 3 else ''})"
     return (f"{PREFIX} {day.month}/{day.day} 요약: 견적 {q['자동'] + q['확인'] + q['수정']}"
             f"(자동 {q['자동']}·확인 {q['확인']}·수정 {q['수정']}) / 명세표 파일 {st['files']}개 {st['sheets']}장"
-            f"{web_txt}{old_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
+            f"{web_txt}{old_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}"
+            + "".join(f" / {n}" for n in st.get("notes") or []))
 
 
 AUTO_FAIL_STATES = ("실패", "불명", "중복 의심", "보류")
@@ -320,6 +321,7 @@ class Notifier:
         self._gen = 0                     # 전송 스레드 세대 (무응답 스레드를 버리면 +1, 늦게 온 결과는 무시)
         self._busy: dict | None = None    # 지금 전송 중인 일 {job, since(monotonic), gen}
         self._lock = threading.Lock()
+        self.notes: dict[str, list[str]] = {}   # 날짜(iso) → 일일 요약에 붙일 한 줄 (머리글 변경 등, 같은 글은 한 번)
         if con is not None:
             require_tables(con)   # 마이그레이션은 시작 때 schema.migrate
 
@@ -713,6 +715,12 @@ class Notifier:
         self.con.execute("INSERT OR REPLACE INTO notify_daily(day, summary_at) VALUES(?,?)",
                          (day, now.isoformat(timespec="seconds")))
 
+    def summary_note(self, text: str) -> None:
+        """오늘 일일 요약 끝에 붙일 한 줄 (같은 글은 하루 한 번). 메모리만 — 재시작하면 watcher가 다시 넣음."""
+        notes = self.notes.setdefault(self.now().date().isoformat(), [])
+        if text not in notes:
+            notes.append(text)
+
     def summary(self, day: date | None = None) -> str:
         day = day or self.now().date()
         return summary_text(day, self.stats(day))
@@ -761,6 +769,7 @@ class Notifier:
                     logger.warning("인쇄 대기(노랑) 세기 실패: {}", e)
         st["ai_calls"], st["ai_cost"] = ai_usage(self.ai_log, day)
         st["warnings"], st["errors"] = log_counts(self.log_dir, day)
+        st["notes"] = list(self.notes.get(iso, []))
         return st
 
     # ------------------------------------------------------------ 4. 오류
@@ -843,6 +852,14 @@ def notify(msg: str) -> None:
     """경고성 알림 (직전 달 탭 감시·당월 탭 갱신 필요 등) — 문자는 보내지 않고 기록만."""
     sent.append(msg)
     logger.debug("알림(문자 대상 아님): {}", msg)
+
+
+def summary_note(text: str) -> None:
+    """일일 요약에 한 줄 (예: "머리글 변경됨: K열 '거래명세표 출력'") — 문자 따로 없음. setup() 전엔 기록만."""
+    if _inst is not None:
+        _inst.summary_note(text)
+    else:
+        logger.debug("요약 메모(설정 전): {}", text)
 
 
 def error(msg: str, plain: bool = False) -> None:
