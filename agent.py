@@ -206,7 +206,7 @@ def _run_loop(args: argparse.Namespace) -> None:
         # 명세표발행대기 표시·명세표발행완료(AI) 마감, 주기마다 outbox 파일 묶음 (dry-run이면 파일 안 만듦 → agent.py issue --dry-run)
         due = not args.dry_run and (last_bundle is None or started - last_bundle >= bundle_every)
         iss.run_once(w.snapshots, bundle=due)
-        if due:
+        if due and not getattr(iss, "lock_skipped", False):   # CLI가 경리나라를 쓰느라 건너뛴 묶기는 다음 바퀴에 다시
             last_bundle = started
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
         notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약
@@ -315,7 +315,18 @@ def cmd_import(args: argparse.Namespace) -> None:
         # 월말 대조 전: 우리가 올린 명세표를 번호로 경리나라에서 다시 읽어 지금 거래일·합계를 기록 (화면 없으면 건너뜀, 실패해도 계속)
         try:
             from gyeongri import cli as gcli
-            gcli.cmd_sync()
+            from gyeongri import lock
+            from gyeongri.web import headless_session
+            lk = None if headless_session() else lock.cli_acquire("cli import sync",
+                                                                  out=lambda m: print(m, flush=True))
+            if lk is None and not headless_session():
+                print("번호 확인 건너뜀: 경리나라 잠금 못 잡음")
+            else:
+                try:
+                    gcli.cmd_sync()
+                finally:
+                    if lk is not None:
+                        lk.release()
         except Exception as e:  # noqa: BLE001
             print(f"번호 확인 건너뜀: {type(e).__name__}: {e}")
     feedback.main(files[0], files[1], settings.DB_PATH)
@@ -735,7 +746,44 @@ def main() -> None:
     sub.add_parser("calibrate", help="화면 좌표/비전 보정").set_defaults(func=cmd_calibrate)
     args = parser.parse_args()
     _migrate_at_start()
-    args.func(args)
+    run_with_gyeongri_lock(args)
+
+
+# 경리나라(크롬) 화면을 쓰는 CLI 명령 — data/gyeongri.lock 을 잡고 실행 (에이전트와 동시 사용 방지)
+GY_LOCK_CMDS = {"check", "upload", "find", "color", "manager", "status", "login-test", "sync", "print", "print-test",
+                "print-pending"}
+
+
+def gyeongri_lock_owner(args: argparse.Namespace) -> str | None:
+    """이 명령이 경리나라를 쓰면 잠금 owner 이름('cli gyeongri upload'), 아니면 None."""
+    if args.command == "gyeongri" and getattr(args, "gyeongri_cmd", None) in GY_LOCK_CMDS:
+        return f"cli gyeongri {args.gyeongri_cmd}"
+    if args.command == "outbox" and getattr(args, "action", None) == "archive" and getattr(args, "files", None):
+        return "cli outbox archive"
+    return None
+
+
+def run_with_gyeongri_lock(args: argparse.Namespace, acquire=None) -> None:
+    """경리나라를 쓰는 명령이면 잠금을 잡고(에이전트가 쓰는 중이면 최대 3분 기다림, 못 잡으면 종료 코드 4) 실행.
+    화면 없는 세션(SSH)은 명령이 스스로 거절·desktop_run 안내를 하므로 잠그지 않음 (desktop_run 이 띄운 쪽이 잠금)."""
+    import sys
+
+    owner = gyeongri_lock_owner(args)
+    if owner is None:
+        args.func(args)
+        return
+    from gyeongri.web import headless_session
+    if headless_session():
+        args.func(args)
+        return
+    from gyeongri import lock
+    lk = (acquire or (lambda o: lock.cli_acquire(o, out=lambda m: print(m, flush=True))))(owner)
+    if lk is None:
+        sys.exit(4)
+    try:
+        args.func(args)
+    finally:
+        lk.release()
 
 
 def _migrate_at_start() -> None:

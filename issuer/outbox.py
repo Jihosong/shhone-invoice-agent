@@ -76,6 +76,8 @@ class Issuer:
         self._mode_logged = False
         self.web_uploader_factory = None   # 테스트용 (None = 브라우저)
         self._uploads = None               # 바퀴 동안 같이 쓰는 업로더 (web_mode.RoundUploads)
+        self.lock_skipped = False          # 이번 바퀴 경리나라 잠금(CLI 사용 중) 때문에 발행 건너뜀
+        self._lock_busy_logged = None
         self.web_headless = None           # 테스트용 (None = 실제 세션 판정)
         self.color_retry_web = None        # 테스트용 (None = GyeongriWeb) — 인쇄 뒤 색 재시도
         self._handoff_swept = False        # 시작 1회: outbox에 남은 실패 파일 → 드롭박스 인계
@@ -172,7 +174,31 @@ class Issuer:
             only = self.ready_now(snapshots) or None   # bundle_now 시트: 유예 지난 묶음이 있으면 주기를 기다리지 않음
             bundle = only is not None
         web = self.mode == "web" and not self.dry_run
-        if web:   # 이번 바퀴 outbox 파일들(새 파일 + 재시도)은 경리나라 탭 하나로 — 바퀴 끝에 닫음
+        self.lock_skipped = False
+        gy_lock = None
+        if web:   # 경리나라 사용 잠금 — CLI(gyeongri upload/print/… · outbox archive)가 쥐고 있으면 이 바퀴 발행은 다음 바퀴에
+            from gyeongri.lock import GyeongriLock, describe
+            gy_lock = GyeongriLock("agent")
+            if not gy_lock.try_acquire():
+                who = describe(gy_lock.holder())
+                if self._lock_busy_logged != who:
+                    logger.info("issuer web 모드: 경리나라 사용 중({}) — 이번 바퀴 발행 건너뜀, 다음 바퀴에", who)
+                self._lock_busy_logged = who
+                self.lock_skipped = True
+                self.handoff_tick()
+                return None
+            if self._lock_busy_logged:
+                logger.info("issuer web 모드: 경리나라 잠금 풀림 — 발행 다시")
+            self._lock_busy_logged = None
+        try:
+            return self._web_round(snapshots, bundle, out_dir, only, web)
+        finally:
+            if gy_lock is not None:
+                gy_lock.release()
+
+    def _web_round(self, snapshots, bundle, out_dir, only, web) -> Path | None:
+        """파일 묶기 + (web) 업로드·재시도·색 재시도. 이번 바퀴 outbox 파일들(새 파일 + 재시도)은 경리나라 탭 하나로."""
+        if web:
             from issuer import web_mode
             color = self.icfg.get("web_color") or "노랑"
             self._uploads = web_mode.RoundUploads(

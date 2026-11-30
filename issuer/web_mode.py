@@ -248,7 +248,12 @@ def count_print_waiting(cfg: dict, days: int | None = None) -> int | None:
     if headless_session():
         return None
     days = int(days or (cfg.get("issue") or {}).get("print_wait_days", 31))
+    from gyeongri.lock import GyeongriLock
     from gyeongri.web import STEP_SEC
+    lk = GyeongriLock("agent")
+    if not lk.try_acquire():   # CLI가 경리나라 사용 중 — 요약엔 '모름'
+        logger.info("인쇄 대기(노랑) 세기 건너뜀 — 경리나라 사용 중")
+        return None
     web = GyeongriWeb()
     try:
         with web.limit(STEP_SEC):   # 일일 요약용 — 90초 넘으면 None (StepTimeout은 아래 except)
@@ -268,6 +273,7 @@ def count_print_waiting(cfg: dict, days: int | None = None) -> int | None:
         return None
     finally:
         web.detach()
+        lk.release()
 
 
 # ---------------------------------------------------------------- 인쇄 뒤 색 재시도

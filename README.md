@@ -128,6 +128,12 @@ NUC가 켜지고 ss243으로 로그인되면 VS Code 없이 `agent.py run`이 �
 - **이중 실행 방지**: `agent.py run`은 시작할 때 `data\agent.lock`에 PID를 쓴다. 살아 있는 PID가 쥐고 있으면
   `이미 실행 중(PID n)` + 종료 코드 2. 죽은 PID의 잠금은 덮어씀(PID가 재사용돼도 프로세스 생성 시각으로 구분). 정상 종료·Ctrl+C면 지움.
   `agent.py issue`(수동 발행)도 같은 잠금을 쓴다 — 에이전트가 돌고 있으면 `에이전트 실행 중 — 발행은 에이전트가 처리합니다` + 종료 코드 2.
+- **경리나라 사용 잠금** (`data\gyeongri.lock`, `gyeongri/lock.py`): 에이전트 발행 바퀴(web 모드 파일 묶기·업로드·재시도·색 재시도,
+  일일 요약 인쇄 대기 세기)와 경리나라를 쓰는 CLI(`gyeongri check/upload/find/color/manager/status/login-test/sync/print/
+  print-test/print-pending`, `outbox archive`, `import` 전 번호 확인 — `desktop_run` 경유는 데스크톱 쪽에서 잡음)가 동시에 크롬을
+  못 만지게 한다. 파일엔 PID·생성 시각·누가(owner)·언제. 쥔 프로세스가 죽었으면 덮어씀. CLI는 잠겨 있으면
+  `에이전트가 경리나라 작업 중 — 10초 뒤 다시`를 찍으며 최대 3분 기다린 뒤 포기(종료 코드 4). 에이전트는 CLI가 쥐고 있으면
+  그 바퀴 발행을 건너뛰고(로그 한 번, 묶기 주기도 안 셈) 다음 바퀴에.
 - **중지**: `agent_ctl stop` → `data\agent.stop` 생성 → 루프가 0.5초 안에 알아채고 정상 종료(다른 콘솔의 프로세스에는
   CTRL_BREAK를 보낼 수 없어서 파일로 신호) → 5초 안에 안 끝나면 `schtasks /End` + 강제 종료(`taskkill /F`).
   `schtasks /End`는 항상 같이 불러서 다시 뜨지 않게 함.
