@@ -371,3 +371,71 @@ def test_pre_save_failure_classifier():
     assert not web_mode.pre_save_failure({"status": "불명", "step": "timeout"})
     for step in ("save", "verify", "compare", "duplicate", "exception", "read_file"):
         assert not web_mode.pre_save_failure({"status": "실패", "step": step})
+
+
+# ---------------------------------------------------------------- 한 바퀴의 파일 여러 개 → 탭 하나
+class SeqUploader(FakeUploader):
+    """upload 마다 statuses 에서 (status, step) 하나씩. close 횟수를 셈."""
+    made = 0
+
+    def __init__(self, statuses):
+        super().__init__()
+        SeqUploader.made += 1
+        self.seq, self.n_close = statuses, 0
+
+    def upload(self, path, known_nos=()):
+        self.status, self.step = self.seq.pop(0)
+        return super().upload(path, known_nos)
+
+    def close(self):
+        self.n_close += 1
+        self.closed = True
+
+
+@pytest.mark.parametrize("second, opened", [(("실패", "compare"), 1), (("실패", "exception"), 2)],
+                         ids=["대조 실패 — 같은 탭 계속", "예외 — 다음 파일은 새 탭"])
+def test_round_files_share_one_tab(tmp_path, second, opened):
+    """1바퀴: 파일1 등록 전 실패(재시도 대기). 2바퀴: 새 파일2 + 재시도 파일1 → 업로더(탭) 하나로 순서대로,
+    파일2 가 실패해도 파일1 은 계속, 바퀴 끝에 한 번 닫음."""
+    SeqUploader.made = 0
+    rig = WebRig(ti.C_ROWS, tmp_path).quoted().finish([2])
+    ups = []
+    rig.iss.web_uploader_factory = lambda: ups.append(SeqUploader(seqs.pop(0))) or ups[-1]
+    seqs = [[("실패", "login")]]
+    p1 = rig.cycle(bundle=True, out=tmp_path)
+    assert auto(rig, p1.name)[0] == web_mode.RETRY_STATUS
+    rig.finish([3])
+    _age(rig, p1.name, 6)
+    seqs = [[second, ("성공", "save")], [("성공", "save")]]
+    p2 = rig.cycle(bundle=True, out=tmp_path)
+    assert p2 is not None and p2.name != p1.name
+    assert FakeUploader.calls == [p1.name, p2.name, p1.name]
+    assert SeqUploader.made == 1 + opened
+    assert all(u.n_close == 1 for u in ups)                     # 업로더마다 정확히 한 번 닫음
+    assert auto(rig, p1.name)[0] == "성공" and auto(rig, p2.name)[0] == "실패"
+
+
+def test_browser_uploader_reuses_web_until_close(monkeypatch, tmp_path):
+    """같은 BrowserUploader 로 두 파일 → GyeongriWeb 하나(open 재사용), close 에서 detach 한 번."""
+    from gyeongri import web as gweb
+    made = []
+
+    class FakeWeb:
+        def __init__(self):
+            made.append(self)
+            self.files, self.detached = [], 0
+
+        def upload_file(self, path, known_nos=()):
+            self.files.append(path)
+            return {"status": "성공"}
+
+        def detach(self):
+            self.detached += 1
+
+    monkeypatch.setattr(gweb, "GyeongriWeb", FakeWeb)
+    up = web_mode.BrowserUploader()
+    up.upload(tmp_path / "a.xls")
+    up.upload(tmp_path / "b.xls")
+    assert len(made) == 1 and len(made[0].files) == 2 and made[0].detached == 0
+    up.close()
+    assert made[0].detached == 1 and up.web is None

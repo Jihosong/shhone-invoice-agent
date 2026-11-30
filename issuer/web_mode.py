@@ -130,8 +130,10 @@ class BrowserUploader:
         self.cfg_all = cfg or {}  # sheets.yaml 전체 (인쇄 뒤 시트 쓰기·print_color)
 
     def upload(self, path: Path, known_nos=()) -> dict:
+        """같은 바퀴의 다음 파일이면 이미 붙은 GyeongriWeb·탭을 그대로 씀 (open() 이 '이미 열림(재사용)')."""
         from gyeongri.web import GyeongriWeb
-        self.web = GyeongriWeb()
+        if self.web is None:
+            self.web = GyeongriWeb()
         try:
             return self.web.upload_file(path, known_nos=known_nos)
         except Exception as e:  # noqa: BLE001
@@ -195,6 +197,46 @@ class BrowserUploader:
         if self.web is not None:
             self.web.detach()
             self.web = None
+
+
+# 탭 상태를 알 수 없는 실패 — 같은 바퀴 다음 파일은 새 탭에서 (그 밖의 실패는 같은 탭 계속)
+RESET_STEPS = frozenset({"exception", "timeout", "crash", "open"})
+
+
+class RoundUploads:
+    """발행기 한 바퀴의 outbox 파일들(새 파일 + 재시도 대기)이 업로더(경리나라 탭) 하나를 같이 쓴다:
+    첫 파일에서 열고, 순서대로 업로드·인쇄, 바퀴 끝 close() 에서 닫는다. 중간 파일이 실패해도 다음 파일은 계속
+    (실패 처리는 파일별). 탭 상태를 모르는 실패(예외·시간 초과·크래시)면 그 업로더만 닫고 다음 파일은 새로."""
+
+    def __init__(self, factory: Callable[[], object]):
+        self.factory = factory
+        self.up = None
+        self.files = 0
+        self.opened = 0
+
+    def get(self):
+        if self.up is None:
+            self.up = self.factory()
+            self.opened += 1
+        self.files += 1
+        return self.up
+
+    def after(self, res: dict | None) -> None:
+        if res is None or (res.get("status") != "성공" and (res.get("step") in RESET_STEPS or res.get("crash"))):
+            self.close()
+
+    def close(self) -> None:
+        if self.up is not None:
+            try:
+                self.up.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.up = None
+
+    def finish(self) -> None:
+        self.close()
+        if self.files > 1:
+            logger.info("issuer web 모드: 이번 바퀴 파일 {}개를 경리나라 탭 {}번 열어 처리", self.files, self.opened)
 
 
 def count_print_waiting(cfg: dict, days: int | None = None) -> int | None:
@@ -312,9 +354,10 @@ def _tag_basis(issuer, snapshots: dict, cands, tag: str) -> None:
 def handle_new_file(issuer, path: Path, cands, snapshots: dict,
                     uploader_factory: Callable[[], object] | None = None,
                     headless: Callable[[], bool] | None = None, retry: bool = False,
-                    now: datetime | None = None) -> str:
+                    now: datetime | None = None, uploads: RoundUploads | None = None) -> str:
     """bundle 이 만든 파일 하나를 자동 업로드하고 결과대로 기록. → 결과 상태 (성공·실패·불명·중복 의심·보류·재시도 대기).
-    retry=True 는 retry_pending_uploads 의 두 번째 시도 — 또 실패하면 재시도 없이 실패 문자."""
+    retry=True 는 retry_pending_uploads 의 두 번째 시도 — 또 실패하면 재시도 없이 실패 문자.
+    uploads(RoundUploads)를 주면 그 바퀴의 업로더(탭)를 같이 쓰고 닫지 않음 (바퀴 끝에 발행기가 닫음)."""
     from gyeongri import record
     from gyeongri.web import headless_session
     con: sqlite3.Connection = issuer.con
@@ -329,7 +372,9 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
         give_up(issuer, name, "화면 없음(보류)", hold_message(name))
         return "보류"
     color = (issuer.icfg.get("web_color") or "노랑")
-    up = (uploader_factory or (lambda: BrowserUploader(color, con=con, cfg=issuer.cfg)))()
+    factory = uploader_factory or (lambda: BrowserUploader(color, con=con, cfg=issuer.cfg))
+    up = uploads.get() if uploads is not None else factory()
+    res = None
     try:
         logger.info("issuer web 모드: {} 자동 업로드 시작 (명세표 {}장)", name, len(cands))
         import hangwatch
@@ -383,10 +428,13 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
                        label, res.get("note", ""), res.get("screenshot", ""))
         return status or "실패"
     finally:
-        try:
-            up.close()
-        except Exception:  # noqa: BLE001
-            pass
+        if uploads is not None:
+            uploads.after(res)
+        else:
+            try:
+                up.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _rebuild_cands(issuer, name: str, snapshots: dict):
@@ -420,7 +468,7 @@ def _rebuild_cands(issuer, name: str, snapshots: dict):
 
 
 def retry_pending_uploads(issuer, snapshots: dict, uploader_factory=None, headless=None,
-                          now: datetime | None = None) -> list[str]:
+                          now: datetime | None = None, uploads: RoundUploads | None = None) -> list[str]:
     """'재시도 대기' 파일 중 실패 뒤 upload_retry_min 분이 지난 것을 한 번 더 업로드 (발행기 바퀴마다). DB에 남으므로
     에이전트를 다시 켜도 이어서 함. 그사이 사람이 손댔으면(행 상태·작성자·삭제·파일 이동) 재시도 취소(문자 없음).
     → 처리한 파일 이름들."""
@@ -453,7 +501,7 @@ def retry_pending_uploads(issuer, snapshots: dict, uploader_factory=None, headle
             continue
         logger.info("issuer web 모드: {} 자동 재시도 (1차 실패: {})", name, label)
         try:
-            handle_new_file(issuer, p, cands, snapshots, uploader_factory, headless, retry=True)
+            handle_new_file(issuer, p, cands, snapshots, uploader_factory, headless, retry=True, uploads=uploads)
         except Exception:
             logger.exception("issuer web 모드: {} 재시도 중 예외 — 직접 업로드 필요", name)
             record.set_auto_status(con, name, "실패", "예외")

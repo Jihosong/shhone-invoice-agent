@@ -75,6 +75,7 @@ class Issuer:
         self.mode = web_mode.mode(cfg)
         self._mode_logged = False
         self.web_uploader_factory = None   # 테스트용 (None = 브라우저)
+        self._uploads = None               # 바퀴 동안 같이 쓰는 업로더 (web_mode.RoundUploads)
         self.web_headless = None           # 테스트용 (None = 실제 세션 판정)
         self.color_retry_web = None        # 테스트용 (None = GyeongriWeb) — 인쇄 뒤 색 재시도
         self._handoff_swept = False        # 시작 1회: outbox에 남은 실패 파일 → 드롭박스 인계
@@ -170,14 +171,26 @@ class Issuer:
         if not bundle and only is None and not self.dry_run:
             only = self.ready_now(snapshots) or None   # bundle_now 시트: 유예 지난 묶음이 있으면 주기를 기다리지 않음
             bundle = only is not None
-        path = self.bundle(snapshots, out_dir, only) if bundle else None
-        if self.mode == "web" and not self.dry_run:
+        web = self.mode == "web" and not self.dry_run
+        if web:   # 이번 바퀴 outbox 파일들(새 파일 + 재시도)은 경리나라 탭 하나로 — 바퀴 끝에 닫음
             from issuer import web_mode
-            self.handoff_tick()
-            try:   # 등록 전 단계에서 실패해 '재시도 대기'인 파일 — 5분 지나면 한 번 더
-                web_mode.retry_pending_uploads(self, snapshots, self.web_uploader_factory, self.web_headless)
-            except Exception:
-                logger.exception("자동 업로드 재시도 실패")
+            color = self.icfg.get("web_color") or "노랑"
+            self._uploads = web_mode.RoundUploads(
+                self.web_uploader_factory or (lambda: web_mode.BrowserUploader(color, con=self.con, cfg=self.cfg)))
+        try:
+            path = self.bundle(snapshots, out_dir, only) if bundle else None
+            if web:
+                self.handoff_tick()
+                try:   # 등록 전 단계에서 실패해 '재시도 대기'인 파일 — 5분 지나면 한 번 더
+                    web_mode.retry_pending_uploads(self, snapshots, self.web_uploader_factory, self.web_headless,
+                                                   uploads=self._uploads)
+                except Exception:
+                    logger.exception("자동 업로드 재시도 실패")
+        finally:
+            if web:
+                self._uploads.finish()
+                self._uploads = None
+        if web:
             try:   # 인쇄는 됐는데 색(초록)이 안 바뀐 명세표 — 간격마다 다시 (대상 없으면 브라우저 안 엶)
                 web_mode.retry_print_colors(self, self.color_retry_web, self.web_headless)
             except Exception:
@@ -506,7 +519,8 @@ class Issuer:
         if self.mode == "web" and not self.dry_run:
             from issuer import web_mode
             try:
-                web_mode.handle_new_file(self, path, cands, snapshots, self.web_uploader_factory, self.web_headless)
+                web_mode.handle_new_file(self, path, cands, snapshots, self.web_uploader_factory, self.web_headless,
+                                         uploads=self._uploads)
             except Exception:
                 logger.exception("issuer web 모드: {} 처리 중 예외 — 파일은 outbox에 그대로, 직접 업로드 필요", name)
                 web_mode.give_up(self, name, "예외", web_mode.failure_message("예외", name))
