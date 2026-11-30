@@ -12,6 +12,12 @@ lines에 source='sheet', row_id=시트 행 id로 넣는다. 다음 견적부터 
   - 날짜(명세표 일자)로부터 UNMATCHED_DAYS(90일)가 지나도 공식 줄이 안 온 sheet 줄은 lines.unmatched에 표시만
     ('미대조' — 경리나라에서 지워졌거나 금액·구경이 달라짐). 지우지 않고 견적에도 계속 쓴다. import 요약에 건수.
   - 백테스트는 공식 줄만 본다 (load_job_lines(official_only=True)) — 시트에서 온 답이 섞이지 않게.
+  - 미등록 거래처(보류-미등록) 행에 사람이 단가를 고치거나 '확인'하면 사업자번호 없이 거래처 표기(정규화)로
+    저장한다 (lines.unreg = 그 표기, reg_no NULL, 비고 '시트 확정(미등록 거래처)'). 연결 전에는 일반 색인(동일품·
+    유사품·같은 거래처)에 안 들어가고 AI 프롬프트 '유사 사례(미등록 거래처)'에만 쓴다.
+    link_unreg_lines: 그 표기가 등록되면(clients add·거래처 목록/월간 import·별칭) 정규화 이름 전체 일치 또는
+    별칭 일치(ClientMaster.resolve_exact)로 정식명·사업자번호를 채우고 unreg를 비운다 — 매 pricer 바퀴·clients add·
+    import 때 실행.
 """
 from __future__ import annotations
 
@@ -24,14 +30,20 @@ LEN_TOL = 0.05  # pricer_job.SAME_LEN_TOL과 같음 (다품목 행 품목 짝짓
 UNMATCHED_DAYS = 90
 
 
+UNREG_NOTE = "시트 확정(미등록 거래처)"
+
+
 def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: str, day: date,
-                    lines: list, note: str = "") -> int:
+                    lines: list, note: str = "", unreg: bool = False) -> int:
     """시트 행 하나의 줄들(issuer.excel_upload.Line)을 lines(source='sheet')로 (품목 순번 seq 1부터).
-    같은 row_id 이전 줄은 교체. 반환 넣은 줄 수."""
+    같은 row_id 이전 줄은 교체. unreg=True: 미등록 거래처 — client(표기)를 lines.unreg에도, reg_no 없음.
+    반환 넣은 줄 수."""
     import feedback
 
     feedback.require_columns(con)   # 마이그레이션·백업은 시작 때만 (런타임 백업 = 멈춤 원인)
     con.execute("DELETE FROM lines WHERE source=? AND row_id=?", (SOURCE, row_id))
+    if unreg:
+        client, reg_no = feedback.norm_text(client) or "", ""
     rows = []
     for seq, ln in enumerate(lines, 1):
         spec = feedback.norm_text(ln.spec) or ""
@@ -41,11 +53,54 @@ def add_sheet_lines(con: sqlite3.Connection, row_id: str, client: str, reg_no: s
         rows.append((day.isoformat(), client, item, spec, float(ln.qty), int(ln.unit_price),
                      int(ln.unit_price) * int(ln.qty), note or None, kind, p["dia"], p["tol_lo"], p["tol_hi"],
                      p["length"], p["pipe_id"], p["pipe_od"], SOURCE, reg_no or None,
-                     feedback.normalize_spec(spec), feedback.category_of(item, kind), row_id, seq))
+                     feedback.normalize_spec(spec), feedback.category_of(item, kind), row_id, seq,
+                     client if unreg else None))
     con.executemany("INSERT INTO lines(date,client,item,spec,qty,unit_price,supply,note,kind,dia,tol_lo,tol_hi,length,"
-                    "pipe_id,pipe_od,source,reg_no,spec_norm,category,row_id,seq)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                    "pipe_id,pipe_od,source,reg_no,spec_norm,category,row_id,seq,unreg)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     return len(rows)
+
+
+def link_unreg_lines(con: sqlite3.Connection, master) -> list[tuple[str, str, str, int]]:
+    """연결 전 미등록 거래처 줄(lines.unreg) → 표기가 등록명(정규화 전체 일치)·별칭과 맞으면 정식명·사업자번호로.
+    반환 [(표기, 정식명, 사업자번호, 연결한 줄 수)]."""
+    try:
+        names = [n for (n,) in con.execute("SELECT DISTINCT unreg FROM lines WHERE unreg IS NOT NULL")]
+    except sqlite3.OperationalError:   # 칸 없는 DB
+        return []
+    out = []
+    today = date.today().isoformat()
+    for name in names:
+        hit = master.resolve_exact(name)
+        if not hit:
+            continue
+        client, reg = hit
+        cur = con.execute("UPDATE lines SET client=?, reg_no=?, unreg=NULL,"
+                          " note=COALESCE(note, '') || ? WHERE unreg=?",
+                          (client, reg, f" → 등록 연결 {today} ({name})", name))
+        out.append((name, client, reg, cur.rowcount))
+    return out
+
+
+def link_unreg_report(con: sqlite3.Connection, alias_path=None, log=None) -> int:
+    """거래처 마스터(DB clients + client_aliases.yaml)로 link_unreg_lines → 연결한 줄 수 (건별 로그)."""
+    if not con.execute("SELECT 1 FROM pragma_table_info('lines') WHERE name='unreg'").fetchone() or             not con.execute("SELECT 1 FROM lines WHERE unreg IS NOT NULL LIMIT 1").fetchone():
+        return 0
+    import watcher
+
+    master = watcher.load_client_master(con, rules=watcher.load_client_rules(alias_path or watcher.ALIASES_YAML))
+    linked = link_unreg_lines(con, master)
+    if log is None:
+        from loguru import logger
+        log = logger.info
+    for name, client, reg, n in linked:
+        log(f"미등록 거래처 학습 줄 연결: {name!r} → {client} {reg} ({n}줄)")
+    return sum(n for *_, n in linked)
+
+
+def count_unreg(con: sqlite3.Connection) -> int:
+    """아직 연결 안 된 미등록 거래처 학습 줄 수."""
+    return con.execute("SELECT COUNT(*) FROM lines WHERE unreg IS NOT NULL").fetchone()[0]
 
 
 def statement_day_by_row(con: sqlite3.Connection) -> dict[str, str]:

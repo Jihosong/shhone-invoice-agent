@@ -400,9 +400,21 @@ def cmd_clients_add(args: argparse.Namespace) -> None:
 
     if not watcher.REG_NO_RE.match(args.reg_no):
         sys.exit(f"사업자번호 형식 아님: {args.reg_no!r} (000-00-00000)")
-    msg, ok = feedback.add_manual_client(_db(), args.name, args.reg_no)
+    con = _db()
+    msg, ok = feedback.add_manual_client(con, args.name, args.reg_no)
     print(msg)
+    if ok:
+        print(clients_add_link_line(con))
     sys.exit(0 if ok else 1)
+
+
+def clients_add_link_line(con) -> str:
+    """clients add 뒤: 미등록 거래처 학습 줄(사업자번호 없음)을 새 등록·별칭에 연결 → 출력 한 줄 (건별은 앞에 출력)."""
+    import sheet_lines
+
+    n = sheet_lines.link_unreg_report(con, log=print)
+    con.commit()
+    return f"미등록 거래처 학습 줄 연결: {n}줄 (남은 미연결 {sheet_lines.count_unreg(con)}줄)"
 
 
 def cmd_clients_trend(args: argparse.Namespace) -> None:

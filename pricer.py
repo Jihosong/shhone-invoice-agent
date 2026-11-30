@@ -102,6 +102,11 @@ def awaiting_human(body: str) -> bool:
     return bool(GAGYEON_RE.match(body) or RECHECK_RE.match(body) or _MISMATCH_RE.match(body))
 
 
+def _strip_human_head(text: str) -> str:
+    """산출근거 앞 '사람 수정 …|'·'사람 확인 |' 머리 제거 (다시 사람 표시를 붙일 때 겹치지 않게)."""
+    return re.sub(r"^(?:사람 (?:수정|확인)[^|]*(?:\| ?|$))+", "", text or "").strip()
+
+
 def _fmt_won(price: str) -> str:
     """'25000' → '25,000', '6000/5000' → '6,000/5,000'."""
     return "/".join(f"{int(p):,}" if p.isdigit() else p for p in re.sub(r"[\s,]", "", price or "").split("/"))
@@ -447,12 +452,14 @@ class Pricer:
     # ------------------------------------------------------------ 임가공 (kind: job)
     def job_index(self):
         """DB lines(kind=job) 색인. 줄 수·마지막 id(import 후)나 client_aliases.yaml material_separate가 바뀌면 다시 만든다."""
-        from cases import LineIndex, load_job_lines, material_separate_regs
+        from cases import LineIndex, _has_unreg, load_job_lines, load_unreg_lines, material_separate_regs
 
         mat = material_separate_regs()
-        key = (*self.con.execute("SELECT COUNT(*), MAX(id) FROM lines WHERE kind='job'").fetchone(), mat)
+        n_unreg = "SUM(unreg IS NOT NULL)" if _has_unreg(self.con) else "0"   # 연결되면 줄 수가 같아도 다시 만듦
+        key = (*self.con.execute(f"SELECT COUNT(*), MAX(id), {n_unreg} FROM lines WHERE kind='job'").fetchone(), mat)
         if getattr(self, "_job_index", None) is None or self._job_index[0] != key:
-            self._job_index = (key, LineIndex.build(load_job_lines(self.con, material_separate=mat)))
+            self._job_index = (key, LineIndex.build(load_job_lines(self.con, material_separate=mat),
+                                                    load_unreg_lines(self.con)))
         return self._job_index[1]
 
     def ai(self):
@@ -514,6 +521,12 @@ class Pricer:
         """(에이전트가 적은 단가, 그때 행 지문) 또는 None."""
         self._job_quotes_table()
         return self.con.execute("SELECT price, fp FROM job_quotes WHERE row_id=?", (row_id,)).fetchone()
+
+    def job_agent_price(self, row_id) -> str:
+        """에이전트가 처음 적은 단가 (job_quotes.agent_price, 사람 확정 뒤에도 그대로). 없으면 ''."""
+        self._job_quotes_table()
+        got = self.con.execute("SELECT agent_price FROM job_quotes WHERE row_id=?", (row_id,)).fetchone()
+        return (got[0] or "") if got else ""
 
     def job_quote_put(self, row_id, price, fp, method="", conf="", basis="") -> None:
         """에이전트 견적 기록 (agent_*도 같은 값, human_* 비움)."""
@@ -595,14 +608,18 @@ class Pricer:
         head = f"사람 수정 {hp} (복원: {day} 사람 단가, 사양 같음 — AI 호출 없음)"
         return f"{head} | {tail}" if tail else head
 
-    def learn_sheet_row(self, r: dict, row: list, cols: dict, title: str) -> None:
-        """사람이 확정한 임가공 행 → lines(source='sheet') 즉시 추가 (sheet_lines). 줄을 못 만들면 로그만."""
+    def learn_sheet_row(self, r: dict, row: list, cols: dict, title: str, unreg: bool = False) -> None:
+        """사람이 확정한 임가공 행 → lines(source='sheet') 즉시 추가 (sheet_lines). 줄을 못 만들면 로그만.
+        unreg=True: 보류-미등록 행 — 묶음 거래처 칸 표기로, 사업자번호 없이 (등록되면 link_unreg_lines가 연결)."""
         if self.dry_run:
             return
         from issuer.excel_upload import LineCtx, LineError, block_date, job_lines
         import sheet_lines
 
-        client, reg_no = r.get("client_resolved") or "", r.get("client_reg_no") or ""
+        if unreg:
+            client, reg_no = r.get("client_text") or "", ""
+        else:
+            client, reg_no = r.get("client_resolved") or "", r.get("client_reg_no") or ""
         if not client:
             return
         try:
@@ -612,8 +629,10 @@ class Pricer:
         except LineError as e:
             logger.warning("시트 확정 줄 학습 건너뜀 row_id={} 거래처={}: {}", r["row_id"], client, e)
             return
-        n = sheet_lines.add_sheet_lines(self.con, r["row_id"], client, reg_no, day, lines, note="시트 확정")
-        logger.info("시트 확정 줄 학습 row_id={} 거래처={} {} 줄 {}", r["row_id"], client, day, n)
+        n = sheet_lines.add_sheet_lines(self.con, r["row_id"], client, reg_no, day, lines,
+                                        note=sheet_lines.UNREG_NOTE if unreg else "시트 확정", unreg=unreg)
+        logger.info("시트 확정 줄 학습 row_id={} 거래처={}{} {} 줄 {}", r["row_id"], client,
+                    " (미등록 — 사업자번호 없음)" if unreg else "", day, n)
 
     def quote_job_row(self, inp, index, cutoff, max_conf=None) -> tuple[str, str, str, str, str]:
         """JobInput → (단가 칸, 산출근거, 상태, method, confidence). 사다리 → 미결이면 Claude.
@@ -774,6 +793,13 @@ class Pricer:
 
         cols = dict(scfg["columns"])
         cols.setdefault("pre_size", cols.get("stock_removal"))  # 시트 H 연마량/치대 = 정답지 pre_size
+        if not self.dry_run:
+            # 미등록 거래처 학습 줄: 그 사이 등록(clients add·import)·별칭이 생겼으면 사업자번호에 연결
+            import sheet_lines
+            try:
+                sheet_lines.link_unreg_report(self.con, getattr(self, "alias_path", None))
+            except Exception:
+                logger.exception("미등록 거래처 학습 줄 연결 실패 (견적은 계속)")
         label = snap.get("label", key)
         writer, shared, base = self.writer_for(snap, scfg["columns"], scfg, label)
         counts = Counter()
@@ -819,10 +845,30 @@ class Pricer:
             same_fp = prev is not None and prev[1] == (r.get("fp") or "")
             if unreg:
                 # 보류-미등록: 거래처 없이 가견적 한 번 (내용이 그대로면 다시 안 함 — AI 비용). 상태 칸은 watcher 것 그대로
+                human_price = norm_price_cell(price_cell)
+                if same_fp and body.startswith(UNREG_TAG) and human_price:
+                    # 가견적 뒤 사람이 단가를 고침 / 상태 칸 '확인'·비움 → 미등록 거래처 학습 (상태는 보류-미등록 그대로)
+                    rest = body[len(UNREG_TAG):].lstrip()
+                    edited = human_price != (prev[0] or "")
+                    if edited or (r.get("unreg_ok") and not HUMAN_BASIS_RE.match(rest)):
+                        agent = self.job_agent_price(r["row_id"])
+                        same = human_price == agent
+                        who = "사람 확인" if same else f"사람 수정 {price_cell} (에이전트 {agent or '없음'})"
+                        tail = _strip_human_head(rest)
+                        basis = f"{UNREG_TAG} {who}" + (f" | {tail}" if tail else "")
+                        set_basis(basis)
+                        self.job_quote_human(r["row_id"], human_price, r.get("fp"), "사람확인" if same else "사람수정",
+                                             basis, spec_sig("job", row, cols))
+                        self.learn_sheet_row(r, row, cols, getattr(snap.get("ws"), "title", ""), unreg=True)
+                        counts["미등록학습"] += 1
+                        logger.info("pricer sheet={} row={} 거래처={!r} {} : {} → 미등록 거래처 학습 (사업자번호 없음)",
+                                    label, rownum, r.get("client_text") or cell(row, "client"), ST_UNREG, who)
+                    continue
                 if (same_fp and body.startswith(UNREG_TAG)) or (price_cell and not body):
                     continue  # 이미 가견적함 / 사람이 적은 가격
                 index = index or self.job_index()
                 inp = JobInput.from_sheet_row(row, cols, "", "", date.today())
+                inp.unreg_name = r.get("client_text") or ""   # 같은 표기의 미등록 학습 줄 → AI 참고
                 try:
                     price, basis, method, conf = self.quote_unreg(inp, index, cutoff)
                 except AiUnavailable as e:
@@ -860,9 +906,18 @@ class Pricer:
             if unreg_done:
                 # 보류-미등록 가견적 행의 거래처가 해석됨 (월말 import·clients add·별칭) → 재호출 없이 넘김
                 rest = body[len(UNREG_TAG):].lstrip()
-                if human_price != prev[0]:  # 보류 중에 사람이 단가를 고침 → 그 값으로
+                if HUMAN_BASIS_RE.match(rest) and human_price == prev[0]:
+                    # 보류 중 사람이 정한 단가(미등록 거래처 학습) → 그 단가로 확정, 학습 줄은 사업자번호로 다시 씀
+                    same = rest.startswith("사람 확인")
+                    new_status = ST_QUOTED_OK if same else ST_QUOTED_EDIT
+                    basis = rest
+                    self.job_quote_human(r["row_id"], human_price, r.get("fp"), "사람확인" if same else "사람수정",
+                                         basis, spec_sig("job", row, cols))
+                    learn = True
+                elif human_price != prev[0]:  # 보류 중에 사람이 단가를 고침 → 그 값으로
                     new_status = ST_QUOTED_EDIT
-                    basis = f"사람 수정 {price_cell} (에이전트 {prev[0]}) | {rest}"
+                    agent = self.job_agent_price(r["row_id"]) or prev[0]
+                    basis = f"사람 수정 {price_cell} (에이전트 {agent}) | {_strip_human_head(rest)}"
                     self.job_quote_human(r["row_id"], human_price, r.get("fp"), "사람수정", basis,
                                          spec_sig("job", row, cols))
                     learn = True
@@ -982,6 +1037,8 @@ class Pricer:
         tail = self.flush_own(writer, shared, base, snap)
         if counts["AI건너뜀"]:
             tail = f" AI건너뜀={counts['AI건너뜀']}{tail}"
+        if counts["미등록학습"]:
+            tail = f" 미등록학습={counts['미등록학습']}{tail}"
         logger.info("pricer sheet={} 견적완료={} (사람수정 {} 사람확인 {}) 견적확인필요={} 동명확인가견적={} 미등록가견적={}{}", label,
                     sum(counts[s] for s in QUOTED_STATES), counts[ST_QUOTED_EDIT], counts[ST_QUOTED_OK],
                     counts[ST_CHECK], counts[ST_HCHECK], counts["미등록가견적"], tail)

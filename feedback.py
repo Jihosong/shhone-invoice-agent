@@ -278,8 +278,10 @@ CREATE INDEX IF NOT EXISTS ix_stm_key ON statements(date, reg_no);
 # seq: sheet 줄의 품목 순번 (한 시트 행의 '+' 다품목 → 같은 row_id, seq 1·2·3). export 줄은 NULL
 # unmatched: sheet 줄이 날짜로부터 90일 넘게 공식 줄로 대체되지 않음 → '미대조' 표시한 날 (삭제 안 함, 견적에는 계속 씀)
 # aggregate: 1 = '외 N건' 합계 줄 (is_aggregate_line) — 단가로 안 씀. 칸을 처음 만들 때 기존 줄 소급 표시
+# unreg: 미등록 거래처 시트 학습 줄(사업자번호 없음)의 거래처 표기 — 등록되면 sheet_lines.link_unreg_lines가
+#   reg_no를 채우고 NULL로. 연결 전에는 일반 색인(동일품·유사품)에서 빠지고 AI 프롬프트 '유사 사례(미등록 거래처)'에만
 LINES_EXTRA = {"reg_no": "TEXT", "spec_norm": "TEXT", "category": "TEXT", "row_id": "TEXT", "seq": "INTEGER",
-               "unmatched": "TEXT", "aggregate": "INTEGER"}
+               "unmatched": "TEXT", "aggregate": "INTEGER", "unreg": "TEXT"}
 # source: 'import' = 명세표 목록, 'manual' = agent.py clients add, 'list' = 거래처 목록에만 있음(명세표 없음)
 # ceo_name: 대표자명 (거래처 목록 import) — 시트 '거래처(대표명)'으로 동명 구분
 CLIENTS_EXTRA = {"source": "TEXT", "ceo_name": "TEXT"}
@@ -407,6 +409,11 @@ def main_clients(path, db_path):
     entries = load_client_list(path)
     updated, added, no_ceo = import_client_list(con, entries)
     print("거래처 목록 %d건: 대표자명 갱신=%d 추가(source=list)=%d 대표자명 빈칸=%d" % (len(entries), updated, added, no_ceo))
+    import sheet_lines
+    n_unreg = sheet_lines.link_unreg_report(con)
+    con.commit()
+    if n_unreg:
+        print("미등록 거래처 학습 줄 → 등록 거래처에 연결=%d" % n_unreg)
 
 
 def add_manual_client(con, name, reg_no):
@@ -547,6 +554,9 @@ def main(stm_path, line_path, db_path, master_path=None):
         print("파이프 판매 규칙 재분류: job→pipe=%d pipe→job=%d" % (n_pipe, n_job))
     n_gone = sheet_lines.replace_by_official(con)
     n_new_unmatched = sheet_lines.mark_unmatched(con)
+    n_unreg = sheet_lines.link_unreg_report(con)
+    if n_unreg:
+        print("미등록 거래처 학습 줄 → 등록 거래처에 연결=%d" % n_unreg)
     con.commit()
     print("시트 확정 줄(source=sheet): 공식 줄로 대체되어 삭제=%d 남음=%d 미대조(%d일 넘게 공식 줄 없음)=%d (새로 %d)" % (
         n_gone, con.execute("SELECT COUNT(*) FROM lines WHERE source='sheet'").fetchone()[0],

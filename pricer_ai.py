@@ -46,6 +46,7 @@ DAILY_LIMIT = 300            # 운영(source=ops) 하루 API 호출 상한
 FIRST_DAY_LIMIT = 60         # 운영 첫날 상한 (밀린 확정 행이 한꺼번에 AI로 가는 날)
 SAME_CLIENT_CASES = 8
 OTHER_CLIENT_CASES = 5
+UNREG_CASES = 5   # 유사 사례(미등록 거래처) — 사람이 정한 단가지만 사업자번호 미연결
 # USD / 1M tokens (claude-sonnet-5-5): 입력, 출력, 캐시 쓰기(5분), 캐시 읽기
 PRICE = {"input": 2.00, "output": 10.00, "cache_write": 2.50, "cache_read": 0.10}
 
@@ -142,6 +143,42 @@ def other_client_cases(inp: JobInput, index: LineIndex, cutoff: date, exclude_id
             and c.line.unit_price][:n]
 
 
+def unreg_cases(inp: JobInput, index: LineIndex, cutoff: date, exclude_ids=(), n=UNREG_CASES) -> list[DbLine]:
+    """연결 전 미등록 거래처 학습 줄(index.unreg): 같은 표기(inp.unreg_name, 정규화 일치) 먼저(구경 가까운 순 → 최근 순),
+    그다음 다른 미등록 거래처 중 구경 ±max(1mm, 5%) (구경 가까운 순)."""
+    from watcher import compact_name
+
+    pool = [ln for ln in getattr(index, "unreg", None) or []
+            if ln.date < cutoff and ln.id not in exclude_ids and ln.unit_price]
+    if not pool:
+        return []
+    key = compact_name(inp.unreg_name)[0] if inp.unreg_name else ""
+
+    def near(ln):
+        return (abs(ln.dia - inp.dia) if inp.dia is not None and ln.dia is not None else 1e9, -ln.date.toordinal())
+
+    same = sorted((ln for ln in pool if key and compact_name(ln.client)[0] == key), key=near)
+    other = []
+    if inp.dia is not None:
+        tol = max(1.0, inp.dia * 0.05)
+        other = sorted((ln for ln in pool if ln not in same and ln.dia is not None and abs(ln.dia - inp.dia) <= tol),
+                       key=near)
+    return (same + other)[:n]
+
+
+def unreg_section(cases: list[DbLine], inps, cutoff: date) -> list[str]:
+    """'# 참고: 유사 사례(미등록 거래처)' — 줄이 없으면 빈 목록 (프롬프트 그대로)."""
+    if not cases:
+        return []
+    from watcher import compact_name
+
+    names = {compact_name(x.unreg_name)[0] for x in inps if x.unreg_name}
+    out = [f"\n# 참고: 유사 사례(미등록 거래처) ({len(cases)}건 — 사람이 시트에서 정한 단가, 사업자번호 미연결)"]
+    out += [f"- {'(같은 거래처) ' if compact_name(ln.client)[0] in names else ''}{_fmt_line(ln, cutoff)}"
+            for ln in cases]
+    return out
+
+
 def client_tendency(inp: JobInput, index: LineIndex, cutoff: date, exclude_ids=()) -> str:
     """같은 거래처 재주문 쌍(같은 품목, 연속한 두 해)의 단가 변화 (cutoff 이전) → 한 줄.
     최근 3쌍 평균 인상률 > 5%면 인상형 (inflation.client_trend — 동일품 12~24개월 규칙과 같은 판정)."""
@@ -192,6 +229,7 @@ def build_user_message(inp: JobInput, index: LineIndex, cutoff: date, exclude_id
     other = other_client_cases(inp, index, cutoff, exclude_ids)
     parts.append(f"\n# 참고: 다른 거래처 유사 사례 ({len(other)}건)")
     parts += [f"- {_fmt_line(ln, cutoff)}" for ln in other] or ["- 없음"]
+    parts += unreg_section(unreg_cases(inp, index, cutoff, exclude_ids), [inp], cutoff)
     parts.append(f"\n# 거래처 인상 성향\n- {client_tendency(inp, index, cutoff, exclude_ids)}")
     parts.append("\n부록 B.5 형식의 JSON 하나만 답하라. unit_price는 개당 원 단위 정수(100원 단위), basis는 한 줄.")
     return "\n".join(parts)
@@ -243,6 +281,8 @@ def build_multi_message(inp: JobInput, segs: list[JobInput], quotes: list[Quote]
     other = _merge_cases([other_client_cases(s, index, cutoff, exclude_ids) for s in todo], OTHER_CLIENT_CASES)
     parts.append(f"\n# 참고: 다른 거래처 유사 사례 ({len(other)}건)")
     parts += [f"- {_fmt_line(ln, cutoff)}" for ln in other] or ["- 없음"]
+    parts += unreg_section(_merge_cases([unreg_cases(s, index, cutoff, exclude_ids) for s in todo], UNREG_CASES),
+                           [inp], cutoff)
     parts.append(f"\n# 거래처 인상 성향\n- {client_tendency(inp, index, cutoff, exclude_ids)}")
     nums = ", ".join(str(i + 1) for i in pending)
     parts.append(f'\n견적할 구간: {nums} ({len(pending)}개). JSON 하나 {{"items": [...]}}로 답하라. items는 이 구간들을 '

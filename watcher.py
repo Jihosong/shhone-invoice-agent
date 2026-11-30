@@ -823,6 +823,27 @@ class ClientMaster:
             return self._decide(cands, note, "마스터")
         return Resolution(None, text.strip(), hold=ST_UNREG)
 
+    def resolve_exact(self, text: str) -> tuple[str, str] | None:
+        """정규화 이름 전체가 별칭 또는 마스터 등록명과 일치할 때만 (정식명, 사업자번호). 앞부분 일치·동명 규칙·
+        보류(동명·미등록)·수동처리·번호 없는 등록은 None — 미등록 거래처 학습 줄 자동 연결용 (sheet_lines)."""
+        key, _ = self.norm.key(text or "")
+        if not key or key in self.manual:
+            return None
+        alias = self.alias.get(key)
+        if alias:
+            kind, target = alias
+            if kind == "reg":
+                rec = self.by_reg[target]
+                return rec.name, rec.reg_no
+            if self.homonym.get(self.norm.key(target)[0]):
+                return None
+            res = self._decide(self.by_name[target], "", "별칭")
+        elif key in self.homonym or key not in self.by_key:
+            return None
+        else:
+            res = self._decide(self.by_key[key], "", "마스터")
+        return (res.name, res.reg_no) if res.reg_no and res.hold is None and res.name else None
+
     def resolve(self, text: str) -> tuple[str | None, str]:
         """(거래처명 또는 None, 일치 뒤 남은 글자 = client_note). 보류-동명이면 이름은 돌려줌."""
         res = self.resolve_full(text)
@@ -1593,6 +1614,10 @@ class Watcher:
                                   # 적힌 단가로 견적완료(사람확인) (표시가 꼬여도 지난 견적 복원으로 되돌리지 않음)
                                   "human_ok": (e["db_status"] == ST_CHECK and not e["status"]
                                                and not e["unknown_status"]),
+                                  # 보류-미등록 행에 사람이 '확인'/비움 → pricer가 적힌 단가로 미등록 거래처 학습
+                                  "unreg_ok": (e["db_status"] == ST_UNREG and not e["status"]
+                                               and not e["unknown_status"]),
+                                  "client_text": blk.get("client_text") or "",  # 묶음 거래처 칸 원문
                                   "block_tag": tag})
 
         block: dict | None = None

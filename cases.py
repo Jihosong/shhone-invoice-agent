@@ -93,11 +93,14 @@ def load_job_lines(con: sqlite3.Connection, start: str = "0000-00-00", end: str 
     name_reg = defaultdict(set)
     for name, reg in con.execute("SELECT name, reg_no FROM clients WHERE reg_no IS NOT NULL AND reg_no<>''"):
         name_reg[name].add(reg)
+    # 연결 전 미등록 거래처 학습 줄(lines.unreg)은 일반 색인에서 뺌 — load_unreg_lines (AI 프롬프트 전용)
+    unreg_sql = " AND unreg IS NULL" if _has_unreg(con) else ""
     out = []
     for lid, d, client, item, spec, qty, up, sup, dia, length, lo, hi, reg in con.execute(
             "SELECT id, date, client, item, spec, qty, unit_price, supply, dia, length, tol_lo, tol_hi, reg_no"
             " FROM lines WHERE kind='job' AND COALESCE(aggregate, 0)=0 AND date BETWEEN ? AND ?"
-            + (" AND COALESCE(source, 'export')<>'sheet'" if official_only else "") + " ORDER BY date, id", (start, end)):
+            + (" AND COALESCE(source, 'export')<>'sheet'" if official_only else "") + unreg_sql
+            + " ORDER BY date, id", (start, end)):
         if is_pipe_line(item, spec):
             continue
         cands = stm.get((d, client), [])
@@ -113,18 +116,34 @@ def load_job_lines(con: sqlite3.Connection, start: str = "0000-00-00", end: str 
     return out
 
 
+def _has_unreg(con: sqlite3.Connection) -> bool:
+    return bool(con.execute("SELECT 1 FROM pragma_table_info('lines') WHERE name='unreg'").fetchone())
+
+
+def load_unreg_lines(con: sqlite3.Connection) -> list[DbLine]:
+    """연결 전 미등록 거래처 시트 학습 줄 (sheet_lines — 사업자번호 없음, client = 시트 표기). 날짜·id 순."""
+    if not _has_unreg(con):
+        return []
+    return [DbLine(lid, date.fromisoformat(d), client or "", "", item or "", spec or "", qty, up, sup, dia, length, lo,
+                   hi, "")
+            for lid, d, client, item, spec, qty, up, sup, dia, length, lo, hi in con.execute(
+                "SELECT id, date, client, item, spec, qty, unit_price, supply, dia, length, tol_lo, tol_hi"
+                " FROM lines WHERE unreg IS NOT NULL AND kind='job' ORDER BY date, id")]
+
+
 @dataclass
 class LineIndex:
-    """거래처별 색인 (사업자번호 / 정규화 이름)."""
+    """거래처별 색인 (사업자번호 / 정규화 이름). unreg = 연결 전 미등록 거래처 학습 줄 (색인 밖, AI 참고 전용)."""
     by_reg: dict = field(default_factory=lambda: defaultdict(list))
     by_name: dict = field(default_factory=lambda: defaultdict(list))
     lines: list = field(default_factory=list)
+    unreg: list = field(default_factory=list)
 
     @classmethod
-    def build(cls, lines: list[DbLine]) -> "LineIndex":
+    def build(cls, lines: list[DbLine], unreg: list[DbLine] | None = None) -> "LineIndex":
         from watcher import compact_name
 
-        idx = cls(lines=list(lines))
+        idx = cls(lines=list(lines), unreg=list(unreg or []))
         for ln in lines:
             if ln.reg_no:
                 idx.by_reg[ln.reg_no].append(ln)

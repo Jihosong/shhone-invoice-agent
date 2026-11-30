@@ -95,6 +95,7 @@ class JobInput:
     specials: list = field(default_factory=list)
     chidae: float | None = None   # 치대(연마량) mm, 절댓값
     change_note: str = ""         # 견적완료 후 큰 변경으로 재견적할 때 (watcher requote) — AI 프롬프트에 명시
+    unreg_name: str = ""          # 보류-미등록 가견적: 시트 거래처 표기 — 같은 표기의 미등록 학습 줄을 AI 참고 맨 앞에
 
     @classmethod
     def from_raw(cls, raw: dict, client: str = "", reg_no: str = "", on_date: date | None = None) -> "JobInput":
@@ -657,6 +658,7 @@ def split_items(inp: JobInput) -> list[JobInput]:
     for i, t in enumerate(texts):
         raw = dict(inp.raw, **{field_: t}, **{f: toks[i] for f, toks in per.items()})
         one = JobInput.from_raw(raw, inp.client, inp.reg_no, inp.on_date)
+        one.unreg_name = inp.unreg_name
         if i < len(qtys) and qtys[i]:   # 품목 제 수량 우선 (D에서 나눈 행이면 parse_row가 E 수량을 먼저 읽음)
             one.qty = qtys[i]
         out.append(one)
