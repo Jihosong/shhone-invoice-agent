@@ -4,7 +4,7 @@ config/sheets.yaml 설정에 따라 시트별 활성 월 탭을 폴링한다.
 - 행 지문(hash_columns)으로 변경을 감지해 SQLite rows 테이블에 기록
 - 비어 있는 row_id 칸에 ID 부여
 - 상태 열(입력중/확정/제외-월말일괄 …) 갱신
-- 발행 트리거 칸(시트 설정 issue_trigger — 임가공 work_start=I 작업시작, 호닝파이프 work_end=G 절단 완료).
+- 발행 트리거 칸(시트 설정 issue_trigger — 임가공 inspection=K 검수완료 후 거래명세표 출력, 호닝파이프 work_end=G 절단 완료).
   기존건 규칙: 처음 발견했을 때 이미 트리거 칸(또는 작업완료·출고완료)이 TRUE인 행은 '기존건-확인필요'로
   고정(견적·발행 대상 아님). 알고 있던 행의 트리거 칸이 FALSE→TRUE로 바뀐 순간만
   work_end_flipped_at에 기록 → 발행 대상은 이 값이 있는 행뿐. (DB 열 이름 work_end_*는 옛 이름 그대로 —
@@ -30,7 +30,7 @@ config/sheets.yaml 설정에 따라 시트별 활성 월 탭을 폴링한다.
   (사전단가 → AI 최대 mid, 산출근거 '[가견적-미등록 거래처] …', 상태는 보류-미등록 그대로·발행 차단).
   거래처가 나중에 해석되면 재호출 없이 사전단가 → 견적완료, AI → 견적확인필요(가견적 유지).
   로그: 거래처 판정(동명확인·수동처리·미등록 등)·작성자 섞임은 그 묶음의 판정이 바뀔 때만 찍음(매 폴링 반복 안 함).
-  '트리거 칸(임가공 작업시작·파이프 작업완료) 체크 → 발행 후보'는 묶음이 발행 조건(작성자 없음·기존건/보류/제외 아님·전 행 체크)을 만족할 때만.
+  '트리거 칸(임가공 검수완료(K)·파이프 작업완료) 체크 → 발행 후보'는 묶음이 발행 조건(작성자 없음·기존건/보류/제외 아님·전 행 체크)을 만족할 때만.
   첫 묶음보다 위의 날짜 없는 행은 건너뜀. block_id = 묶음 첫 행의 row_id.
   확정 판정도 묶음 단위: 묶음 last_change = 묶음 안 품목 행 last_change 중 최신.
   확정 대기(common.quote_settle_sec, 옛 설정 quote_settle_min)가 안 지났으면 묶음 전체 '입력중', 지났으면 묶음 전체 함께 '확정'.
@@ -147,7 +147,24 @@ EXTRA_COLUMNS = {"work_end_state": "TEXT", "shipped_state": "TEXT", "work_end_fl
                  # 1 = DB에 새로 부여했지만 시트 행ID 칸에 아직 못 씀 (쓰기 실패·보류). 다음 바퀴에 같은 내용(지문)의
                  # ID 없는 행이 있으면 그 ID를 다시 씀 → 같은 행이 새 행으로 안 보임. 끝내 안 나타나면 '삭제됨' 대신 DB에서 지움.
                  "id_unwritten": "INTEGER"}
-TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료"}
+TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료", "inspection": "검수완료(K)"}
+# 상태 칸 끝 에이전트 안내 '[…]' — '견적확인필요 [검수완료 — 단가 확인 필요]'. 판정은 앞부분(상태)으로, 안내는 매 바퀴 다시 정함.
+STATUS_NOTE_RE = re.compile(r"^(.*?\S)\s*\[([^\[\]]*)\]\s*$")
+INSPECTION_NOTE = "검수완료 — 단가 확인 필요"
+
+
+def split_status(text: str, known: set[str] | frozenset = frozenset()) -> tuple[str, str]:
+    """상태 칸 → (상태, 안내). '견적확인필요 [검수완료 — 단가 확인 필요]' → ('견적확인필요', '검수완료 — 단가 확인 필요').
+    known을 주면 앞부분이 아는 상태일 때만 나눔 (사람이 쓴 모르는 글자는 그대로)."""
+    text = (text or "").strip()
+    m = STATUS_NOTE_RE.match(text)
+    if not m or (known and m.group(1).strip() not in known):
+        return text, ""
+    return m.group(1).strip(), m.group(2).strip()
+
+
+def status_cell(status: str, note: str = "") -> str:
+    return f"{status} [{note}]" if status and note else status
 
 # ---------------------------------------------------------------- 견적완료 이후 변경 (임가공)
 # 어느 칸이 바뀌었는지 알려고 행마다 이 칸들의 마지막 값을 rows.watch_vals(JSON)에 둔다.
@@ -1146,8 +1163,9 @@ class Watcher:
         # 칸별 지난 값(rows.watch_vals) — 임가공은 D·E·F·H·Q, 호닝파이프는 품목 칸 (발행 후 변경 설명용)
         diff_fields = watch_fields or [c for c in item_hash_cols if c in cols]
         price_fields = [f for f in PRICE_FIELDS if f in watch_fields] if watch_fields else diff_fields
-        trig_name = scfg.get("issue_trigger") or "work_end"  # 발행 트리거 칸 (임가공 work_start, 파이프 work_end)
+        trig_name = scfg.get("issue_trigger") or "work_end"  # 발행 트리거 칸 (임가공 inspection, 파이프 work_end)
         trig_label = TRIGGER_LABELS.get(trig_name, trig_name)
+        legacy_cols = scfg.get("legacy_columns") or [trig_name, "work_end", "shipped"]
         pq_rules = dict(CHIDAE_DEFAULTS)
         if watch_fields:  # pricing 절은 매 바퀴 다시 읽음 (고치면 재시작 없이 반영 — pricer_job과 같음)
             try:
@@ -1358,6 +1376,16 @@ class Watcher:
                     caution = f" [주의: 파일 {filed[0]}에 담긴 뒤 작성자 변경 → 경리나라 중복 발행 확인]"
                     for e in entries:
                         e["new_status"] = ST_HUMAN_CHECK
+            # 검수완료(K) 묶음인데 단가가 안 끝난 줄 (임가공 inspection_check): 발행은 안 됨 → 그 줄 상태 끝에 안내 + 확인 문자(즉시)
+            for e in entries:
+                e["new_note"] = ""
+            need = self.inspection_pending(scfg, blk, entries, human, filed, quote)
+            for e in need:
+                e["new_note"] = INSPECTION_NOTE
+            self._log_on_change((key, blk["id"], "inspection"), "WARNING" if need else None,
+                                "{} client={} 검수완료(K) 체크됐지만 단가 확인 필요 {}줄 ({}) → 발행 보류, 상태 끝에 '[{}]'",
+                                where, entries[0]["client_log"], len(need),
+                                ", ".join(f"{e['rownum']}행 {e['new_status']}" for e in need), INSPECTION_NOTE)
             file_mark = ""
             if filed:
                 file_mark = f" [→ {filed[0]}" + (" 뺌(수정됨)]" if filed[1] else "]")
@@ -1435,8 +1463,9 @@ class Watcher:
                     counts["제외"] += 1
                 else:
                     counts[new_status] += 1
-                if new_status != e["status_raw"]:  # '확인'/'ok'는 비운 것으로 판정했어도 칸에는 남아 있음
-                    writer.add(rownum, "status", new_status, row, row_id=row_id, expect_fp=e["fp"])
+                value = new_status if e["unknown_status"] else status_cell(new_status, e.get("new_note", ""))
+                if value != e["status_raw"]:  # '확인'/'ok'는 비운 것으로 판정했어도 칸에는 남아 있음
+                    writer.add(rownum, "status", value, row, row_id=row_id, expect_fp=e["fp"])
                 if not e["unknown_status"]:
                     self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, row_id))
                     if new_status not in (ST_TYPING, ST_CONFIRMED) and not (e["pq"] and e["pq"]["requote"]):
@@ -1517,7 +1546,8 @@ class Watcher:
             fp = fingerprint([cell(row, c) for c in scfg["hash_columns"]])
             item_fp = fingerprint([cell(row, c) for c in item_hash_cols])  # 거래처 칸 뺀 지문
             author = cell(row, "author")  # 묶음 작성자 잠금은 finish_block에서 (묶음 안 어느 행이든 사람 → 전체)
-            status_raw = status = cell(row, "status")
+            status_raw = cell(row, "status")
+            status, status_note = split_status(status_raw, known | set(LEGACY_STATUS_NAMES))
             unknown_status = False
             if status in LEGACY_STATUS_NAMES:  # 옛 이름 → 새 이름으로 판정, 칸은 이번 쓰기에 새 이름으로 바뀜
                 status = LEGACY_STATUS_NAMES[status]
@@ -1539,9 +1569,10 @@ class Watcher:
 
             # 견적 탭: 작업시작·작업완료·출고완료 칸은 보지 않음 (기존건·발행 후보 판정 없음)
             trig = bool_state(cell(row, trig_name)) if trig_name in cols and not quote else "FALSE"
-            work_end = bool_state(cell(row, "work_end")) if "work_end" in cols and not quote else "FALSE"
             just_flipped = False
             shipped = bool_state(cell(row, "shipped")) if "shipped" in cols and not quote else "FALSE"
+            # 처음 봤을 때 이 칸들 중 하나라도 TRUE → 기존건 (시트 설정 legacy_columns, 기본 트리거·작업완료·출고완료)
+            legacy_hit = not quote and any(bool_state(cell(row, c)) == "TRUE" for c in legacy_cols if c in cols)
             pre_pending = pre_edit = post_edit_note = None
 
             # --- DB 갱신 ---
@@ -1553,8 +1584,8 @@ class Watcher:
                 changed = False  # 최초 발견은 '변경'으로 보지 않음
                 items_changed = True
                 last_change = now
-                # 처음 봤을 때 이미 트리거 칸(임가공 작업시작)·작업완료·출고완료 중 하나라도 TRUE → 기존건
-                legacy = "TRUE" in (trig, work_end, shipped)
+                # 처음 봤을 때 이미 legacy_columns(임가공 K 검수완료 / 파이프 트리거·작업완료·출고완료) TRUE → 기존건
+                legacy = legacy_hit
                 flipped_at = None
                 self.con.execute(
                     "INSERT INTO rows(row_id, sheet, tab, row_number, fingerprint, first_seen, last_change, status, author)"
@@ -1578,15 +1609,17 @@ class Watcher:
                     legacy = True
                 elif prev_work_end is None:
                     # 이 규칙 이전에 발견된 행: 이전 상태를 모르므로 최초 발견처럼 판정 (이미 발행된 건 제외)
-                    legacy = db_status not in ISSUED_STATES and "TRUE" in (trig, work_end, shipped)
+                    legacy = db_status not in ISSUED_STATES and legacy_hit
                 else:
                     legacy = False
                     if (db_trig or "work_end") != trig_name:
-                        # 트리거 칸이 바뀜(작업완료→작업시작): 지난 값은 다른 칸 것 → 이번 값을 새 기준으로 (전환 아님)
+                        # 트리거 칸이 바뀜(작업시작→검수완료 K): 지난 값은 다른 칸 것. 새 칸이 이미 TRUE면 전환으로 봄
+                        # (2026-11-30 — 이미 K를 누른 묶음도 같은 규칙으로 발행). FALSE면 그 값을 새 기준으로
                         self._log_on_change(("trigger_col", key, row_id), "INFO",
-                                            "sheet={} row={} 발행 트리거 칸 {}→{} — 이번 값 {}을 기준으로 (전환으로 안 봄)",
-                                            label, rownum, db_trig or "work_end", trig_name, trig)
-                        prev_work_end = trig
+                                            "sheet={} row={} 발행 트리거 칸 {}→{} — 지금 {} {}", label, rownum,
+                                            db_trig or "work_end", trig_name, trig,
+                                            "→ 전환으로 봄 (발행 후보)" if trig == "TRUE" else "을 기준으로")
+                        prev_work_end = "FALSE"
                     if prev_work_end == "FALSE" and trig == "TRUE":
                         flipped_at = now_iso()
                         just_flipped = True  # 로그는 finish_block에서 — 묶음이 발행 조건을 만족할 때만 '발행 후보'
@@ -1620,7 +1653,7 @@ class Watcher:
             # 상태는 묶음이 끝날 때 함께 결정 (finish_block)
             block["entries"].append({
                 "rownum": rownum, "row_id": row_id, "row": row, "author": author, "status": status,
-                "status_raw": status_raw, "unknown_status": unknown_status,
+                "status_raw": status_raw, "unknown_status": unknown_status, "status_note": status_note,
                 "trigger": trig, "just_flipped": just_flipped, "pre_pending": pre_pending, "pre_edit": pre_edit,
                 "post_edit_note": post_edit_note,
                 "fp": fp, "changed": changed, "items_changed": items_changed, "is_new": rec is None, "db_status": db_status if rec else None, "last_change": last_change, "legacy": legacy,
@@ -1748,9 +1781,26 @@ class Watcher:
         return total
 
     @staticmethod
+    def inspection_pending(scfg: dict, blk: dict, entries: list[dict], human: str | None, filed, quote: bool) -> list[dict]:
+        """시트 설정 inspection_check: 묶음 모든 품목 줄 발행 트리거(K) TRUE + 에이전트가 전환을 봄 + 그 밖의 발행 조건
+        (사람 작성자·수동처리·기존건·파일·제외·발행 이후 아님)은 맞는데 견적확인필요·보류·동명확인인 줄 → 그 줄들 ([] = 해당 없음).
+        입력중·확정(견적 중)인 줄만 남았으면 기다림 (안내 없음)."""
+        if quote or not scfg.get("inspection_check") or blk["manual"] or human or filed:
+            return []
+        if any(e["legacy"] or e["unknown_status"] or e["trigger"] != "TRUE" for e in entries):
+            return []
+        if not any(e["flipped_at"] for e in entries):
+            return []
+        if any(e["new_status"] in (None, ST_SKIP, ST_PENDING, ST_POST_EDIT, ST_HUMAN_CHECK, ST_LEGACY, *ISSUED_STATES)
+               for e in entries):
+            return []
+        return [e for e in entries if e["new_status"] in (ST_CHECK, ST_HCHECK)
+                or (e["new_status"] or "").startswith(HOLD_PREFIX)]
+
+    @staticmethod
     def issue_block_reason(blk: dict, entries: list[dict], human: str | None, ai: str,
                            trig_label: str = "작업완료") -> str | None:
-        """트리거 칸(임가공 작업시작·파이프 작업완료) 체크된 묶음이 발행 후보가 아닌 이유
+        """트리거 칸(임가공 검수완료(K)·파이프 작업완료) 체크된 묶음이 발행 후보가 아닌 이유
         (None = 후보: 견적만 끝나면 명세표발행대기로 감)."""
         if blk["manual"]:
             return "수동처리"

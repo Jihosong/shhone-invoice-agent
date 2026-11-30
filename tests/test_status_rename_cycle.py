@@ -35,7 +35,10 @@ def test_sheets_yaml_uses_new_names_and_intervals():
     assert cfg["common"]["poll_interval_sec"] == 15 and cfg["issue"]["bundle_interval_min"] == 3
     assert cfg["common"]["quote_settle_sec"] == 15 and cfg["common"]["quote_tab_settle_sec"] == 15
     assert cfg["issue"]["bundle_grace_min"] == 1 and cfg["sheets"]["pipe"]["bundle_grace_min"] == 0
-    assert cfg["sheets"]["imgagong"]["issue_trigger"] == "work_start"
+    img = cfg["sheets"]["imgagong"]
+    assert img["issue_trigger"] == "inspection" and img["columns"]["inspection"] == 11
+    assert img["legacy_columns"] == ["inspection"] and img["bundle_grace_sec"] == 15 and img["bundle_now"] is True
+    assert img["inspection_check"] is True
     assert cfg["sheets"]["pipe"]["issue_trigger"] == "work_end"
 
 

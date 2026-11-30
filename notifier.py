@@ -57,8 +57,18 @@ CRED_KEYS = ("NCP_ACCESS_KEY", "NCP_SECRET_KEY", "NCP_SERVICE_ID", "SMS_FROM", "
 # 2번 '확인 필요' 대상 상태 (메시지에도 이 순서로)
 CHECK_STATUSES = ("견적확인필요", "보류-미등록", "동명확인", "보류-동명", "발행후수정-확인", "기존건-확인필요",
                   "사람처리-명세표중복확인")
+# 상태 칸 끝 에이전트 안내 '[…]' (watcher.split_status와 같은 모양) — 안내가 붙은 확인 필요는 10분 묶음 없이 즉시
+_NOTE_RE = re.compile(r"^(.*?\S)\s*\[([^\[\]]*)\]\s*$")
+
+
+def status_base(text: str) -> tuple[str, str]:
+    m = _NOTE_RE.match((text or "").strip())
+    return (m.group(1).strip(), m.group(2).strip()) if m else ((text or "").strip(), "")
+
+
 QUOTE_STATUSES = {"견적완료": "자동", "견적완료(사람확인)": "확인", "견적완료(사람수정)": "수정"}
-LIMITED_KINDS = {"file", "check"}   # 하루 한도에 드는 종류
+LIMITED_KINDS = {"file", "check"}   # 하루 한도에 드는 종류 (dispatch 종류 — check_now도 'check'로 보냄)
+CHECK_KINDS = ("check", "check_now")   # notify_queue 종류 — check_now = 묶음 없이 즉시
 HTTP_TIMEOUT = (5, 15)              # (연결, 응답) 초 — requests
 HTTP_TRIES = 2                      # 첫 시도 + 재시도 1회
 MAX_TRIES = 3                       # 큐 묶음 전송 시도 최대 횟수 (넘으면 버림)
@@ -577,19 +587,20 @@ class Notifier:
         if self.con is None or not row_id:
             return
         at = self.now().isoformat(timespec="seconds")
-        self.con.execute("INSERT INTO status_events(at, row_id, status) VALUES(?,?,?)", (at, row_id, status))
+        base, note = status_base(status)
+        self.con.execute("INSERT INTO status_events(at, row_id, status) VALUES(?,?,?)", (at, row_id, base))
         if not check:
             return
-        if status not in CHECK_STATUSES:
+        if base not in CHECK_STATUSES:
             self.con.execute("DELETE FROM notified WHERE row_id=?", (row_id,))
             return
         if self.con.execute("SELECT 1 FROM notified WHERE row_id=? AND status=?", (row_id, status)).fetchone():
             return
         self.con.execute("DELETE FROM notified WHERE row_id=?", (row_id,))
         self.con.execute("INSERT INTO notified(row_id, status, at) VALUES(?,?,?)", (row_id, status, at))
-        if self.on("check_needed"):
+        if self.on("check_needed"):   # 안내 붙은 것('… [검수완료 — 단가 확인 필요]')은 즉시(check_now)
             self.con.execute("INSERT INTO notify_queue(at, kind, ref, status, text) VALUES(?,?,?,?,?)",
-                             (at, "check", row_id, status,
+                             (at, "check_now" if note else "check", row_id, status,
                               " ".join(p for p in (self._client_of(row_id) or client, detail) if p)))
 
     def _client_of(self, row_id: str) -> str:
@@ -629,8 +640,8 @@ class Notifier:
                  if i[0] not in self._inflight]   # 전송 스레드에 넘긴 것은 결과 올 때까지 그대로
         if not items:
             return
-        stale = [i for i in items if i[2] == "check" and (cur := self._current_status(i[3])) is not None
-                 and cur != i[4]]  # 보내기 전에 이미 다른 상태 → 뺌
+        stale = [i for i in items if i[2] in CHECK_KINDS and (cur := self._current_status(i[3])) is not None
+                 and cur != status_base(i[4])[0]]  # 보내기 전에 이미 다른 상태 → 뺌
         if stale:
             self._dequeue(stale)
             items = [i for i in items if i not in stale]
@@ -645,10 +656,11 @@ class Notifier:
                 out.append(("file", file_message(i[5]), [i]))
             elif i[2] == "web":
                 out.append(("file", i[5], [i]))
-        checks = [i for i in fresh if i[2] == "check"]
+        checks = [i for i in fresh if i[2] in CHECK_KINDS]
         if checks:
             oldest = min(datetime.fromisoformat(i[1]) for i in checks)
-            if now - oldest >= timedelta(minutes=float(self.opts["check_batch_min"])):
+            batch = timedelta(minutes=float(self.opts["check_batch_min"]))
+            if any(i[2] == "check_now" for i in checks) or now - oldest >= batch:
                 out.append(("check", check_message([(i[4], i[5]) for i in checks]), checks))
         due_retry = any(not i[7] or datetime.fromisoformat(i[7]) <= now for i in retry)
         if retry and (due_retry or out):   # 실패분은 다음 묶음에 합쳐 한 통
@@ -660,7 +672,7 @@ class Notifier:
     def _send_group(self, items, header: str) -> None:
         files = [i for i in items if i[2] == "file"]
         webs = [i for i in items if i[2] == "web"]
-        checks = [i for i in items if i[2] == "check"]
+        checks = [i for i in items if i[2] in CHECK_KINDS]
         self.dispatch("file" if (files or webs) and not checks else "check",
                       combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks], [i[5] for i in webs],
                                        header=header),

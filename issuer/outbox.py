@@ -11,7 +11,7 @@
    - 모든 품목 행 상태 견적완료(호닝파이프는 견적확인필요인데 사람이 단가를 적은 것도), 이번 바퀴에 바뀐 상태가 아님.
      임가공은 견적완료만 — 견적확인필요 행에는 에이전트 가견적 단가가 적혀 있다 (사람 확인은 pricer가 견적완료(사람수정/사람확인)로 바꿈)
    - 모든 행 작성자 빈칸, 기존건 아님 (보류·동명확인·사람처리·제외는 위 상태 조건에서 이미 빠짐)
-   - 모든 행 발행 트리거 칸(시트 설정 issue_trigger — 임가공 작업시작, 호닝파이프 작업완료) TRUE,
+   - 모든 행 발행 트리거 칸(시트 설정 issue_trigger — 임가공 K 검수완료, 호닝파이프 작업완료) TRUE,
      그중 하나 이상은 에이전트가 FALSE→TRUE를 직접 봄(work_end_flipped_at)
    - 줄을 만들 수 있음(거래처 사업자번호·날짜·규격·수량·단가) — 시트 kind에 builder가 있어야 함(pipe, job)
    - 아직 어느 파일에도 담긴 적 없는 묶음
@@ -40,7 +40,7 @@ import notifier
 from issuer.excel_upload import (DEFAULT_MEMO_TEXT, LINE_BUILDERS, LineCtx, LineError, Statement, block_date, parse_price,
                                  write_xls)
 from watcher import (QUOTED_STATES, REG_NO_RE, ST_ISSUED, ST_PENDING, ST_POST_EDIT, ST_SKIP, SheetWriter, bool_state,
-                     now_iso, warn_once, with_block_tag)
+                     now_iso, split_status, warn_once, with_block_tag)
 
 ROOT = Path(__file__).resolve().parent.parent
 ST_QUOTED = "견적완료"
@@ -125,12 +125,37 @@ class Issuer:
             return None
 
     def grace(self, scfg: dict) -> timedelta:
-        """명세표발행대기 → 파일 담기 유예. 시트 설정 bundle_grace_min > issue.bundle_grace_min > 0."""
+        """명세표발행대기 → 파일 담기 유예. 시트 설정 bundle_grace_sec(초) > bundle_grace_min > issue.bundle_grace_min > 0."""
+        if scfg.get("bundle_grace_sec") is not None:
+            return timedelta(seconds=float(scfg["bundle_grace_sec"] or 0))
         v = scfg.get("bundle_grace_min", self.icfg.get("bundle_grace_min", 0))
         return timedelta(minutes=float(v or 0))
 
+    def ready_now(self, snapshots: dict[str, dict]) -> list[str]:
+        """시트 설정 bundle_now 시트 중 유예가 지난 명세표발행대기(파일 전) 묶음이 있는 시트 키들 — run 루프가
+        bundle_interval_min을 기다리지 않고 그 바퀴에 바로 파일·업로드 (임가공 검수완료 → 명세표 딜레이 최소)."""
+        keys = []
+        now = datetime.now()
+        for key, scfg in self.cfg["sheets"].items():
+            snap = snapshots.get(key)
+            if not scfg.get("bundle_now") or not snap:
+                continue
+            filed = self.filed(key)
+            grace = self.grace(scfg)
+            for bid, rows in group_blocks(snap["rows"]):
+                if bid in filed or not all(r["status"] == ST_PENDING for r in rows):
+                    continue
+                ids = [r["row_id"] for r in rows]
+                (last,) = self.con.execute(f"SELECT MAX(pending_at) FROM rows WHERE row_id IN "
+                                           f"({','.join('?' * len(ids))})", ids).fetchone()
+                if not last or now - datetime.fromisoformat(last) >= grace:
+                    keys.append(key)
+                    break
+        return keys
+
     # ------------------------------------------------------------------ 바퀴
-    def run_once(self, snapshots: dict[str, dict], bundle: bool = False, out_dir: Path | None = None) -> Path | None:
+    def run_once(self, snapshots: dict[str, dict], bundle: bool = False, out_dir: Path | None = None,
+                 only=None) -> Path | None:
         self.log_mode_once()
         for key, scfg in self.cfg["sheets"].items():
             if key not in snapshots:
@@ -141,7 +166,10 @@ class Issuer:
                 logger.exception("issuer sheet={} 처리 실패", key)
         if not self.dry_run:
             self.con.commit()
-        path = self.bundle(snapshots, out_dir) if bundle else None
+        if not bundle and only is None and not self.dry_run:
+            only = self.ready_now(snapshots) or None   # bundle_now 시트: 유예 지난 묶음이 있으면 주기를 기다리지 않음
+            bundle = only is not None
+        path = self.bundle(snapshots, out_dir, only) if bundle else None
         if self.mode == "web" and not self.dry_run:
             from issuer import web_mode
             try:   # 인쇄는 됐는데 색(초록)이 안 바뀐 명세표 — 간격마다 다시 (대상 없으면 브라우저 안 엶)
@@ -218,10 +246,10 @@ class Issuer:
 
     def waiting_reason(self, scfg: dict, rows: list[dict]) -> str | None:
         """명세표발행대기로 갈 수 없는 이유 (None = 조건 충족). 대부분 '아직 기다림'이라 로그는 안 남김."""
-        trig = scfg.get("issue_trigger") or "work_end"  # 임가공 work_start(작업시작), 호닝파이프 work_end
+        trig = scfg.get("issue_trigger") or "work_end"  # 임가공 inspection(K 검수완료), 호닝파이프 work_end
         for r in rows:
             st = r["status"]
-            if st != self._cell(scfg, r, "status"):
+            if st != split_status(self._cell(scfg, r, "status"))[0]:
                 return "이번 바퀴에 상태가 바뀜 (단가 칸이 아직 시트 값 기준이 아님)"
             if st == ST_CHECK and scfg.get("kind") == "job":
                 return "견적확인필요 (임가공은 견적완료만 발행)"
@@ -335,10 +363,13 @@ class Issuer:
         logger.info("명세표발행완료(AI) 줄 학습 묶음 {} 거래처={} {} 줄 {}", first.get("block_id"), client, day, n)
 
     # ------------------------------------------------------------------ 파일 묶음
-    def candidates(self, snapshots: dict[str, dict]) -> list[Candidate]:
-        """명세표발행대기인데 아직 파일에 없는 묶음. 실제 실행이면 시트를 다시 읽어 상태·내용 그대로인 것만."""
+    def candidates(self, snapshots: dict[str, dict], only=None) -> list[Candidate]:
+        """명세표발행대기인데 아직 파일에 없는 묶음. 실제 실행이면 시트를 다시 읽어 상태·내용 그대로인 것만.
+        only = 이 시트 키들만 (bundle_now)."""
         out = []
         for key, scfg in self.cfg["sheets"].items():
+            if only is not None and key not in only:
+                continue
             snap = snapshots.get(key)
             if not snap or scfg.get("kind") not in LINE_BUILDERS:
                 continue
@@ -407,10 +438,10 @@ class Issuer:
             name = f"{base}_{n}.xls"
         return name
 
-    def bundle(self, snapshots: dict[str, dict], out_dir: Path | None = None) -> Path | None:
+    def bundle(self, snapshots: dict[str, dict], out_dir: Path | None = None, only=None) -> Path | None:
         if not self.dry_run:
             self.con.commit()  # 아래 실패 시 rollback이 앞 단계 기록까지 되돌리지 않게
-        cands = self.candidates(snapshots)
+        cands = self.candidates(snapshots, only)
         if not cands:
             logger.info("issuer 파일 묶음: 새로 담을 명세표발행대기 묶음 없음")
             return None

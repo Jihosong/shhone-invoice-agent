@@ -120,16 +120,26 @@ def test_work_start_true_when_first_seen_is_legacy():
     assert rig.w.con.execute("SELECT work_end_flipped_at FROM rows").fetchone() == (None,)
 
 
-def test_trigger_switch_on_old_db_row_is_not_a_flip():
-    """J 기준으로 기록된 행(작업완료 FALSE)인데 I가 이미 TRUE → 트리거를 I로 바꾼 첫 바퀴에 전환으로 보지 않음."""
+def test_trigger_switch_with_new_column_true_is_a_flip():
+    """트리거 칸을 바꾼 첫 바퀴에 새 칸이 이미 TRUE → 전환으로 봄 (2026-11-30: 이미 K를 누른 묶음도 발행)."""
     rig = Rig(E50).quoted()
     rig.w.con.execute("UPDATE rows SET trigger_col='work_end', work_end_state='FALSE'")
     rig.w.con.commit()
     rig.start().cycle()
-    assert rig.col(S) == [ST_QUOTED]
-    assert rig.w.con.execute("SELECT work_end_flipped_at, trigger_col FROM rows").fetchone() == (None, "work_start")
+    assert rig.col(S) == [ST_PENDING]
+    flipped, trig = rig.w.con.execute("SELECT work_end_flipped_at, trigger_col FROM rows").fetchone()
+    assert flipped and trig == "work_start"
+
+
+def test_trigger_switch_with_new_column_false_waits():
+    rig = Rig(E50).quoted()
+    rig.w.con.execute("UPDATE rows SET trigger_col='work_end', work_end_state='TRUE'")
+    rig.w.con.commit()
     rig.cycle()
     assert rig.col(S) == [ST_QUOTED]
+    assert rig.w.con.execute("SELECT work_end_flipped_at FROM rows").fetchone() == (None,)
+    rig.start().cycle()   # 그다음 FALSE→TRUE는 평소대로 전환
+    assert rig.col(S) == [ST_PENDING]
 
 
 # ---------------------------------------------------------------- 파일 담기 유예
