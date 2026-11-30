@@ -205,9 +205,14 @@ def summary_text(day: date, st: dict) -> str:
     if web is not None:  # issue.mode: web
         yellow = "?" if web.get("yellow") is None else web["yellow"]
         web_txt = f" / 자동 등록 {web['ok']}건 / 실패 {web['fail']}건 / 인쇄 {web.get('printed', 0)}건"                   f" / 인쇄 대기(노랑) {yellow}건"
+    old = st.get("old_pending") or []
+    old_txt = ""
+    if old:   # 24시간 넘은 명세표발행대기·파일은 있는데 미업로드
+        names = list(dict.fromkeys(old))
+        old_txt = f" / 오래된 발행대기 {len(old)}건({', '.join(names[:3])}{' 외' if len(names) > 3 else ''})"
     return (f"{PREFIX} {day.month}/{day.day} 요약: 견적 {q['자동'] + q['확인'] + q['수정']}"
             f"(자동 {q['자동']}·확인 {q['확인']}·수정 {q['수정']}) / 명세표 파일 {st['files']}개 {st['sheets']}장"
-            f"{web_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
+            f"{web_txt}{old_txt} / {pend_txt} / AI {st['ai_calls']}회 ${st['ai_cost']:.2f} / {err}")
 
 
 AUTO_FAIL_STATES = ("실패", "불명", "중복 의심", "보류")
@@ -727,6 +732,12 @@ class Notifier:
                 st["pending"] = {s: cnt[s] for s in CHECK_STATUSES if cnt.get(s)}
             except sqlite3.OperationalError:
                 pass
+        if con is not None:
+            try:
+                from issuer.outbox import old_pending
+                st["old_pending"] = old_pending(con)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("오래된 발행대기 세기 실패: {}", e)
         if self.web_mode:
             st["web"] = web_stats(con, day)
             st["web"]["yellow"] = None

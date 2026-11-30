@@ -540,6 +540,83 @@ def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: s
     return f"{name} → {dest}" + ("" if known else "  (issue_files 기록 없음 — 파일만 옮김)")
 
 
+def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web) -> tuple[int, list[str]]:
+    """outbox archive 안전장치: 파일 안 각 명세표(묶음: 명세표 일자·사업자번호·합계)를 경리나라 목록에서 찾아 본다.
+    찾은 것은 issue_file_blocks.statement_no 기록, 파일의 명세표가 모두 있으면 그때만 '사람 업로드'로 옮김(archive_manual).
+    하나라도 없으면 파일은 outbox에 그대로 + '경리나라에 없음 — gyeongri upload 필요'. web = 로그인된 GyeongriWeb(또는 가짜).
+    → (종료 코드 0 = 모두 정리, 1 = 남은 것·실패, 출력 줄들)."""
+    from gyeongri import record
+    from gyeongri.web import StepResult
+    record.ensure_upload_columns(con)
+    used = {str(n) for (n,) in con.execute("SELECT statement_no FROM issue_file_blocks WHERE statement_no IS NOT NULL")}
+    out, rc = [], 0
+    for f in names:
+        name = Path(f).name
+        if not (outbox / name).exists():
+            out.append(archive_manual(con, outbox, name))   # 이미 정리됨 / 파일 없음 안내
+            continue
+        blocks = record.file_blocks(con, name)
+        if not blocks:
+            out.append(f"{name}: issue_files 기록 없음 — 무엇이 담겼는지 몰라 옮기지 않음 (직접 확인)")
+            rc = 1
+            continue
+        missing = 0
+        out.append(f"{name}: 명세표 {len(blocks)}장 경리나라 목록 확인")
+        for b in blocks:
+            total = int(b.get("supply") or 0) + int(b.get("tax") or 0)
+            label = f"{b['client']} {b['block_date']} 합계 {total:,}"
+            have = con.execute("SELECT statement_no FROM issue_file_blocks WHERE block_id=?", (b["block_id"],)).fetchone()
+            if have and have[0]:
+                out.append(f"  ✓ {label} → 이미 기록된 명세표번호 {have[0]}")
+                continue
+            found = web.find_statements(b["block_date"], b.get("reg_no") or b["client"], total)
+            if isinstance(found, StepResult):
+                out.append(f"  ? {label} → 목록 조회 실패 [{found.data.get('step', '')}] {found.note}")
+                missing += 1
+                continue
+            hit = next((r for r in found if str(r.get("no")) not in used), None)
+            if hit is None:
+                out.append(f"  ✗ {label} → 경리나라에 없음 — gyeongri upload 필요")
+                missing += 1
+                continue
+            used.add(str(hit["no"]))
+            con.execute("UPDATE issue_file_blocks SET statement_no=? WHERE block_id=?", (str(hit["no"]), b["block_id"]))
+            con.commit()
+            out.append(f"  ✓ {label} → 명세표번호 {hit['no']} 기록")
+        if missing:
+            rc = 1
+            out.append(f"  → {missing}장 경리나라에 없음 — 파일은 outbox에 그대로 (python agent.py gyeongri upload "
+                       f"{outbox / name})")
+        else:
+            out.append("  → " + archive_manual(con, outbox, name))
+    return rc, out
+
+
+def old_pending(con: sqlite3.Connection, hours: float = 24, now: datetime | None = None) -> list[str]:
+    """일일 요약 '오래된 발행대기': 명세표발행대기가 된 지 hours 넘은 행의 거래처(묶음당 하나), 또는 파일에는 담겼는데
+    명세표번호 기록 없는(미업로드) 묶음 중 파일 만든 지 hours 넘은 것. → 거래처 이름 목록 (묶음당 하나)."""
+    cut = ((now or datetime.now()) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    seen, out = set(), []
+    for bid, client in con.execute(
+            "SELECT block_id, COALESCE(client_resolved, '') FROM rows WHERE status=? AND pending_at IS NOT NULL"
+            " AND pending_at < ? AND deleted_at IS NULL ORDER BY pending_at", (ST_PENDING, cut)):
+        if bid not in seen:
+            seen.add(bid)
+            out.append(client or "?")
+    try:
+        rows = con.execute(
+            "SELECT b.block_id, b.client FROM issue_file_blocks b JOIN issue_files f ON f.file_name=b.file_name"
+            " WHERE b.statement_no IS NULL AND b.issued_at IS NULL AND b.removed_at IS NULL AND f.created_at < ?"
+            " ORDER BY f.created_at", (cut,)).fetchall()
+    except sqlite3.OperationalError:   # statement_no 열 없는 예전 DB
+        rows = []
+    for bid, client in rows:
+        if bid not in seen:
+            seen.add(bid)
+            out.append(client or "?")
+    return out
+
+
 def format_outbox(con: sqlite3.Connection) -> list[str]:
     lines = []
     files = con.execute("SELECT file_name, created_at, n_blocks, n_lines, total FROM issue_files"

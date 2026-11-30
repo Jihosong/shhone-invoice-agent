@@ -287,8 +287,13 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 - 월말 import(`feedback.py`): `statements.date`는 경리나라 명세표 일자(=발행일). AI 명세표는 `link_issued`가 우리 기록과
   명세표 일자·사업자번호·합계로 짝지어 `statements.intake_date·statement_no·block_id`를 붙인다(시트 행은 block_id → row_ids, 입고일로
   맞추지 않음). 시트 학습 줄 대체(`sheet_lines.replace_by_official`)도 파일에 담긴 행은 그 묶음의 명세표 일자로 공식 줄과 맞춘다.
-- `agent.py outbox archive <파일…>`: 사람이 1단계로 이미 올린 파일 → `data/outbox/uploaded/manual_<파일>`, `issue_files.auto_status='사람 업로드'`
-  (시트·상태는 안 건드림). 2026-11-29 11-26~11-27 파일 7개 정리.
+- `agent.py outbox archive <파일…>`: 사람이 1단계로 이미 올린 파일 정리 — **안전장치(2026-11-30)**: 파일 안 명세표마다
+  (명세표 일자·사업자번호·합계) 경리나라 목록에서 찾아, 있으면 `issue_file_blocks.statement_no` 기록(다른 묶음에 이미 쓴 번호는 안 씀).
+  파일의 명세표가 **모두** 있을 때만 `data/outbox/uploaded/manual_<파일>` + `issue_files.auto_status='사람 업로드'`, 하나라도 없으면
+  파일은 outbox에 그대로 + `경리나라에 없음 — gyeongri upload 필요`. 화면 없는 세션이면 거부(`scripts\desktop_run.bat outbox archive …`).
+  시트·상태는 안 건드림. outbox 실패 파일은 자동 재시도하지 않는다(사람이 print-pending / gyeongri upload / archive로 처리).
+- 일일 요약 `오래된 발행대기 N건(거래처…)`: 명세표발행대기가 된 지 24시간 넘은 묶음 + 파일은 있는데 명세표번호 기록 없는(미업로드)
+  묶음 중 파일 만든 지 24시간 넘은 것.
 
 ## 명세표번호 기준 추적 · DB 백업
 

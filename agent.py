@@ -7,7 +7,7 @@
     python agent.py issue       # 한 바퀴 돌고 명세표발행대기 묶음을 data/outbox/YYYYMMDD_HHMM.xls 한 파일로
     python agent.py issue --dry-run  # 파일만 임시 폴더에 (시트·DB 안 건드림)
     python agent.py outbox      # outbox 파일별 포함 묶음·상태
-    python agent.py outbox archive <파일…>  # 사람이 이미 올린 파일 → data/outbox/uploaded/manual_<파일>, '사람 업로드' 표시
+    python agent.py outbox archive <파일…>  # 경리나라 목록에 실제로 있으면(명세표마다 확인·번호 기록) → uploaded/manual_<파일>, '사람 업로드'
     python agent.py aliases check     # config/client_aliases.yaml 검사 (틀린 줄 표시)
     python agent.py aliases suggest   # 시트의 미해석 거래처 → 마스터 후보 (yaml 주석 형식)
     python agent.py clients find <검색어>  # 마스터 이름 부분일치: 정식명/사업자번호/최근거래/올해 건수
@@ -257,17 +257,38 @@ def cmd_issue(args: argparse.Namespace) -> None:
 
 def cmd_outbox(args: argparse.Namespace) -> None:
     import watcher
-    from issuer.outbox import Issuer, archive_manual, format_outbox
+    from issuer.outbox import Issuer, format_outbox
 
     con = _db()
     watcher.ensure_columns(con)
     if args.action == "archive":
+        # 안전장치: 파일 안 명세표가 경리나라 목록에 실제로 있는 것만 '사람 업로드'로 (화면 필요 — SSH면 desktop_run)
+        import sys
+
+        import desktop_run
+        from gyeongri.web import GyeongriWeb, headless_session
+        from issuer.outbox import archive_checked
         if not args.files:
             raise SystemExit("사용: agent.py outbox archive <파일…>")
+        if headless_session():
+            print("화면 없음(SSH·세션 0) — 경리나라 목록 확인이 필요해 거부. "
+                  + desktop_run.hint("outbox archive " + " ".join(args.files)))
+            sys.exit(1)
         outbox = Issuer(watcher.load_config(), con).outbox_dir()
-        for f in args.files:
-            print(archive_manual(con, outbox, f))
-        return
+        web = GyeongriWeb()
+        try:
+            res = web.open()
+            if res.ok:
+                res = web.ensure_logged_in()
+            if not res.ok:
+                print(f"경리나라 로그인 실패 [{res.data.get('step', '')}] {res.note} — 아무것도 옮기지 않음")
+                sys.exit(1)
+            rc, lines = archive_checked(con, outbox, args.files, web)
+        finally:
+            web.detach()
+        for line in lines:
+            print(line)
+        sys.exit(rc)
     if args.action:
         raise SystemExit(f"모르는 동작: {args.action} (archive 만 있음)")
     for line in format_outbox(con):
