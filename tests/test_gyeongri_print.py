@@ -245,7 +245,8 @@ class FakeWeb:
     def begin_step(self, step):
         pass
 
-    def print_statements(self, nos, dates=None, queue=None, sender=None):
+    def print_statements(self, nos, dates=None, queue=None, sender=None, clients=None):
+        self.clients = clients
         if self.step_fail:
             return gweb.StepResult(False, self.step_fail, data={"step": "printer"})
         out = []
@@ -336,6 +337,7 @@ def test_auto_print_success_green_printed_status_and_message(tmp_path):
     rig, path = _auto_rig(tmp_path, web)
     nos = ["2026112912053203100231770", "2026112912053203100231771"]
     assert web.printed == nos
+    assert web.clients == {n: ti.CLIENT for n in nos}                  # 스탬프용 DB 정식명
     assert web.colored == [(nos, "초록")]
     assert rig.col("status") == [ST_PRINTED, ST_PRINTED]                 # 시트 상태 칸
     assert rig.db("SELECT COUNT(*) FROM issue_file_blocks WHERE printed_at IS NOT NULL")[0][0] == 2
@@ -368,7 +370,7 @@ def test_auto_print_off_keeps_old_behaviour(tmp_path):
 
 def test_auto_print_exception_counts_as_failure(tmp_path):
     class Boom(FakeWeb):
-        def print_statements(self, nos, dates=None, queue=None, sender=None):
+        def print_statements(self, nos, dates=None, queue=None, sender=None, clients=None):
             raise gweb.StepTimeout("print", "150초")
 
     web = Boom()

@@ -21,3 +21,4 @@ loguru
 requests
 pytest
 pypdf
+pymupdf

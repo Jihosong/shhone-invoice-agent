@@ -350,6 +350,14 @@ python agent.py gyeongri print-pending         # 우리가 올린 것 중 인쇄
   사본(`data/print_tmp/`)을 인쇄 — 보관 PDF는 원본 그대로. 왼쪽 3 = 오른쪽으로 3mm, 위 2 = 아래로 2mm(오른쪽·아래는 반대 방향).
   맞추기: `scripts\desktop_run.bat gyeongri print-test` → A4 눈금 시험지 1장(가장자리에서 1mm 눈금·5mm마다 숫자, 0·5·10mm 테두리)
   — 종이 가장자리에 처음 보이는 숫자가 그쪽에서 잘린 mm. (SumatraPDF에는 임의 여백 이동 설정이 없어 pypdf로.)
+- **거래처명 스탬프** (`gyeongri.stamp` {enabled(true), font_pt(22), right_mm(7), top_mm(10)}, `gyeongri/stamp.py`, PyMuPDF):
+  인쇄 직전 받은 PDF 각 쪽 오른쪽 위에 거래처명(DB 묶음 정식명에서 (주)·㈜·주식회사·(유)·유한회사 등을 뗀 이름, DB에 없으면
+  경리나라 목록 거래처)을 맑은 고딕 굵게(`C:\Windows\Fonts\malgunbd.ttf`, 없으면 `malgun.ttf`) 얹은 사본
+  `data/printed/YYYYMM/<원본명>_인쇄.pdf`를 인쇄한다(원본은 그대로 보관, 여백 이동은 사본에 이어서).
+  쪽의 글자·선·흰색 아닌 채움·그림을 피해 — 명세표는 `[공급자 보관용]` 머리 글자와 등록번호 상자 위 흰 여백 — 겹치면 글자를
+  0.5pt씩 9pt까지 줄인다. 그래도 자리가 없거나 글꼴·PDF 오류면 원본을 인쇄하고 WARNING.
+  확인: `agent.py gyeongri stamp-sample [pdf] [--name 이름]` — 인쇄 없이 사본 + `data/probe/stamp_sample.png`
+  (pdf 생략 시 data/printed의 가장 최근 PDF, 이름 생략 시 DB 묶음 거래처 → 파일명). `print-test` 시험지에도 같은 스탬프('거래처명시험').
 - **SumatraPDF**: 공식 배포처 https://www.sumatrapdfreader.org/download-free-pdf-viewer 의 3.6.1 64bit 포터블
   (`https://www.sumatrapdfreader.org/dl/rel/3.6.1/SumatraPDF-3.6.1-64.zip`, sha256 `98b33a51…877a544`, 서명 Krzysztof Kowalczyk).
   exe가 20MB라 저장소에는 공식 zip(9.6MB)을 `tools/`에 두고, 처음 인쇄할 때 `tools/SumatraPDF.exe`로 풀어 쓴다(풀린 exe·설정 파일은 git 제외).

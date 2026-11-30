@@ -168,7 +168,9 @@ class BrowserUploader:
             self.web.print_progress = hangwatch.progress
             with self.web.limit(150 * max(1, len(nos)) + 120):   # 장마다 최대 약 2분 반 + 크롬 재시작
                 self.web.begin_step("print")
-                results = self.web.print_statements(nos, {n: b["block_date"] for n, b in blocks.items()})
+                results = self.web.print_statements(nos, {n: b["block_date"] for n, b in blocks.items()},
+                                                    clients={n: b["client"] for n, b in blocks.items()
+                                                             if b.get("client")})
             if isinstance(results, StepResult):
                 results = print_flow.step_failure(results, nos, blocks)
         except Exception as e:  # noqa: BLE001 — StepTimeout 포함

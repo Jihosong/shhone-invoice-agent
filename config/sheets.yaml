@@ -308,3 +308,8 @@ gyeongri:
   # 인쇄 여백 (mm): 명세표 PDF 내용을 평행이동해 인쇄 (pypdf, 보관 PDF는 원본). 왼쪽 3 = 오른쪽으로 3mm, 위 2 = 아래로 2mm
   #   (오른쪽·아래는 반대 방향). 맞추기: agent.py gyeongri print-test 로 눈금 시험지 1장 → 가장자리에 처음 보이는 숫자 확인.
   print_margin_mm: {top: 0, bottom: 0, left: 0, right: 0}
+  # 인쇄용 PDF 오른쪽 위 거래처명 스탬프 (DB 정식명에서 (주)·주식회사 등 뗀 이름, 맑은 고딕 굵게). 받은 PDF는
+  #   data/printed 에 그대로, 사본 <원본명>_인쇄.pdf 를 인쇄. 기존 글자·선과 겹치면 글자를 줄이고(최소 9pt), 그래도 안 되거나
+  #   글꼴이 없으면 원본 인쇄 + WARNING. right_mm = 쪽 오른쪽 끝에서 글자 오른쪽 끝까지, top_mm = 쪽 위에서 글자 상자 위까지.
+  #   확인: agent.py gyeongri stamp-sample (인쇄 없이 data/probe/stamp_sample.png) / print-test (시험지에도 같은 스탬프)
+  stamp: {enabled: true, font_pt: 22, right_mm: 7, top_mm: 10}

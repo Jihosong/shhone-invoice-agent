@@ -105,6 +105,8 @@ DEFAULTS = {
     "colors": {},
     "users": {"path": [["기초정보", "사용자관리"]]},
     "pace": [0.4, 1.5],
+    # 인쇄용 PDF 오른쪽 위 거래처명 스탬프 (gyeongri/stamp.py) — 사본 <원본명>_인쇄.pdf 를 인쇄, 실패면 원본
+    "stamp": {"enabled": True, "font_pt": 22, "right_mm": 7, "top_mm": 10},
 }
 
 # 전용 프로필 Preferences 에 넣을 값 (크롬이 꺼져 있을 때만 쓸 수 있음 — 켜져 있으면 크롬이 덮어씀)
@@ -297,7 +299,7 @@ def load_config(path: Path = SHEETS_YAML) -> dict:
         with open(path, encoding="utf-8") as f:
             data = (yaml.safe_load(f) or {}).get("gyeongri") or {}
     cfg = {**DEFAULTS, **data}
-    for k in ("menu", "print", "list", "upload", "color", "users"):
+    for k in ("menu", "print", "list", "upload", "color", "users", "stamp"):
         cfg[k] = {**DEFAULTS[k], **(data.get(k) or {})}
     return cfg
 
@@ -1815,10 +1817,11 @@ class GyeongriWeb:
         return base / f"{(day or datetime.now()):%Y%m}" / f"{no}_{_safe_name(client)}_{int(total)}.pdf"
 
     def print_statements(self, nos: list[str], dates: dict[str, str] | None = None,
-                         queue=None, sender=None) -> list[dict] | StepResult:
+                         queue=None, sender=None, clients: dict[str, str] | None = None) -> list[dict] | StepResult:
         """명세표번호마다 한 장씩: 목록에서 그 줄만 체크 → ☰ 인쇄 → 거래명세표 인쇄 → 전체 → 새 창 OZ 뷰어 →
         툴바 저장(디스크) → OZ '저장' 대화상자 파일 형식 PDF → 확인 → 다운로드(PDF, data/printed/ 에 보관) →
         SumatraPDF 로 기본 프린터에 조용히 인쇄 → 대기열에 작업이 생겼다 빠지거나 스풀러 인쇄 수가 늘면 성공.
+        clients: 명세표번호 → 우리 DB 정식명 (오른쪽 위 거래처명 스탬프, 없으면 경리나라 목록 거래처).
         → [{no, ok, reason, seconds, pdf, pages, queue}] / 화면·프린터 준비 실패면 StepResult."""
         from gyeongri.printer import PrinterQueue, SumatraSender
         pc = self.cfg["print"]
@@ -1849,7 +1852,7 @@ class GyeongriWeb:
                     pass
             try:
                 out.append(self._print_one(no, found[no], queue, sender, float(pc.get("queue_wait_sec") or 60),
-                                            dates))
+                                            dates, (clients or {}).get(no)))
             except Exception as e:  # noqa: BLE001 — 한 장 실패가 나머지를 막지 않게
                 logger.exception("인쇄 예외 {}", no)
                 out.append({"no": no, "ok": False, "reason": f"예외 {type(e).__name__}", "seconds": 0.0})
@@ -1911,7 +1914,7 @@ class GyeongriWeb:
                 pass
 
     def _print_one(self, no: str, row: dict, queue, sender, wait_sec: float,
-                   dates: dict[str, str] | None = None) -> dict:
+                   dates: dict[str, str] | None = None, client: str | None = None) -> dict:
         from gyeongri.printer import pdf_pages
         t0 = time.monotonic()
         work = self.page
@@ -1939,11 +1942,14 @@ class GyeongriWeb:
             return out
         if pages != 1:
             logger.warning("인쇄 {} PDF {}쪽 (1쪽 예상) — 그대로 인쇄", no, pages)
-        to_print = pdf
+        # 오른쪽 위 거래처명 스탬프: 사본 <원본명>_인쇄.pdf (원본은 보관 그대로), 실패면 원본 + WARNING
+        from gyeongri.stamp import stamp_for_print
+        to_print = stamp_for_print(pdf, client or row.get("client") or "", self.cfg.get("stamp"))
+        out["stamped"] = str(to_print) if to_print != pdf else ""
         margin = self.cfg.get("print_margin_mm")
         try:   # gyeongri.print_margin_mm 이 0이 아니면 평행이동한 사본을 인쇄 (보관 PDF는 원본 그대로)
             from gyeongri.printer import apply_margin
-            to_print = apply_margin(pdf, margin, ROOT / "data" / "print_tmp")
+            to_print = apply_margin(to_print, margin, ROOT / "data" / "print_tmp")
         except Exception as e:  # noqa: BLE001
             logger.warning("인쇄 여백 적용 실패 — 원본 그대로 인쇄: {}", e)
         before = queue.job_ids()              # 인쇄 명령 전: 대기열·스풀러 인쇄 수

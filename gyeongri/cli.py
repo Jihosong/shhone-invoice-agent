@@ -227,7 +227,7 @@ def run_print(web, con: sqlite3.Connection, cfg: dict, nos: list[str], progress=
     dates = {n: b["block_date"] for n, b in blocks.items()}
     if progress is not None:
         web.print_progress = progress
-    results = web.print_statements(nos, dates)
+    results = web.print_statements(nos, dates, clients={n: b["client"] for n, b in blocks.items() if b.get("client")})
     if isinstance(results, StepResult):
         results = print_flow.step_failure(results, nos, blocks)
     out = print_flow.finish(con, cfg, web, results, blocks)
@@ -501,6 +501,56 @@ def cmd_login_test(restart: bool = False, logout: bool = True, grant: bool = Tru
 
 
 # ---------------------------------------------------------------- print-test
+STAMP_TEST_NAME = "거래처명시험"
+
+
+def cmd_stamp_sample(pdf: str | None = None, name: str | None = None) -> int:
+    """인쇄 없이 스탬프 확인: 받은 PDF(기본 data/printed 에서 가장 최근, _인쇄 사본 제외)에 스탬프 → <원본명>_인쇄.pdf
+    → data/probe/stamp_sample.png. 이름은 --name, 없으면 DB(명세표번호 → 묶음 거래처), 그래도 없으면 파일명의 거래처."""
+    from gyeongri import web as gw
+    from gyeongri.stamp import SUFFIX, StampError, render_png, stamp_name, stamp_pdf
+    cfg = gw.load_config()
+    base = Path(cfg["print"].get("pdf_dir") or "data/printed")
+    base = base if base.is_absolute() else ROOT / base
+    if pdf:
+        src = Path(pdf)
+    else:
+        cands = sorted((p for p in base.rglob("*.pdf") if not p.stem.endswith(SUFFIX)), key=lambda p: p.stat().st_mtime)
+        if not cands:
+            print(f"{base} 에 PDF 없음")
+            return 1
+        src = cands[-1]
+    name = name or _client_for_pdf(src)
+    try:
+        out = stamp_pdf(src, name, cfg.get("stamp"))
+    except StampError as e:
+        print(f"스탬프 실패: {e}")
+        return 1
+    png = render_png(out, PROBE_DIR / "stamp_sample.png")
+    print(f"원본 {src}\n스탬프 '{stamp_name(name)}' → {out}\n확인용 그림 {png} (인쇄 안 함)")
+    return 0
+
+
+def _client_for_pdf(pdf: Path) -> str:
+    """PDF 파일명 <명세표번호>_<거래처>_<금액>.pdf → DB 묶음 거래처(정식명), 없으면 파일명의 거래처 부분."""
+    no, _, rest = pdf.stem.partition("_")
+    try:
+        import sqlite3
+
+        from config.settings import settings
+        con = sqlite3.connect(settings.DB_PATH)
+        try:
+            r = con.execute("SELECT client FROM issue_file_blocks WHERE statement_no=? AND client IS NOT NULL"
+                            " ORDER BY rowid DESC LIMIT 1", (no,)).fetchone()
+        finally:
+            con.close()
+        if r and r[0]:
+            return r[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return rest.rpartition("_")[0].replace("_", " ").strip()
+
+
 def cmd_print_test() -> int:
     """여백 눈금 시험지 1장을 기본 프린터로 (gyeongri.print_margin_mm 적용) — 대기열 확인까지. 화면 필요(SumatraPDF)."""
     from gyeongri import web as gw
@@ -508,10 +558,15 @@ def cmd_print_test() -> int:
     if gw.headless_session():
         print(_no_screen("gyeongri print-test"))
         return 1
-    margin = gw.load_config().get("print_margin_mm") or {}
+    from gyeongri.stamp import stamp_for_print
+    cfg = gw.load_config()
+    margin = cfg.get("print_margin_mm") or {}
     dx, dy = margin_offset(margin)
     pdf = margin_test_pdf(PROBE_DIR / f"margin_test_{datetime.now():%Y%m%d_%H%M%S}.pdf")
-    to_print = apply_margin(pdf, margin, ROOT / "data" / "print_tmp")
+    stamped = stamp_for_print(pdf, STAMP_TEST_NAME, cfg.get("stamp"), log=print)   # 실제 인쇄와 같은 스탬프
+    if stamped != pdf:
+        print(f"거래처명 스탬프 '{STAMP_TEST_NAME}' → {stamped} (gyeongri.stamp {cfg.get('stamp')})")
+    to_print = apply_margin(stamped, margin, ROOT / "data" / "print_tmp")
     print(f"시험지 {pdf} · 여백 {margin} → 평행이동 오른쪽 {dx:+.1f}mm 위 {dy:+.1f}mm" + ("" if to_print == pdf else f" ({to_print})"))
     queue = PrinterQueue()
     ready = queue.check_ready()
