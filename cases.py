@@ -8,6 +8,7 @@ DB lines에는 사업자번호가 비어 있어, 같은 날·같은 거래처 �
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -39,14 +40,59 @@ class DbLine:
         return self.reg_no or "name:" + compact_name(self.client)[0]
 
 
+# 명세표 합계 줄: 경리나라 내려받기가 여러 줄 명세표를 첫 줄 품목 + '외 N건'·수량 1·단가=공급가 합계로 접은 것.
+# 단가가 개당 단가가 아니다 (2025-09-08 케이엠제이 'Ø80 … / 305 / 외 1건' 120,000 = 두 줄 합계) → 동일품 후보로 쓰지 않음.
+SUMMARY_RE = re.compile(r"외\s*\d+\s*건")
+
+
+def is_summary_line(ln: "DbLine") -> bool:
+    return bool(SUMMARY_RE.search(f"{ln.item} {ln.spec}"))
+
+
+# 자재 따로 결제 거래처(client_aliases.yaml material_separate)의 자재 성격 줄
+_MATERIAL_WORD_RE = re.compile(r"파이|자재|재료|소재")
+_MATERIAL_SOFT_RE = re.compile(r"소관|용접용")
+_PROCESS_RE = re.compile(r"호닝|가공|연마|보링")
+
+
+def is_material_line(item: str, spec: str) -> bool:
+    """자재 성격 줄: 품목명에 파이프·파이·자재·재료·소재 / 소관·용접용인데 작업 말(호닝·가공·연마·보링) 없음 /
+    규격이 파이프 규격 / '외 N건' 합계 줄. '소관용접후호닝'·'용접용시린더호닝'은 임가공 그대로."""
+    from feedback import is_pipe_spec
+
+    c = re.sub(r"\s+", "", item or "")
+    if _MATERIAL_WORD_RE.search(c) or is_pipe_spec(spec) or SUMMARY_RE.search(f"{item} {spec}"):
+        return True
+    return bool(_MATERIAL_SOFT_RE.search(c) and not _PROCESS_RE.search(c))
+
+
+def material_separate_regs(path=None) -> frozenset:
+    """config/client_aliases.yaml material_separate: 사업자번호 목록 (파일·구역이 없으면 빈 집합)."""
+    from pathlib import Path
+
+    import yaml
+
+    path = Path(path or Path(__file__).parent / "config" / "client_aliases.yaml")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except OSError:
+        return frozenset()
+    return frozenset(str(x).strip() for x in (data.get("material_separate") or []) if str(x or "").strip())
+
+
 def load_job_lines(con: sqlite3.Connection, start: str = "0000-00-00", end: str = "9999-99-99",
-                   official_only: bool = False) -> list[DbLine]:
+                   official_only: bool = False, material_separate=None) -> list[DbLine]:
     """lines(kind='job') + 같은 날·같은 거래처 명세표 → 사업자번호·statement_id. 날짜·id 순.
     시트 확정 줄(source='sheet', sheet_lines.py)도 포함 — official_only=True면 공식 import 줄만 (백테스트).
     파이프 판매 줄(feedback.is_pipe_line — 호닝파이프/소관파이프/H.P로 시작, 또는 작업 단어 없는 파이프 품목·규격)은
     kind와 무관하게 뺀다 — 옛 분류로
-    job이 된 호닝파이프 줄('160-190-2340')이 동일품·유사품·거래처 단가·AI 참고 사례에 섞이지 않게."""
+    job이 된 호닝파이프 줄('160-190-2340')이 동일품·유사품·거래처 단가·AI 참고 사례에 섞이지 않게.
+    material_separate(사업자번호 집합, None이면 client_aliases.yaml)의 거래처는 자재 성격 줄(is_material_line)도 뺀다."""
     from feedback import is_pipe_line
+
+    if material_separate is None:
+        material_separate = material_separate_regs()
 
     stm = defaultdict(list)
     for sid, d, client, reg, item, spec in con.execute(
@@ -68,6 +114,8 @@ def load_job_lines(con: sqlite3.Connection, start: str = "0000-00-00", end: str 
             str(pick[0][0]) if pick else "")
         regs = {c[1] for c in pick if c[1]} or name_reg.get(client, set())
         reg = reg if reg and not str(reg).startswith("동명:") else (next(iter(regs)) if len(regs) == 1 else "")
+        if reg and reg in material_separate and is_material_line(item or "", spec or ""):
+            continue
         out.append(DbLine(lid, date.fromisoformat(d), client or "", reg, item or "", spec or "", qty, up, sup, dia,
                           length, lo, hi, sid))
     return out

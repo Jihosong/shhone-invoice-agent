@@ -194,8 +194,8 @@ def test_ops_stale_same_item_passes_hint_and_cap():
 
 def test_ops_ladder_first_and_ai_failure():
     ai = StubAi()
-    price, _, st, _, _ = mk_pricer(ai).quote_job_row(job("Ø50+0.0~+0.05 / 1개"), LineIndex.build(
-        [ln(1, "2026-05-01", 45000)]), CUT)
+    price, _, st, _, _ = mk_pricer(ai).quote_job_row(job("Ø50+0.0~+0.05 / 300 / 1개"), LineIndex.build(
+        [ln(1, "2026-05-01", 45000, length=300)]), CUT)
     assert (price, st, ai.calls) == (45000, pricer.ST_QUOTED, 0)
     price, basis, st, _, _ = mk_pricer(StubAi(err="AI 일일 상한 60건 도달")).quote_job_row(
         job("Ø80 / 1개"), LineIndex.build([]), CUT)

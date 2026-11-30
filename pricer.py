@@ -446,12 +446,13 @@ class Pricer:
 
     # ------------------------------------------------------------ 임가공 (kind: job)
     def job_index(self):
-        """DB lines(kind=job) 색인. 줄 수·마지막 id가 바뀌면(import 후) 다시 만든다."""
-        from cases import LineIndex, load_job_lines
+        """DB lines(kind=job) 색인. 줄 수·마지막 id(import 후)나 client_aliases.yaml material_separate가 바뀌면 다시 만든다."""
+        from cases import LineIndex, load_job_lines, material_separate_regs
 
-        key = self.con.execute("SELECT COUNT(*), MAX(id) FROM lines WHERE kind='job'").fetchone()
+        mat = material_separate_regs()
+        key = (*self.con.execute("SELECT COUNT(*), MAX(id) FROM lines WHERE kind='job'").fetchone(), mat)
         if getattr(self, "_job_index", None) is None or self._job_index[0] != key:
-            self._job_index = (key, LineIndex.build(load_job_lines(self.con)))
+            self._job_index = (key, LineIndex.build(load_job_lines(self.con, material_separate=mat)))
         return self._job_index[1]
 
     def ai(self):
@@ -651,21 +652,24 @@ class Pricer:
         q = quote_ladder(inp, index, cutoff)
         if q.method == M_PENDING:
             head = f"{q.tag} 미결" if q.tag else "미결"   # 운영자 지시 행 → '[지시] 미결 | …'
+            pb = f"{q.note} {q.basis}" if q.note else q.basis   # [이상치 제외: …] 포함
             if self.dry_run:  # 시트에 안 쓰면 다음 바퀴에 또 미결 → 매 바퀴 API 비용. dry-run은 호출 안 함
-                return "", f"{head} | {q.basis} | dry-run AI 생략", ST_CHECK, M_PENDING, ""
+                return "", f"{head} | {pb} | dry-run AI 생략", ST_CHECK, M_PENDING, ""
             ai = self.ai()
             if ai is None:
-                return "", f"{head} | {q.basis} | AI 없음", ST_CHECK, M_PENDING, ""
+                return "", f"{head} | {pb} | AI 없음", ST_CHECK, M_PENDING, ""
             self._ai_gate()
             try:
                 caps = [c for c in (q.max_conf, max_conf, RAYDEX_MAX_CONF if rx else None) if c]
                 cap = min(caps, key=lambda c: CONF_RANK[c]) if caps else None
                 extra = {"directive": q.directive} if q.directive else {}
                 hint = " / ".join(h for h in (raydex_hint(rx) if rx else "", q.hint) if h)
+                note = q.note
                 q = ai.quote(inp, index, cutoff, hint=hint, tag=inp.client, max_conf=cap, **extra)
+                q.note = note   # '[이상치 제외: …]'는 AI 결과 산출근거에도 남김
             except AiError as e:
                 self._ai_failed(e)
-                return "", f"{head} | {q.basis} | {e}", ST_CHECK, M_PENDING, ""
+                return "", f"{head} | {pb} | {e}", ST_CHECK, M_PENDING, ""
         elif q.unit_price is None and not q.item_prices:
             # 계산할 수 없는 운영자 지시 ('[지시: cm²당 20원 — 기장 없음]') → 단가 없이 견적확인필요
             return "", q.label(), ST_CHECK, q.method, ""
@@ -706,7 +710,7 @@ class Pricer:
                 self._ai_gate()
                 try:
                     for i, q in zip(pending, ai.quote_multi(inp, segs, qs, index, cutoff, tag=inp.client)):
-                        qs[i] = q
+                        q.note, qs[i] = qs[i].note, q   # '[이상치 제외: …]' 유지
                 except AiError as e:
                     self._ai_failed(e)
                     why = str(e)

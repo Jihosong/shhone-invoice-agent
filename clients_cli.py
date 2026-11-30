@@ -73,7 +73,7 @@ def print_find(con: sqlite3.Connection, query: str, year: str) -> None:
 
 
 # ---------------------------------------------------------------- aliases check
-SECTIONS = ("normalize", "aliases", "homonyms", "manual_clients")
+SECTIONS = ("normalize", "aliases", "homonyms", "manual_clients", "material_separate")
 EMPTY = ("", "~", "null")
 
 
@@ -244,6 +244,23 @@ def check_aliases(path: Path, con: sqlite3.Connection) -> list[tuple[int, str, s
         if by_key.get(mkey):
             problems.append((line, "안내", f"수동처리 '{label}' 가 등록명 '{by_key[mkey][0]}' 과 같은 표기 — 수동처리가 우선"))
         register(line, label, mkey, "manual:" + label)
+
+    # ---- material_separate: 사업자번호 목록 (자재 따로 결제 거래처)
+    mnode = nodes.get("material_separate")
+    if isinstance(mnode, yaml.SequenceNode):
+        seen_regs = set()
+        for item in mnode.value:
+            line = item.start_mark.line + 1
+            reg = str(item.value or "").strip() if isinstance(item, yaml.ScalarNode) else ""
+            if not REG_NO_RE.match(reg):
+                problems.append((line, "오류", f"material_separate {reg!r}: 사업자번호 000-00-00000 형식이어야 함"))
+            elif reg in seen_regs:
+                problems.append((line, "경고", f"material_separate {reg}: 두 번 적힘"))
+            elif reg not in regs:
+                problems.append((line, "경고", f"material_separate {reg}: 거래처 마스터에 없는 번호"))
+            seen_regs.add(reg)
+    elif mnode is not None and not (isinstance(mnode, yaml.ScalarNode) and mnode.value in EMPTY):
+        problems.append((mnode.start_mark.line + 1, "오류", "'material_separate:' 아래는 '- 사업자번호' 목록이어야 함"))
     return sorted(problems)
 
 

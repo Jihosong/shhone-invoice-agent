@@ -38,7 +38,7 @@ def raise_history(rates=(0.10, 0.10, 0.10)):
 
 # ---------------------------------------------------------------- 기간 정책
 @pytest.mark.parametrize("d,months,method,price,conf,basis", [
-    ("2026-01-01", 5, M_SAME, 40000, "high", "2026-01-01 40,000원 Ø50 1개"),
+    ("2026-01-01", 5, M_SAME, 40000, "mid", "2026-01-01 40,000원 Ø50 1개 / 기장 없음(시트) → 최대 mid"),
     ("2025-09-01", 9, M_SAME, 40000, "mid", "직전 2025-09, 동결 유지 — 확인 / 2025-09-01 40,000원"),
     ("2025-04-01", 14, M_SAME, 42000, "mid", "직전 40,000 (2025-04) → +5% 인상 제안 / 2025-04-01 40,000원"),
     ("2023-12-01", 30, M_PENDING, None, None, "동일품 미확정 (직전 동일품 단가 40,000원 (2023-12-01, 1개)"),
@@ -67,7 +67,7 @@ def test_freeze_confidence_switch(tmp_path, monkeypatch):
     assert pricer_job.freeze_conf(tmp_path / "없음.yaml") == "mid"
     # high로 바꾸면 견적완료 대상(high), 근거에 '확인' 없음
     monkeypatch.setattr(pricer_job, "FREEZE_CONF", "high")
-    got = q(job("Ø50+0.0~+0.05 / 1개"), [ln(1, "2025-09-01", 40000)])
+    got = q(job("Ø50+0.0~+0.05 / 300 / 1개"), [ln(1, "2025-09-01", 40000, length=300)])
     assert (got.confidence, got.unit_price) == ("high", 40000)
     assert got.basis.startswith("직전 2025-09, 동결 유지 / ")
 

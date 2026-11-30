@@ -89,7 +89,8 @@ def test_backtest_picks_item_price_by_line_dia():
 
 # ---------------------------------------------------------------- b. 동일품
 def test_same_item_most_recent_high():
-    got = q(job("Ø50.2+0.0~+0.05 / 1개"), [ln(1, "2026-01-05", 40000), ln(2, "2026-03-01", 45000)])
+    got = q(job("Ø50.2+0.0~+0.05 / 300 / 1개"),
+            [ln(1, "2026-01-05", 40000, length=300), ln(2, "2026-03-01", 45000, length=300)])
     assert (got.method, got.unit_price, got.confidence, got.ref_line_id) == (M_SAME, 45000, "high", 2)
     assert got.basis.startswith("2026-03-01 45,000원")
 
@@ -104,10 +105,12 @@ def test_same_item_cutoff_and_exclude():
     ("Ø50.3+0.0~+0.05 / 1개", ln(1, "2026-01-01", 1000), True),       # 구경 +0.3
     ("Ø50.4+0.0~+0.05 / 1개", ln(1, "2026-01-01", 1000), False),      # 구경 +0.4
     ("Ø50+0.0~+0.03 / 1개", ln(1, "2026-01-01", 1000), False),        # 공차 다름
-    ("Ø50 / 1개", ln(1, "2026-01-01", 1000), True),                   # 공차 한쪽만 → 비교 안 함
+    ("Ø50 / 1개", ln(1, "2026-01-01", 1000), False),                  # 기장·공차 대조 없음 = 구경만 같음 → 아님
+    ("Ø50 / 300 / 1개", ln(1, "2026-01-01", 1000, length=300), True),  # 공차 한쪽만 → 비교 안 함 (기장 같음)
     ("Ø50+0.0~+0.05 / 300 / 1개", ln(1, "2026-01-01", 1000, length=314), True),   # 기장 +4.7%
     ("Ø50+0.0~+0.05 / 300 / 1개", ln(1, "2026-01-01", 1000, length=320), False),  # 기장 +6.7%
-    ("Ø50+0.0~+0.05 / 300 / 1개", ln(1, "2026-01-01", 1000), True),               # 기장 한쪽만
+    ("Ø50+0.0~+0.05 / 300 / 1개", ln(1, "2026-01-01", 1000), False),              # 시트에만 기장 → 아님
+    ("Ø50+0.0~+0.05 / 1개", ln(1, "2026-01-01", 1000, length=300), True),          # 명세표에만 기장 (mid)
     ("막힘 Ø50+0.0~+0.05 / 1개", ln(1, "2026-01-01", 1000), False),   # 키워드 {막힘} ≠ {}
     ("막힘 Ø50+0.0~+0.05 / 1개", ln(1, "2026-01-01", 1000, item="막힘형 시린더"), True),
     ("긴급 Ø50+0.0~+0.05 / 1개", ln(1, "2026-01-01", 1000), True),    # 긴급은 품목 키워드 아님
@@ -159,12 +162,13 @@ def test_same_item_by_name_when_no_reg():
     ("2024-05-31", M_PENDING, None, None),     # 731일 — 24개월 초과 → AI
 ])
 def test_same_item_period_boundaries(d, method, conf, price):
-    got = q(job("Ø50+0.0~+0.05 / 1개"), [ln(1, d, 100000)])
+    got = q(job("Ø50+0.0~+0.05 / 300 / 1개"), [ln(1, d, 100000, length=300)])
     assert (got.method, got.confidence, got.unit_price) == (method, conf, price)
 
 
 def test_same_item_period_basis():
-    assert q(job("Ø50+0.0~+0.05 / 1개"), [ln(1, "2025-11-30", 1000)]).confidence == "high"  # 183일 = 6개월 이내
+    assert q(job("Ø50+0.0~+0.05 / 300 / 1개"),
+             [ln(1, "2025-11-30", 1000, length=300)]).confidence == "high"  # 183일 = 6개월 이내
     assert "동결" not in q(job("Ø50+0.0~+0.05 / 1개"), [ln(1, "2026-05-01", 1000)]).basis
     assert q(job("Ø50+0.0~+0.05 / 1개"), [ln(1, "2025-09-15", 40000)]).basis.startswith("직전 2025-09, 동결 유지")
     got = q(job("Ø50+0.0~+0.05 / 1개"), [ln(1, "2025-03-15", 40000)])
@@ -180,7 +184,7 @@ def test_same_item_over_24_months_goes_to_ai_with_hint():
 
 @pytest.mark.parametrize("qty,method", [(3, M_PENDING), (2, M_SAME), (1, M_SAME)])
 def test_same_item_qty_ratio_up(qty, method):
-    got = q(job(f"Ø50+0.0~+0.05 / {qty}개"), [ln(1, "2026-01-01", 410000, qty=1)])
+    got = q(job(f"Ø50+0.0~+0.05 / 300 / {qty}개"), [ln(1, "2026-01-01", 410000, qty=1, length=300)])
     assert got.method == method
     if method == M_SAME:
         assert got.confidence == "high"
@@ -190,7 +194,7 @@ def test_same_item_qty_ratio_down_and_hint():
     got = q(job("Ø50+0.0~+0.05 / 3개"), [ln(7, "2026-01-01", 410000, qty=9)])
     assert (got.method, got.unit_price, got.ref_line_id) == (M_PENDING, None, 7)
     assert got.hint.startswith("직전 동일품 단가 410,000원 (2026-01-01, 9개) / 이번 3개 — 수량 차이 큼")
-    assert q(job("Ø50+0.0~+0.05 / 4개"), [ln(1, "2026-01-01", 1000, qty=9)]).confidence == "high"
+    assert q(job("Ø50+0.0~+0.05 / 300 / 4개"), [ln(1, "2026-01-01", 1000, qty=9, length=300)]).confidence == "high"
 
 
 @pytest.mark.parametrize("text,kw", [
