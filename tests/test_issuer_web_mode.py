@@ -1,6 +1,7 @@
 """발행기 web 모드 (issue.mode: web): outbox 파일을 만든 자리에서 자동 업로드 — 브라우저는 가짜(uploader mock).
 
-성공 / 실패 / 불명 / 중복 의심 / 화면 없음 경로, 실패 뒤 자동 재시도 없음·사람 마감(1단계 후퇴), 문자 문구, 일일 요약 집계.
+성공 / 실패 / 불명 / 중복 의심 / 화면 없음 경로, 등록 전 단계 실패는 5분 뒤 자동 재시도 1회·등록 뒤 실패는 재시도 없음·
+사람 마감(1단계 후퇴), 문자 문구, 일일 요약 집계.
 """
 import schema
 from datetime import date, datetime
@@ -126,7 +127,7 @@ def test_success_color_failure_noted(tmp_path):
 
 
 # ---------------------------------------------------------------- 실패·불명 → 1단계로 후퇴
-@pytest.mark.parametrize("status, step, label", [("실패", "compare", "대조"), ("실패", "excel_upload", "엑셀일괄등록 이동"),
+@pytest.mark.parametrize("status, step, label", [("실패", "compare", "대조"), ("실패", "save", "저장"),
                                                  ("불명", "save", "저장 — 결과 불명")])
 def test_failure_keeps_file_and_pending_tags_basis(tmp_path, status, step, label):
     rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader(status, step))
@@ -287,3 +288,85 @@ def test_headless_session_detection():
     assert headless_session({"SSH_CONNECTION": "1 2 3 4"}, session_id=1)
     assert headless_session({}, session_id=0)
     assert not headless_session({}, session_id=1)
+
+
+# ---------------------------------------------------------------- 등록 전 단계 실패 → 5분 뒤 자동 재시도 1회 (2026-11-30)
+def _age(rig, name, minutes):
+    """'재시도 대기' 기록 시각을 minutes 분 전으로."""
+    from datetime import timedelta
+    at = (datetime.now() - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+    rig.w.con.execute("UPDATE issue_files SET auto_at=? WHERE file_name=?", (at, name))
+    rig.w.con.commit()
+
+
+@pytest.mark.parametrize("step", ["login", "excel_upload", "upload", "file_chooser", "open", "list", "timeout"])
+def test_pre_save_failure_waits_then_retry_succeeds(tmp_path, step):
+    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("실패", step))
+    name = path.name
+    assert auto(rig, name)[0] == "재시도 대기" and notifier.sent == []          # 문자 아직 없음
+    assert rig.col("status") == [ST_PENDING] and path.exists()
+    import re
+    assert re.search(r"\[자동업로드 재시도 대기 \d\d:\d\d\]$", rig.col("basis")[0])
+    rig.cycle()                                                                     # 5분 전 → 그대로
+    assert FakeUploader.calls == [name]
+    _age(rig, name, 6)
+    rig.up = FakeUploader()                                                         # 이번엔 성공
+    rig.cycle()
+    assert FakeUploader.calls == [name, name]
+    assert rig.col("status") == [ST_ISSUED] and auto(rig, name)[0] == "성공"
+    assert "재시도 대기" not in rig.col("basis")[0]
+    assert len(notifier.sent) == 1 and notifier.sent[0].startswith("[삼화AI] 명세표 등록:")
+    rig.cycle()
+    assert FakeUploader.calls == [name, name]
+
+
+def test_retry_fails_again_sends_failure_once(tmp_path):
+    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("실패", "login"))
+    name = path.name
+    _age(rig, name, 5)
+    rig.cycle()
+    assert FakeUploader.calls == [name, name]
+    assert auto(rig, name)[:2] == ("실패", "로그인")
+    basis = rig.col("basis")[0]
+    assert basis.endswith("[자동업로드 실패: 로그인]") and "재시도 대기" not in basis
+    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패(로그인) — 직접 업로드 필요: {name}"]
+    _age(rig, name, 30)
+    rig.cycle()
+    assert FakeUploader.calls == [name, name]                                     # 세 번째는 없음
+
+
+def test_post_save_failure_no_retry(tmp_path):
+    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("불명", "timeout"))   # 저장 누른 뒤 시간 초과
+    assert auto(rig, path.name)[0] == "불명" and len(notifier.sent) == 1
+    _age(rig, path.name, 10)
+    rig.cycle()
+    assert FakeUploader.calls == [path.name]
+
+
+def test_retry_cancelled_when_human_closed_meanwhile(tmp_path):
+    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("실패", "excel_upload"))
+    rig.set(2, "author", "AI")          # 사람이 직접 올리고 작성자 AI
+    rig.cycle()
+    _age(rig, path.name, 6)
+    rig.cycle()
+    assert FakeUploader.calls == [path.name] and notifier.sent == []
+    assert auto(rig, path.name)[0] == "실패" and "재시도 취소" in auto(rig, path.name)[1]
+
+
+def test_retry_survives_restart(tmp_path):
+    rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader("실패", "login"))
+    rig.iss = Issuer(rig.iss.cfg, rig.w.con, today=ti.TODAY)       # 에이전트 재시작 — 기억은 DB에만
+    rig.up = FakeUploader()
+    rig.iss.web_uploader_factory = lambda: rig.up
+    rig.iss.web_headless = lambda: False
+    _age(rig, path.name, 6)
+    rig.cycle()
+    assert FakeUploader.calls == [path.name, path.name] and rig.col("status") == [ST_ISSUED]
+
+
+def test_pre_save_failure_classifier():
+    assert web_mode.pre_save_failure({"status": "실패", "step": "login"})
+    assert web_mode.pre_save_failure({"status": "실패", "step": "timeout"})
+    assert not web_mode.pre_save_failure({"status": "불명", "step": "timeout"})
+    for step in ("save", "verify", "compare", "duplicate", "exception", "read_file"):
+        assert not web_mode.pre_save_failure({"status": "실패", "step": step})

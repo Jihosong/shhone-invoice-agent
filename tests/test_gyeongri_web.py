@@ -246,3 +246,115 @@ def test_load_config_defaults_and_override(tmp_path):
     assert c["print"]["path"] == gw.DEFAULTS["print"]["path"]
     assert c["menu"]["statement_list"] == [["거래처", "매출거래명세표"]]
     assert gw.load_config(tmp_path / "없음.yaml")["main_url"] == MAIN
+
+
+# ---------------------------------------------------------------- 로그인 대기·재시도 · 실패 글자 (2026-11-30)
+def _web(tmp_path=None):
+    from pathlib import Path
+    w = gw.GyeongriWeb(cfg={"main_url": "https://x/main", "login_url": "https://x/login", "menu": {}},
+                       out_dir=Path(tmp_path) if tmp_path else gw.PROBE_DIR)
+    w._main_page = lambda: None
+    return w
+
+
+def test_login_retries_once_after_failure():
+    w = _web()
+    calls = []
+
+    def once(timeout_s, reload=False):
+        calls.append((timeout_s, reload))
+        return gw.StepResult(len(calls) == 2, "로그인 완료" if len(calls) == 2 else "40초 안에 메인 화면 도달 못 함",
+                             data={"step": "login"})
+    w._login_once = once
+    res = w.ensure_logged_in(retry_gap=0)
+    assert res.ok and "2번째 시도" in res.note
+    assert calls == [(gw.LOGIN_WAIT_SEC, False), (gw.LOGIN_WAIT_SEC, True)]
+    assert gw.LOGIN_WAIT_SEC == 40 and gw.LOGIN_FORM_SEC == 40 and gw.LOGIN_RETRY_GAP == 20
+
+
+def test_login_two_failures_reports_both():
+    w = _web()
+    w._login_once = lambda timeout_s, reload=False: gw.StepResult(False, "2차" if reload else "1차", data={"step": "login"})
+    res = w.ensure_logged_in(retry_gap=0)
+    assert not res.ok and res.note.startswith("2회 시도 실패 — 2차") and "(1차: 1차)" in res.note
+
+
+def test_login_password_error_not_retried():
+    w = _web()
+    calls = []
+
+    def once(timeout_s, reload=False):
+        calls.append(1)
+        return gw.StepResult(False, "비밀번호 오류", data={"step": "login", "password": True, "no_retry": True})
+    w._login_once = once
+    assert not w.ensure_logged_in(retry_gap=0).ok and calls == [1]
+
+
+def test_login_time_not_counted_against_upload_limit():
+    import time as _t
+    w = _web()
+
+    def once(timeout_s, reload=False):
+        assert w._limit_end - _t.monotonic() > 100   # 로그인 중엔 넉넉한 상한
+        _t.sleep(0.2)
+        return gw.StepResult(True, "로그인 완료")
+    w._login_once = once
+    with w.limit(1):
+        w.begin_step("login")
+        before = w._limit_end
+        assert w.ensure_logged_in(retry_gap=0).ok
+        assert w._limit_end >= before + 0.2           # 로그인에 쓴 시간만큼 전체 상한을 미룸
+
+
+def test_menu_session_lost_relogin_and_retry():
+    w = _web()
+    w.cfg["menu"] = {"excel_upload": [["거래처", "엑셀일괄등록"]]}
+    tries = []
+    w.run_paths = lambda paths: (tries.append(1), gw.StepResult(len(tries) == 2, "거래처 → 엑셀일괄등록"))[1]
+    w.state = lambda: "login"
+    w.ensure_logged_in = lambda: gw.StepResult(True, "로그인 완료")
+    assert w.goto_menu("excel_upload").ok and len(tries) == 2
+
+
+def test_menu_session_lost_relogin_fails_is_login_step():
+    w = _web()
+    w.run_paths = lambda paths: gw.StepResult(False, "거래처 ('거래처'까지)")
+    w.state = lambda: "login"
+    w.ensure_logged_in = lambda: gw.StepResult(False, "2회 시도 실패")
+    res = w.goto_menu("excel_upload")
+    assert not res.ok and res.data["step"] == "login"
+
+
+class _Frame:
+    def __init__(self, text):
+        self.text = text
+
+    def evaluate(self, js, *a):
+        return self.text
+
+
+class _Page:
+    url = "https://x/main"
+
+    def __init__(self, frames):
+        self.frames = frames
+
+    def title(self):
+        return "경리나라"
+
+
+def test_fail_writes_visible_text_next_to_screenshot(tmp_path):
+    w = _web(tmp_path)
+    w.page = _Page([_Frame("\n".join(["아이디 또는 이메일 입력", "", "  비밀번호   입력 "] + [f"줄{i}" for i in range(50)])),
+                    _Frame("프레임2")])
+    w._visible_password = lambda: ("fr", "loc")
+    shot = tmp_path / "fail_20261130_124621.png"
+    w.screenshot = lambda name, page=None: (shot.write_bytes(b""), str(shot))[1]
+    w.dialogs = [{"message": "세션이 만료되었습니다"}]
+    res = w._fail("login", "40초 안에 메인 화면 도달 못 함")
+    txt = (tmp_path / "fail_20261130_124621.txt").read_text(encoding="utf-8").splitlines()
+    assert not res.ok and txt[0] == "단계: login" and "주소: https://x/main" in txt and "비번 칸 보임: 예" in txt
+    assert "최근 알림: 세션이 만료되었습니다" in txt
+    i = txt.index("--- 보이는 글자 상위 30줄 ---")
+    body = txt[i + 1:]
+    assert len(body) == 30 and body[:2] == ["아이디 또는 이메일 입력", "비밀번호 입력"] and "프레임2" not in body

@@ -5,8 +5,10 @@ Issuer.bundle 이 파일을 만든 직후 handle_new_file() 을 부른다(파일
   (시트 쓰기는 SheetWriter) · 임가공 줄 즉시 학습 · 명세표 메모 색 노랑(인쇄 대기 표시) · 문자 1번
   "[삼화AI] 명세표 등록: (주)선기산업 525,800 외 N장 — 인쇄 대기(노랑)".
 - 실패·불명: 파일은 outbox 그대로, 상태 명세표발행대기 유지, 산출근거 끝 "[자동업로드 실패: 단계명]", 문자 4번
-  "[삼화AI] 자동 업로드 실패(단계명) — 직접 업로드 필요: 파일명". 같은 파일은 자동으로 다시 시도하지 않는다
-  (업로드는 파일을 만든 직후 한 번뿐) — 사람이 agent.py gyeongri upload <파일> 로 재시도하거나 직접 올리고 작성자 AI(1단계 마감).
+  "[삼화AI] 자동 업로드 실패(단계명) — 직접 업로드 필요: 파일명". 단, 등록(저장) 버튼을 누르기 전 단계(크롬 열기·로그인·
+  메뉴 이동·목록 조회·파일 선택) 실패는 중복 위험이 없으므로 issue.upload_retry_min(기본 5)분 뒤 자동으로 한 번 더 —
+  그동안 auto_status '재시도 대기'·산출근거 "[자동업로드 재시도 대기 12:52]", 문자 없음. 다시 실패하면 그때 실패 문자.
+  저장을 누른 뒤의 실패·불명은 재시도 없음 — 사람이 agent.py gyeongri upload <파일> 로 재시도하거나 직접 올리고 작성자 AI.
 - 중복 의심(명세표 일자=발행일 목록에 같은 거래처·같은 합계가 있는데 우리가 기록한 명세표번호가 아님): 업로드 안 함,
   파일·상태 그대로 + 산출근거 "[자동업로드 실패: 중복 의심 — 확인]", 문자 "[삼화AI] 자동 업로드 중단(중복 의심 — 확인): 파일명 …".
 - issue.auto_print: true 면 성공 직후 그 명세표들을 바로 인쇄(gyeongri/print_flow.py): 인쇄 성공 → 색 초록·명세표인쇄완료(AI)·
@@ -16,8 +18,12 @@ Issuer.bundle 이 파일을 만든 직후 handle_new_file() 을 부른다(파일
 """
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 from loguru import logger
@@ -28,6 +34,12 @@ from watcher import SheetWriter, with_block_tag
 PREFIX = notifier.PREFIX
 FAIL_TAG = "[자동업로드 실패: {step}]"
 HOLD_TAG = "[자동업로드 보류: 화면 없음]"
+RETRY_TAG = "[자동업로드 재시도 대기 {at}]"
+RETRY_RE = re.compile(r"\s*\[자동업로드 재시도 대기 \d{1,2}:\d{2}\]")
+RETRY_STATUS = "재시도 대기"
+# 등록(저장) 버튼을 누르기 전 단계 — 실패해도 경리나라에 아무것도 안 들어갔으므로 자동 재시도 안전
+PRE_SAVE_STEPS = frozenset({"open", "login", "security", "popups", "find", "list", "list_dates", "statement_list",
+                            "excel_upload", "upload", "file_chooser"})
 
 STEP_LABELS = {  # upload_file 단계 → 사람이 읽을 단계명
     "read_file": "파일 읽기", "open": "크롬 열기", "login": "로그인", "duplicate": "중복 확인", "find": "목록 조회",
@@ -49,6 +61,15 @@ def auto_print(cfg: dict) -> bool:
 
 def step_label(step: str) -> str:
     return STEP_LABELS.get(step or "", step or "알 수 없음")
+
+
+def retry_minutes(cfg: dict) -> float:
+    return float((cfg.get("issue") or {}).get("upload_retry_min", 5))
+
+
+def pre_save_failure(res: dict) -> bool:
+    """등록 버튼을 누르기 전 단계의 실패인가 (시간 초과도 저장 전이면 status '실패' — 저장 뒤면 '불명')."""
+    return res.get("status") == "실패" and res.get("step") in (PRE_SAVE_STEPS | {"timeout"})
 
 
 # ---------------------------------------------------------------- 문자 문구
@@ -250,7 +271,7 @@ def _stmt_dicts(cands) -> list[dict]:
 
 
 def _tag_basis(issuer, snapshots: dict, cands, tag: str) -> None:
-    """산출근거 끝에 tag (이미 있으면 그대로). SheetWriter로."""
+    """산출근거 끝에 tag (이미 있으면 그대로, '[자동업로드 재시도 대기 …]'는 뗌 — tag '' 면 떼기만). SheetWriter로."""
     by_sheet: dict[str, list] = {}
     for c in cands:
         by_sheet.setdefault(c.sheet, []).append(c)
@@ -264,16 +285,20 @@ def _tag_basis(issuer, snapshots: dict, cands, tag: str) -> None:
                 cur = issuer._cell(scfg, r, "basis")
                 head = (r.get("block_tag") or "") + f" [→ {c.file_name}]" if getattr(c, "file_name", None) else ""
                 base = with_block_tag(head.strip(), cur) if head.strip() else cur
-                if tag in base:
+                base = RETRY_RE.sub("", base).strip()   # 재시도 대기 표시는 다음 결과로 바뀜 (tag '' = 떼기만)
+                new = base if not tag or tag in base else f"{base} {tag}".strip()
+                if new == cur:
                     continue
-                writer.add(r["rownum"], "basis", f"{base} {tag}".strip(), r["row"], row_id=r["row_id"])
+                writer.add(r["rownum"], "basis", new, r["row"], row_id=r["row_id"])
         writer.flush(snapshots[key]["ws"], issuer.dry_run)
 
 
 def handle_new_file(issuer, path: Path, cands, snapshots: dict,
                     uploader_factory: Callable[[], object] | None = None,
-                    headless: Callable[[], bool] | None = None) -> str:
-    """bundle 이 만든 파일 하나를 자동 업로드하고 결과대로 기록. → 결과 상태 (성공·실패·불명·중복 의심·보류)."""
+                    headless: Callable[[], bool] | None = None, retry: bool = False,
+                    now: datetime | None = None) -> str:
+    """bundle 이 만든 파일 하나를 자동 업로드하고 결과대로 기록. → 결과 상태 (성공·실패·불명·중복 의심·보류·재시도 대기).
+    retry=True 는 retry_pending_uploads 의 두 번째 시도 — 또 실패하면 재시도 없이 실패 문자."""
     from gyeongri import record
     from gyeongri.web import headless_session
     con: sqlite3.Connection = issuer.con
@@ -304,6 +329,8 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
             assigned, missing = record.match_blocks(blocks, res.get("matched") or [])
             for b in missing:
                 logger.warning("issuer web 모드: {} 묶음 {} 명세표번호 못 짝지음 — 시트 확인 필요", name, b["block_id"])
+            if retry:
+                _tag_basis(issuer, snapshots, cands, "")   # '[자동업로드 재시도 대기 …]' 떼기
             _finish(issuer, snapshots, cands, name, assigned, path)
             color_ok = up.set_color([b["no"] for b in assigned], {b["no"]: b["block_date"] for b in assigned}) \
                 if assigned else False
@@ -320,6 +347,16 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
                 return "성공"
             notifier.uploaded(success_message(ours, color_ok=color_ok))
             return "성공"
+        if not retry and pre_save_failure(res):
+            # 등록 버튼 전 단계 실패 → 중복 위험 없음: N분 뒤 한 번 더 (문자는 그때도 실패하면)
+            now = now or datetime.now()
+            at = now + timedelta(minutes=retry_minutes(issuer.cfg))
+            label = step_label(step)
+            record.set_auto_status(con, name, RETRY_STATUS, label, now=now.isoformat(timespec="seconds"))
+            _tag_basis(issuer, snapshots, cands, RETRY_TAG.format(at=at.strftime("%H:%M")))
+            logger.warning("issuer web 모드: {} 자동 업로드 실패({}) — 등록 전 단계라 {} 에 자동 재시도. {} {}", name, label,
+                           at.strftime("%H:%M"), res.get("note", ""), res.get("screenshot", ""))
+            return RETRY_STATUS
         # 실패·불명·중복 의심 → 1단계로 후퇴 (파일·상태 그대로)
         label = step_label("duplicate" if status == "중복 의심" else step) + (" — 결과 불명" if status == "불명" else "")
         record.set_auto_status(con, name, status or "실패", label)
@@ -334,6 +371,79 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
             up.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _rebuild_cands(issuer, name: str, snapshots: dict):
+    """재시도할 파일의 묶음들을 DB(issue_file_blocks) + 이번 바퀴 스냅숏 행으로 다시 → (cands, 이유).
+    시트 스냅숏이 없으면 (None, '') = 다음 바퀴로 미룸. 행이 없어졌거나 상태가 명세표발행대기가 아니거나 작성자가 있으면
+    (None, 이유) = 사람이 손댄 것 → 재시도 취소."""
+    from issuer.outbox import Candidate
+    from watcher import ST_PENDING
+    cands = []
+    for key, tab, bid, client, reg_no, bdate, supply, tax, row_ids in issuer.con.execute(
+            "SELECT sheet, tab, block_id, client, reg_no, block_date, supply, tax, row_ids FROM issue_file_blocks"
+            " WHERE file_name=? AND removed_at IS NULL ORDER BY rowid", (name,)).fetchall():
+        snap = snapshots.get(key)
+        if not snap or key not in issuer.cfg["sheets"]:
+            return None, ""
+        scfg = issuer.cfg["sheets"][key]
+        by_id = {r["row_id"]: r for r in snap["rows"]}
+        rows = [by_id.get(i) for i in json.loads(row_ids or "[]")]
+        if not rows or any(r is None for r in rows):
+            return None, f"묶음 {bid} 행이 시트에서 없어짐"
+        if any(r["status"] != ST_PENDING for r in rows):
+            return None, f"묶음 {bid} 상태가 바뀜"
+        if any(issuer._cell(scfg, r, "author") or r.get("author") for r in rows):
+            return None, f"묶음 {bid} 작성자 있음"
+        st = SimpleNamespace(block_id=bid, client=client, reg_no=reg_no, day=date.fromisoformat(bdate),
+                             supply=int(supply or 0), tax=int(tax or 0))
+        cands.append(Candidate(key, tab, rows, st))
+    if not cands:
+        return None, "파일에 묶음 없음"
+    return cands, ""
+
+
+def retry_pending_uploads(issuer, snapshots: dict, uploader_factory=None, headless=None,
+                          now: datetime | None = None) -> list[str]:
+    """'재시도 대기' 파일 중 실패 뒤 upload_retry_min 분이 지난 것을 한 번 더 업로드 (발행기 바퀴마다). DB에 남으므로
+    에이전트를 다시 켜도 이어서 함. 그사이 사람이 손댔으면(행 상태·작성자·삭제·파일 이동) 재시도 취소(문자 없음).
+    → 처리한 파일 이름들."""
+    from gyeongri import record
+    con = issuer.con
+    record.require_upload_columns(con)
+    now = now or datetime.now()
+    wait = timedelta(minutes=retry_minutes(issuer.cfg))
+    done = []
+    for name, path, step_lbl, at in con.execute(
+            "SELECT file_name, path, auto_step, auto_at FROM issue_files WHERE auto_status=? ORDER BY auto_at",
+            (RETRY_STATUS,)).fetchall():
+        try:
+            if now - datetime.fromisoformat(at) < wait:
+                continue
+        except (TypeError, ValueError):
+            pass
+        label = step_lbl or "알 수 없음"
+        cands, why = _rebuild_cands(issuer, name, snapshots)
+        if cands is None and not why:
+            continue   # 이번 바퀴에 그 시트를 못 읽음 → 다음 바퀴
+        p = Path(path or "")
+        if cands is not None and not p.is_file():
+            cands, why = None, "outbox 파일 없음"
+        if cands is None:
+            # 기다리는 사이 사람이 손댐(직접 올리고 작성자 입력·행 삭제·파일 이동) → 올리지 않음. 문자 없음(사람이 처리 중)
+            logger.warning("issuer web 모드: {} 자동 재시도 취소 — {} (사람이 처리한 것으로 봄)", name, why)
+            record.set_auto_status(con, name, "실패", f"{label} — 재시도 취소({why})")
+            done.append(name)
+            continue
+        logger.info("issuer web 모드: {} 자동 재시도 (1차 실패: {})", name, label)
+        try:
+            handle_new_file(issuer, p, cands, snapshots, uploader_factory, headless, retry=True)
+        except Exception:
+            logger.exception("issuer web 모드: {} 재시도 중 예외 — 직접 업로드 필요", name)
+            record.set_auto_status(con, name, "실패", "예외")
+            notifier.upload_failed(failure_message("예외", name))
+        done.append(name)
+    return done
 
 
 def _finish(issuer, snapshots, cands, name, assigned, path: Path) -> None:

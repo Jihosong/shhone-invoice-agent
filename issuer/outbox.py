@@ -172,6 +172,10 @@ class Issuer:
         path = self.bundle(snapshots, out_dir, only) if bundle else None
         if self.mode == "web" and not self.dry_run:
             from issuer import web_mode
+            try:   # 등록 전 단계에서 실패해 '재시도 대기'인 파일 — 5분 지나면 한 번 더
+                web_mode.retry_pending_uploads(self, snapshots, self.web_uploader_factory, self.web_headless)
+            except Exception:
+                logger.exception("자동 업로드 재시도 실패")
             try:   # 인쇄는 됐는데 색(초록)이 안 바뀐 명세표 — 간격마다 다시 (대상 없으면 브라우저 안 엶)
                 web_mode.retry_print_colors(self, self.color_retry_web, self.web_headless)
             except Exception:

@@ -33,6 +33,20 @@ SHEETS_YAML = ROOT / "config" / "sheets.yaml"
 PROBE_DIR = ROOT / "data" / "probe"
 STEP_SEC = 90      # 단계 하나(열기·로그인·중복 확인·파일 넣기·대조·저장·확인·색) 상한, playwright 기본 timeout도 이 값
 UPLOAD_SEC = 180   # 업로드 전체(upload_file) 상한 — 넘으면 '실패(시간 초과)' (저장 누른 뒤면 '불명')
+LOGIN_FORM_SEC = 40    # 로그인 폼(비번 칸)이 늦게 뜨는 경우 최대 대기
+LOGIN_WAIT_SEC = 40    # 로그인 제출 뒤 메인 화면(main_url) 최대 대기
+LOGIN_RETRY_GAP = 20   # 로그인 실패 뒤 다시 시도까지 (총 2회)
+LOGIN_MAX_SEC = 2 * (30 + 30 + LOGIN_FORM_SEC + 30 + LOGIN_WAIT_SEC) + LOGIN_RETRY_GAP   # 로그인 중 limit() 상한 대신
+FAIL_TEXT_LINES = 30   # 실패 때 fail_<시각>.txt 에 남길 보이는 글자 줄 수
+
+
+def _progress(what: str) -> None:
+    """감시견(hangwatch)에 소식 — 로그인 대기·재시도가 길어도 멈춤으로 오인하지 않게. 감시견 없으면 아무것도 안 함."""
+    try:
+        import hangwatch
+        hangwatch.progress(what)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class StepTimeout(Exception):
@@ -1000,8 +1014,43 @@ class GyeongriWeb:
                 shot = self.screenshot("fail")
             except Exception:  # noqa: BLE001
                 shot = ""
+            if shot:
+                try:
+                    self._write_fail_text(Path(shot).with_suffix(".txt"), name, reason)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("실패 글자 기록 못 함: {}", e)
         logger.warning("{} 실패: {} {}", name, reason, shot)
         return StepResult(False, reason, shot, data={"step": name})
+
+    def visible_lines(self, limit: int = FAIL_TEXT_LINES, page=None) -> list[str]:
+        """작업 창(모든 프레임)의 보이는 글자 줄 — 빈 줄 빼고 위에서 limit 줄. 입력칸 값(비번)은 innerText에 안 나옴."""
+        out: list[str] = []
+        for fr in self._frames(page):
+            try:
+                txt = fr.evaluate("() => document.body ? document.body.innerText : ''") or ""
+            except Exception:  # noqa: BLE001
+                continue
+            for ln in txt.splitlines():
+                ln = " ".join(ln.split())
+                if ln:
+                    out.append(ln)
+                    if len(out) >= limit:
+                        return out
+        return out
+
+    def _write_fail_text(self, path: Path, name: str, reason: str) -> None:
+        """fail_<시각>.png 옆 fail_<시각>.txt: 단계·사유·주소·제목·알림·보이는 글자 상위 FAIL_TEXT_LINES 줄."""
+        try:
+            title = self.page.title()
+        except Exception:  # noqa: BLE001
+            title = ""
+        head = [f"단계: {name}", f"사유: {reason}", f"주소: {self.page.url}", f"제목: {title}",
+                f"비번 칸 보임: {'예' if self._visible_password() is not None else '아니오'}"]
+        msgs = [d.get("message", "") for d in self.dialogs[-3:]]
+        if msgs:
+            head.append("최근 알림: " + " / ".join(_clean(m)[:80] for m in msgs))
+        body = self.visible_lines()
+        path.write_text("\n".join(head + [f"--- 보이는 글자 상위 {len(body)}줄 ---"] + body) + "\n", encoding="utf-8")
 
     def _visible_password(self):
         """보이는 비번 칸이 있는 (frame, locator) 또는 None."""
@@ -1117,12 +1166,56 @@ class GyeongriWeb:
             return self._fail("security", "보안프로그램 설치 안내가 계속 남음")
         return StepResult(True, "보안 안내 닫음")
 
-    def ensure_logged_in(self, timeout_s: int = 30) -> StepResult:
+    def _login_clock(self):
+        """로그인(대기·재시도 포함 최대 LOGIN_MAX_SEC) 동안 limit()의 단계·전체 상한을 멈춘다 — 로그인에 쓴 시간만큼
+        전체 상한을 뒤로 미룸 (로그인은 등록 전이라 오래 걸려도 위험 없음)."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def cm():
+            if self._limit_end is None:
+                yield
+                return
+            t0 = time.monotonic()
+            lim, st = self._limit_end, self._step_end
+            self._limit_end = self._step_end = t0 + LOGIN_MAX_SEC
+            try:
+                yield
+            finally:
+                spent = time.monotonic() - t0
+                self._limit_end = lim + spent
+                self._step_end = None if st is None else min(st + spent, self._limit_end)
+        return cm()
+
+    def ensure_logged_in(self, timeout_s: int = LOGIN_WAIT_SEC, retry_gap: float = LOGIN_RETRY_GAP) -> StepResult:
+        """로그인 확인·로그인. 폼 대기 최대 LOGIN_FORM_SEC, 제출 뒤 main_url 대기 최대 timeout_s,
+        실패하면 retry_gap초 뒤 한 번 더(총 2회) — 비밀번호 오류·계정 비어 있음은 재시도 안 함(잠김 방지)."""
         main = self._main_page()
         if main is not None:
             self.page = main
             return StepResult(True, "이미 로그인됨")
-        st = self.state()
+        with self._login_clock():
+            _progress("로그인")
+            first = self._login_once(timeout_s)
+            if first.ok or first.data.get("no_retry"):
+                return first
+            logger.warning("로그인 1차 실패 → {}초 뒤 한 번 더: {}", retry_gap, first.note)
+            _progress("로그인 재시도 대기")
+            time.sleep(retry_gap)
+            _progress("로그인 재시도")
+            second = self._login_once(timeout_s, reload=True)
+            if second.ok:
+                second.note += " (2번째 시도)"
+            else:
+                second.note = f"2회 시도 실패 — {second.note} (1차: {first.note})"
+            return second
+
+    def _login_once(self, timeout_s: int = LOGIN_WAIT_SEC, reload: bool = False) -> StepResult:
+        main = self._main_page()
+        if main is not None:
+            self.page = main
+            return StepResult(True, "이미 로그인됨")
+        st = "reload" if reload else self.state()
         if st != "login":
             try:
                 self.page.goto(self.cfg["main_url"], timeout=30000)
@@ -1132,17 +1225,27 @@ class GyeongriWeb:
             if self.state() == "logged_in":
                 return StepResult(True, "이미 로그인됨(세션 유지)")
             if self.state() != "login":
-                self.page.goto(self.cfg["login_url"], timeout=30000)
+                try:
+                    self.page.goto(self.cfg["login_url"], timeout=30000)
+                except Exception as e:  # noqa: BLE001
+                    return self._fail("login", f"로그인 주소 열기 실패: {type(e).__name__}")
                 self._settle()
         sec = self.dismiss_security()
         if sec is not None and not sec.ok:
             return sec
         uid, pw = self._creds()
         if not uid or not pw:
-            return self._fail("login", ".env GYEONGRI_ID / GYEONGRI_PW 비어 있음")
-        found = self._visible_password()
+            res = self._fail("login", ".env GYEONGRI_ID / GYEONGRI_PW 비어 있음")
+            res.data["no_retry"] = True
+            return res
+        # 로그인 폼이 늦게 뜨는 경우 — 비번 칸(또는 그 사이 세션이 살아 메인 화면)을 최대 LOGIN_FORM_SEC 기다림
+        got = self.wait_for(lambda: self._visible_password() or self._main_page(), timeout=LOGIN_FORM_SEC, step=0.5)
+        if got is not None and not isinstance(got, tuple):
+            self.page = got
+            return StepResult(True, "이미 로그인됨(늦게 뜸)")
+        found = got
         if not found:
-            return self._fail("login", f"로그인 화면인데 비밀번호 칸 없음 (주소 {self.page.url})")
+            return self._fail("login", f"로그인 화면인데 비밀번호 칸이 {LOGIN_FORM_SEC}초 안에 안 뜸 (주소 {self.page.url})")
         fr, pw_loc = found
         id_loc = self._id_field(fr)
         if id_loc is None:
@@ -1203,6 +1306,7 @@ class GyeongriWeb:
                 notifier_password_alert()
                 res = self._fail("login", f"비밀번호 오류 — 재시도 안 함 ({_clean(why)[:80]})")
                 res.data["password"] = True
+                res.data["no_retry"] = True
                 return res
             got = self.login_confirm()   # 중복 로그인 '기존 접속 종료 후 로그인' / 보안 '나중에' / 공지 '닫기'
             if got:
@@ -1399,6 +1503,15 @@ class GyeongriWeb:
     def goto_menu(self, key: str) -> StepResult:
         """sheets.yaml gyeongri.menu.<key> 의 경로들(글자 목록)을 차례로 시도 — 경로의 글자를 순서대로 눌러 들어간다."""
         res = self.run_paths(self.cfg["menu"].get(key) or [])
+        if not res.ok and self.state() == "login":
+            # 세션이 서버에서 끊겼는데 크롬 탭엔 예전 메인 화면이 남아 '이미 로그인됨'으로 보인 경우 — 메뉴를 누르면
+            # 로그인 화면으로 넘어감(2026-11-30 12:46). 다시 로그인하고 한 번 더.
+            logger.warning("메뉴 '{}' 누르는 중 로그인 화면으로 넘어감(세션 끊김) → 다시 로그인 후 한 번 더", key)
+            login = self.ensure_logged_in()
+            if not login.ok:
+                return StepResult(False, "메뉴 중 세션 끊김 → 다시 로그인 실패: " + login.note, login.screenshot,
+                                  data={"step": "login"})
+            res = self.run_paths(self.cfg["menu"].get(key) or [])
         return res if res.ok else self._fail(key, "메뉴 못 찾음: " + res.note)
 
     def run_paths(self, paths: list[list[str]]) -> StepResult:

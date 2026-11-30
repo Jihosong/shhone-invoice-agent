@@ -294,6 +294,11 @@ def test_upload_timeout_after_save_is_unknown(monkeypatch):
 @pytest.mark.parametrize("status, label", [("실패", "시간 초과"), ("불명", "시간 초과 — 결과 불명")])
 def test_upload_timeout_backs_off_to_stage_one(tmp_path, status, label):
     rig, path = go(ti.A_ROWS, tmp_path, uploader=FakeUploader(status, "timeout"))
+    if status == "실패":   # 저장 전 시간 초과 → 5분 뒤 한 번 더, 그것도 시간 초과면 그때 실패 처리
+        from tests.test_issuer_web_mode import _age
+        assert auto(rig, path.name)[0] == "재시도 대기"
+        _age(rig, path.name, 6)
+        rig.cycle()
     assert path.exists() and rig.col("status") == [ST_PENDING]   # 파일·상태 그대로
     assert rig.col("basis")[0].endswith(f"[자동업로드 실패: {label}]")
     assert auto(rig, path.name)[:2] == (status, label)
