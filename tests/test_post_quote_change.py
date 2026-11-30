@@ -23,7 +23,7 @@ from tests.test_status_rename_cycle import RecWS
 from tests.test_watcher_legacy import make_watcher
 from tests.test_watcher_settle import age_all
 from watcher import (CHIDAE_DEFAULTS, ST_CHECK, ST_ISSUED, ST_PENDING, ST_POST_EDIT, ST_QUOTED, ST_QUOTED_EDIT,
-                     ST_QUOTED_OK, ST_TYPING, append_change_tag, load_config, stock_change)
+                     ST_QUOTED_OK, ST_TYPING, append_change_tag, human_stock_change, load_config, stock_change)
 
 COLS = {"date": 1, "client": 2, "main_msg": 4, "spec_qty": 5, "difficulty": 6, "stock_removal": 8, "work_end": 10,
         "author": 15, "pre_note": 19, "status": 22, "unit_price": 23, "basis": 24,
@@ -337,13 +337,12 @@ def test_recheck_h_on_d300_keeps_when_ratio_set(monkeypatch):
     assert rig.cycle() == [] and rig.row()[S] == ST_QUOTED_EDIT
 
 
-def test_recheck_h_small_rechecks_by_default(monkeypatch):
+def test_human_h_small_keeps_by_default(monkeypatch):
     rig = human_edit(E300)
     recheck_on(monkeypatch)
-    rig.row()[H] = "-0.1"  # 0.03% — 크기와 상관없이
-    assert rig.cycle() == [ST_CHECK] and rig.row()[P] == "5000"
-    assert rig.row()[B].startswith(
-        "[가사 11/26 1/1] [연마량 -0.1 추가(구경 대비 0.0%) — 단가 재확인] 사람 단가 5,000 유지 | 사람 수정 5000")
+    rig.row()[H] = "-0.1"  # 0.03% < 사람 행 기준 0.4%
+    assert rig.cycle() == [] and (rig.row()[S], rig.row()[P]) == (ST_QUOTED_EDIT, "5000")
+    assert tag_re("H -0.1 추가").search(rig.row()[B]) and "단가 재확인" not in rig.row()[B]
 
 
 def test_recheck_h_delete_rechecks_by_default(monkeypatch):
@@ -368,17 +367,77 @@ def test_recheck_e_edit_rechecks(monkeypatch):
 
 
 @pytest.mark.parametrize("make", [human_ok, human_edit], ids=["사람확인", "사람수정"])
-def test_human_q_change_rechecks_then_ok(make):
+@pytest.mark.parametrize("col, value, desc", [(PRE, "입구 찍힘", "S 입구 찍힘 추가"), (D, "급함", "D 급함 추가")],
+                         ids=["Q", "D"])
+def test_human_d_q_change_keeps(make, col, value, desc):
+    """사람 확정 행의 D·Q 변경 → 단가·상태 유지, 산출근거에 표시만 (AI 안 부름)."""
+    rig = make()
+    status, price = rig.row()[S], rig.row()[P]
+    rig.row()[col] = value
+    assert rig.cycle() == [] and (rig.row()[S], rig.row()[P]) == (status, price)
+    assert tag_re(desc).search(rig.row()[B]) and "단가 재확인" not in rig.row()[B]
+    assert rig.cycle() == [] and rig.row()[S] == status  # 다음 바퀴 그대로
+
+
+@pytest.mark.parametrize("make", [human_ok, human_edit], ids=["사람확인", "사람수정"])
+def test_human_f_change_rechecks_then_ok(make):
     rig = make()
     price = rig.row()[P]
-    rig.row()[PRE] = "입구 찍힘"
+    rig.row()[COLS["difficulty"] - 1] = "상"
     assert rig.cycle() == [ST_CHECK] and rig.row()[P] == price  # 단가 유지, AI 안 부름
     assert f"[사양 변경 — 단가 재확인] 사람 단가 {int(price):,} 유지 | " in rig.row()[B]
-    assert tag_re("S 입구 찍힘 추가").search(rig.row()[B])
-    assert rig.cycle() == [] and rig.row()[S] == ST_CHECK  # 다음 바퀴 그대로
     rig.row()[S] = "확인"
     age_all(rig.w)
     assert rig.cycle() == [ST_QUOTED_OK] and rig.row()[P] == price
+
+
+E159 = "Ø158.9-0.0~-0.05 / 400 / 1개"
+
+
+@pytest.mark.parametrize("make", [human_ok, human_edit], ids=["43행 사람확인", "44행 사람수정"])
+def test_seil_43_44_small_h_and_d_memo_keep(make):
+    """2026-11-30 세일정밀 43·44행: H -0.2(Ø158.9 대비 0.1%) 추가, 이어 D 메모 추가·수정 → 예전엔 두 번 되물음.
+    이제 단가·상태 유지 + '[변경 …]' 표시만 (최근 3개)."""
+    rig = make()
+    rig.row()[E] = E159
+    rig.cycle()  # E 변경은 재확인 → 사람이 확인
+    assert rig.row()[S] == ST_CHECK
+    rig.row()[S] = "확인"
+    age_all(rig.w)
+    assert rig.cycle() == [ST_QUOTED_OK]
+    price = rig.row()[P]
+    rig.row()[H] = "-0.2"
+    assert rig.cycle() == [] and (rig.row()[S], rig.row()[P]) == (ST_QUOTED_OK, price)
+    assert tag_re("H -0.2 추가").search(rig.row()[B])
+    rig.row()[D] = "지난 Ø158.1은 기장208"
+    assert rig.cycle() == [] and rig.row()[S] == ST_QUOTED_OK
+    rig.row()[D] = "지난 Ø158.1은 기장208은750"
+    assert rig.cycle() == [] and (rig.row()[S], rig.row()[P]) == (ST_QUOTED_OK, price)
+    tags = re.findall(r"\[변경 [^\[\]]*\]", rig.row()[B])
+    assert len(tags) == 3 and "H -0.2 추가" in tags[0] and "단가 재확인" not in rig.row()[B]
+
+
+def test_human_h_threshold_rechecks():
+    """사람 행 H 기준: 변경량 ÷ 구경 ≥ 0.4% 재확인 (Ø50 에 -0.2 = 0.4%)."""
+    rig = human_edit()
+    rig.row()[H] = "-0.2"
+    assert rig.cycle() == [ST_CHECK]
+    assert "[연마량 -0.2 추가(구경 대비 0.4%) — 단가 재확인] 사람 단가 5,000 유지" in rig.row()[B]
+
+
+def test_human_stock_change_rules():
+    r = dict(CHIDAE_DEFAULTS)
+    assert r["human_recheck_chidae_ratio"] == 0.004
+    assert load_config()["pricing"]["human_recheck_chidae_ratio"] == 0.004
+    assert human_stock_change("", "-0.2", "Ø158.9", r) == ("연마량 -0.2 추가(구경 대비 0.1%)", False)
+    assert human_stock_change("", "-0.2", "Ø50", r) == ("연마량 -0.2 추가(구경 대비 0.4%)", True)
+    assert human_stock_change("-0.2", "-0.3", "Ø50", r) == ("연마량 -0.2→-0.3(구경 대비 0.2%)", False)  # 변경량 0.1
+    assert human_stock_change("-0.3", "", "Ø50", r) == ("연마량 -0.3 삭제", True)
+    assert human_stock_change("-0.1", "", "Ø50", r) == ("연마량 -0.1 삭제", False)
+    assert human_stock_change("", "-0.1", "피스톤", r) == ("연마량 -0.1 추가(구경 모름)", False)
+    assert human_stock_change("", "-0.2", "피스톤", r) == ("연마량 -0.2 추가(구경 모름)", True)
+    assert human_stock_change("", "많이", "Ø50", r) == ("연마량 많이 추가(값 해석 못함)", True)
+    assert human_stock_change("", "-0.01", "Ø500", {**r, "human_recheck_chidae_ratio": 0})[1] is True
 
 
 # ---------------------------------------------------------------- 자동 견적 행: 큰 변경 → 재견적

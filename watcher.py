@@ -216,7 +216,11 @@ CHIDAE_DEFAULTS = {"post_quote_recheck": True,          # 사양·연마량 변�
                    "post_quote_chidae_ratio": 0,        # 0(기본) = H 변경은 크기와 상관없이 재견적/재확인.
                    #   0보다 크면: |치대| ÷ 구경 이 이상일 때만 (아래 mm·nodia_mm 기준도 함께), 미만은 표시만
                    "post_quote_chidae_mm": 1.0,         # (ratio > 0일 때) 또는 |치대| 이 이상(mm)이면 재확인
-                   "post_quote_chidae_nodia_mm": 0.2}   # (ratio > 0일 때) 구경을 모르면 |치대| 이 이상(mm)이면 재확인
+                   "post_quote_chidae_nodia_mm": 0.2,   # (ratio > 0일 때) 구경을 모르면 |치대| 이 이상(mm)이면 재확인
+                   # 사람 단가 행(견적완료(사람확인/사람수정)): H 변경량 ÷ 구경 이 이상일 때만 재확인 (구경 모르면
+                   # post_quote_chidae_nodia_mm). 0 이하면 크기와 상관없이. D·Q 변경은 사람 행에선 표시만 (E·F만 재확인)
+                   "human_recheck_chidae_ratio": 0.004}
+HUMAN_RECHECK_SPEC = ("spec_qty", "difficulty")       # 사람 단가 행을 재확인시키는 사양 칸 (E·F) — D·Q는 표시만
 # 산출근거 끝의 변경 표시 "[변경 11/27 14:05: H -0.3 추가]" — 한 행에 최근 CHANGE_TAG_KEEP개까지 누적
 HUMAN_BASIS_RE = re.compile(r"^사람 (?:수정|확인)")  # 사람 확정 행의 산출근거 머리 (pricer와 같음)
 CHANGE_TAG_RE = re.compile(r"\[변경 [^\[\]]*\]")
@@ -288,6 +292,34 @@ def stock_change(old: str, new: str, spec_text: str, rules: dict) -> tuple[str, 
         need = always or ratio >= float(rules["post_quote_chidae_ratio"]) - 1e-12             or v >= float(rules["post_quote_chidae_mm"])
         return f"{desc}(구경 대비 {ratio * 100:.1f}%)", need
     return f"{desc}(구경 모름)", always or v >= float(rules["post_quote_chidae_nodia_mm"]) - 1e-12
+
+
+def human_stock_change(old: str, new: str, spec_text: str, rules: dict) -> tuple[str, bool]:
+    """사람 단가 행의 H 변경 → (설명, 재확인 필요). 변경량(|새 치대 − 옛 치대|, 빈칸·일반 = 0) ÷ 구경(가장 작은 Ø)이
+    human_recheck_chidae_ratio(기본 0.004) 이상이면 재확인, 구경을 모르면 변경량 ≥ post_quote_chidae_nodia_mm(0.2mm).
+    값을 못 읽으면 재확인. ratio ≤ 0이면 크기와 상관없이 재확인."""
+    old, new = (old or "").strip(), (new or "").strip()
+    limit = float(rules.get("human_recheck_chidae_ratio") or 0)
+    if _blank_stock(new):
+        desc = f"연마량 {old} 삭제"
+    else:
+        desc = f"연마량 {new} 추가" if _blank_stock(old) else f"연마량 {old}→{new}"
+    vo = 0.0 if _blank_stock(old) else parse_chidae(old)
+    vn = 0.0 if _blank_stock(new) else parse_chidae(new)
+    if vo is None or vn is None:
+        return f"{desc}(값 해석 못함)", True
+    amount = abs(vn - vo)
+    dias = [d for d in parse_dias(spec_text) if d > 0]
+    if dias:
+        ratio = amount / min(dias)
+        need = ratio >= limit - 1e-12
+        if not _blank_stock(new):
+            desc += f"(구경 대비 {ratio * 100:.1f}%)"
+    else:
+        need = amount >= float(rules["post_quote_chidae_nodia_mm"]) - 1e-12
+        if not _blank_stock(new):
+            desc += "(구경 모름)"
+    return desc, limit <= 0 or need
 
 
 def stock_note(old: str, new: str, desc: str) -> str:
@@ -2182,7 +2214,9 @@ class Watcher:
         """견적완료 이후 행(post_quote_final)의 D·E·F·H·Q 변경 → 산출근거 끝에 '[변경 11/27 14:05: H -0.3 추가]'.
         None = 해당 없음 (변경 없음, 또는 지문 변경이 이 칸들이 아님 — 거래처 칸 등 → 예전 규칙).
         dict: changes(바뀐 칸 설명), recheck(견적확인필요로), reasons(재확인 사유), body(산출근거 본문 → 새 본문).
-        post_quote_recheck(기본 켜짐)이면 '큰 변경' = D·E·F·Q 변경, 또는 H 변경(post_quote_chidae_ratio 0(기본)이면
+        사람 단가 행은 E·F 변경, 또는 H 변경량 ÷ 구경 ≥ human_recheck_chidae_ratio(0.4%, 구경 모르면 0.2mm)일 때만
+        재확인 — D·Q 변경·그 미만 H는 단가·상태 유지 + 표시만.
+        자동 견적 행은 post_quote_recheck(기본 켜짐)이면 '큰 변경' = D·E·F·Q 변경, 또는 H 변경(post_quote_chidae_ratio 0(기본)이면
         크기와 상관없이, 0보다 크면 |치대|÷구경 ≥ ratio 또는 ≥ mm, 구경 모르면 nodia_mm). Q는 지문(hash_columns)
         밖이라 지문이 그대로여도 watch_vals 비교로 잡는다. 큰 변경이 생기면:
         - 자동 견적 행(견적완료, 사람 라벨 없음) → requote: 입력중→확정을 거쳐 pricer가 재견적
@@ -2217,7 +2251,7 @@ class Watcher:
             if other:  # 사람 단가 행은 어떤 내용 변경에도 AI 재견적으로 돌리지 않음 → 단가 유지 + 재확인
                 changes.append("사양 칸 밖(거래처 등) 변경")
                 reasons.append("내용 변경")
-            if human and spec:
+            if human and any(f in HUMAN_RECHECK_SPEC for f in spec):  # D·Q만 바뀌면 사람 행은 표시만
                 reasons.append("사양 변경")
             if auto and spec:
                 notes.append("사양 변경됨(" + ", ".join(
@@ -2229,7 +2263,7 @@ class Watcher:
                     return e["row"][i - 1] if i and i - 1 < len(e["row"]) else ""
 
                 spec_text = get("spec_qty") if parse_dias(get("spec_qty")) else get("main_msg")
-                desc, need = stock_change(*diff[WATCH_STOCK], spec_text, rules)
+                desc, need = (human_stock_change if human else stock_change)(*diff[WATCH_STOCK], spec_text, rules)
                 if need and human:
                     reasons.append(desc)
                 elif need:
