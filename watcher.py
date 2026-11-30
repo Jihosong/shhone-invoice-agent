@@ -99,6 +99,12 @@ ST_POST_EDIT = "발행후수정-확인"
 POST_EDIT_NOTE_KEEP = 3  # 확인 전까지 쌓이는 변경 설명 (최근 N개)
 # 파일에 담긴 뒤 사람 작성자가 붙음 → 사람처리지만 경리나라 중복 발행 확인 필요. 사람이 상태 칸을 비우면 보통 사람처리
 ST_HUMAN_CHECK = "사람처리-명세표중복확인"
+# 출고 먼저 된 묶음 (시트 설정 ship_first_check — 임가공): 출고완료 TRUE 줄 + 작성자 없음 + 우리 기록에 명세표 없음
+# → 자동 발행 안 하고 묶음 전체 '출고후-명세표확인 [경리나라에서 명세표 발행 여부 확인]' + 확인 필요 문자(즉시).
+# 사람이 '확인'(또는 비움) → 그 전 상태(rows.pre_ship)로 돌아가 정상 발행, 다시 표시 안 함(rows.ship_ack).
+# 제외-월말일괄·작성자 선택(사람처리)·기존건·이미 발행된 묶음은 해당 없음.
+ST_SHIP = "출고후-명세표확인"
+SHIP_NOTE = "경리나라에서 명세표 발행 여부 확인"
 # 단가(에이전트 또는 사람)를 가진 상태 — 재시작 첫 바퀴 대량 재견적 판정의 분모
 QUOTE_HELD = frozenset({*QUOTED_STATES, ST_CHECK, ST_PENDING, ST_POST_EDIT, ST_HCHECK})
 # 옛 상태 이름 → 새 이름. 시트에 옛 이름이 남아 있으면 새 이름으로 보고 다음 쓰기에 바꿔 씀 (DB는 ensure_columns가 이전)
@@ -146,7 +152,9 @@ EXTRA_COLUMNS = {"work_end_state": "TEXT", "shipped_state": "TEXT", "work_end_fl
                  "post_edit_note": "TEXT",
                  # 1 = DB에 새로 부여했지만 시트 행ID 칸에 아직 못 씀 (쓰기 실패·보류). 다음 바퀴에 같은 내용(지문)의
                  # ID 없는 행이 있으면 그 ID를 다시 씀 → 같은 행이 새 행으로 안 보임. 끝내 안 나타나면 '삭제됨' 대신 DB에서 지움.
-                 "id_unwritten": "INTEGER"}
+                 "id_unwritten": "INTEGER",
+                 # 출고후-명세표확인 전 상태 / 사람이 확인한 때 (묶음 안 한 줄이라도 있으면 묶음 확인됨)
+                 "pre_ship": "TEXT", "ship_ack": "TEXT"}
 TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료", "inspection": "검수완료(K)"}
 # 상태 칸 끝 에이전트 안내 '[…]' — '견적확인필요 [검수완료 — 단가 확인 필요]'. 판정은 앞부분(상태)으로, 안내는 매 바퀴 다시 정함.
 STATUS_NOTE_RE = re.compile(r"^(.*?\S)\s*\[([^\[\]]*)\]\s*$")
@@ -268,14 +276,14 @@ def post_quote_states(status_values: list[str]) -> set[str]:
     동명확인은 매 바퀴 다시 판정 (거래처 칸을 고치면 확정으로)"""
     st = list(status_values)
     return (set(st[st.index(ST_QUOTED):]) | QUOTED_STATES) - {ST_SKIP, ST_LEGACY, ST_UNREG, ST_HOMONYM, ST_HCHECK,
-                                                              ST_HUMAN_CHECK}
+                                                              ST_HUMAN_CHECK, ST_SHIP}
 
 
 def known_states(status_values: list[str]) -> set[str]:
     """시트 상태 칸에 에이전트가 쓰는 값 전부. 이 밖의 글자(+ 사람 확인 표시 제외)는 모르는 값 → 손대지 않음."""
     return set(status_values) | QUOTED_STATES | {
         ST_TYPING, ST_CONFIRMED, ST_ISSUED, ST_PRINTED, ST_SKIP, ST_LEGACY, ST_UNREG, ST_HOMONYM, ST_SCREEN, ST_HCHECK,
-        ST_PENDING, ST_POST_EDIT, ST_HUMAN_CHECK, ST_CHECK}
+        ST_PENDING, ST_POST_EDIT, ST_HUMAN_CHECK, ST_CHECK, ST_SHIP}
 
 
 def ensure_columns(con: sqlite3.Connection) -> None:
@@ -1297,6 +1305,15 @@ class Watcher:
             if screen_cleared:
                 logger.info("sheet={} row={} client={} 보류-화면이상 해제 → 묶음 재평가",
                             label, blk["rownum"], entries[0]["client_log"])
+            # 출고후-명세표확인을 사람이 '확인'(또는 비움) → 묶음 확인됨 (다시 표시 안 함), 그 전 상태로
+            ship_acked_now = any(e["db_status"] == ST_SHIP and not e["status"] and not e["protect"] for e in entries)
+            if ship_acked_now:
+                stamp_ack = now_iso()
+                for e in entries:
+                    e["ship_ack"] = e["ship_ack"] or stamp_ack
+                    self.con.execute("UPDATE rows SET ship_ack=COALESCE(ship_ack, ?) WHERE row_id=?",
+                                     (stamp_ack, e["row_id"]))
+                logger.info("{} client={} 출고후-명세표확인 → 사람 확인 → 정상 발행 흐름", where, entries[0]["client_log"])
             homonym = blk["hold"] == ST_HOMONYM
             hcheck = blk["hold"] == ST_HCHECK
             # 동명확인 → 거래처 칸만 고쳐 확정된 경우: 바뀐 건 이름뿐이니 안정화 대기 없이 재판정
@@ -1311,6 +1328,8 @@ class Watcher:
                     e["new_status"] = None  # 사람처리
                     continue
                 status = "" if screen_cleared and e["status"] == ST_SCREEN else e["status"]
+                if e["status"] == ST_SHIP or (ship_acked_now and e["db_status"] == ST_SHIP):
+                    status = e["pre_ship"] or ""   # 출고후-명세표확인 → 그 전 상태로 판정 (표시는 아래에서 다시)
                 active = not e["protect"] and not e["unknown_status"] and not blk.get("frozen")
                 if active and not human:
                     status = self.post_edit_step(e, status, filed, price_fields, cols, label)
@@ -1386,6 +1405,19 @@ class Watcher:
                                 "{} client={} 검수완료(K) 체크됐지만 단가 확인 필요 {}줄 ({}) → 발행 보류, 상태 끝에 '[{}]'",
                                 where, entries[0]["client_log"], len(need),
                                 ", ".join(f"{e['rownum']}행 {e['new_status']}" for e in need), INSPECTION_NOTE)
+            if self.ship_first(scfg, blk, entries, human, filed, quote):
+                for e in entries:
+                    if e["new_status"] is None:
+                        continue
+                    if e["new_status"] != ST_SHIP and not e["protect"]:
+                        e["pre_ship"] = e["new_status"]
+                        self.con.execute("UPDATE rows SET pre_ship=? WHERE row_id=?", (e["new_status"], e["row_id"]))
+                    e["new_status"], e["new_note"] = ST_SHIP, SHIP_NOTE
+                self._log_on_change((key, blk["id"], "ship"), "WARNING",
+                                    "{} client={} 출고완료인데 명세표 기록 없음 → 자동 발행 안 함, {} (경리나라 확인 후 '확인')",
+                                    where, entries[0]["client_log"], ST_SHIP)
+            else:
+                self._log_on_change((key, blk["id"], "ship"), None)
             file_mark = ""
             if filed:
                 file_mark = f" [→ {filed[0]}" + (" 뺌(수정됨)]" if filed[1] else "]")
@@ -1573,12 +1605,12 @@ class Watcher:
             shipped = bool_state(cell(row, "shipped")) if "shipped" in cols and not quote else "FALSE"
             # 처음 봤을 때 이 칸들 중 하나라도 TRUE → 기존건 (시트 설정 legacy_columns, 기본 트리거·작업완료·출고완료)
             legacy_hit = not quote and any(bool_state(cell(row, c)) == "TRUE" for c in legacy_cols if c in cols)
-            pre_pending = pre_edit = post_edit_note = None
+            pre_pending = pre_edit = post_edit_note = pre_ship = ship_ack = None
 
             # --- DB 갱신 ---
             rec = self.con.execute(
                 "SELECT fingerprint, last_change, status, work_end_state, work_end_flipped_at, legacy, item_fp,"
-                " watch_vals, trigger_col, pre_pending, pre_edit, post_edit_note FROM rows WHERE row_id=?",
+                " watch_vals, trigger_col, pre_pending, pre_edit, post_edit_note, pre_ship, ship_ack FROM rows WHERE row_id=?",
                 (row_id,)).fetchone()
             if rec is None:
                 changed = False  # 최초 발견은 '변경'으로 보지 않음
@@ -1593,7 +1625,7 @@ class Watcher:
                     (row_id, key, ws.title, rownum, fp, now_iso(), now_iso(), status, author))
             else:
                 (db_fp, db_last, db_status, prev_work_end, flipped_at, db_legacy, db_item_fp, db_watch, db_trig,
-                 pre_pending, pre_edit, post_edit_note) = rec
+                 pre_pending, pre_edit, post_edit_note, pre_ship, ship_ack) = rec
                 # 정체성은 row_id, 변경 여부는 hash_columns 지문으로만 — 행 번호·묶음 위치·n/m은 보지 않음
                 changed = db_fp != fp
                 items_changed = db_item_fp != item_fp  # 예전 DB(값 없음)면 변경으로 봄
@@ -1655,7 +1687,8 @@ class Watcher:
                 "rownum": rownum, "row_id": row_id, "row": row, "author": author, "status": status,
                 "status_raw": status_raw, "unknown_status": unknown_status, "status_note": status_note,
                 "trigger": trig, "just_flipped": just_flipped, "pre_pending": pre_pending, "pre_edit": pre_edit,
-                "post_edit_note": post_edit_note,
+                "post_edit_note": post_edit_note, "pre_ship": pre_ship, "ship_ack": ship_ack, "shipped": shipped,
+                "statement_no": cell(row, "statement_no") if "statement_no" in cols else "",
                 "fp": fp, "changed": changed, "items_changed": items_changed, "is_new": rec is None, "db_status": db_status if rec else None, "last_change": last_change, "legacy": legacy,
                 "flipped_at": flipped_at, "client_log": client_log, "client_note": client_note,
                 "watch_diff": watch_diff, "protect": protect})
@@ -1779,6 +1812,20 @@ class Watcher:
                             f" (요청 {len(writer)}, 같은 칸 덮어씀·보류 {len(writer) - written})"
                             if written != len(writer) else "")
         return total
+
+    @staticmethod
+    def ship_first(scfg: dict, blk: dict, entries: list[dict], human: str | None, filed, quote: bool) -> bool:
+        """시트 설정 ship_first_check: 묶음에 출고완료 TRUE 줄 + 작성자 없음 + 우리 기록에 명세표 없음(파일·명세표번호 칸·발행 상태)
+        + 사람 확인 전 → True. 제외-월말일괄·수동처리·기존건·발행후수정·사람처리-명세표중복확인 묶음은 아님."""
+        if quote or not scfg.get("ship_first_check") or blk["manual"] or human or filed:
+            return False
+        if not any(e["shipped"] == "TRUE" for e in entries):
+            return False
+        if any(e["ship_ack"] or e["legacy"] or e["unknown_status"] or e["statement_no"] or e["author"]
+               for e in entries):
+            return False
+        return not any(e["new_status"] in (ST_SKIP, ST_POST_EDIT, ST_HUMAN_CHECK, ST_LEGACY, *ISSUED_STATES)
+                       for e in entries)
 
     @staticmethod
     def inspection_pending(scfg: dict, blk: dict, entries: list[dict], human: str | None, filed, quote: bool) -> list[dict]:

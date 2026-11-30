@@ -26,7 +26,7 @@ COLS = dict(load_config()["sheets"]["imgagong"]["columns"])
 SCFG = {"spreadsheet_id": "x", "label": "임가공", "kind": "job", "data_start_row": 3, "columns": COLS,
         "hash_columns": ["client", "main_msg", "spec_qty", "difficulty", "stock_removal"],
         "item_columns": ["spec_qty", "main_msg"], "issue_trigger": "inspection", "legacy_columns": ["inspection"],
-        "inspection_check": True, "bundle_grace_sec": 15, "bundle_now": True}
+        "inspection_check": True, "ship_first_check": True, "bundle_grace_sec": 15, "bundle_now": True}
 W = 26
 S, P, B, ID = (COLS[k] - 1 for k in ("status", "unit_price", "basis", "row_id"))
 E, I, J, K, AUTHOR = (COLS[k] - 1 for k in ("spec_qty", "work_start", "work_end", "inspection", "author"))
