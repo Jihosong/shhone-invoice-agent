@@ -358,6 +358,16 @@ def _f(v) -> float | None:
     return x if x == x else None  # NaN → None
 
 
+def scorable_rows(rows: list[dict], index: LineIndex) -> list[dict]:
+    """정답 줄(line_id)이 지금 색인에 없는 행은 뺀다 — 합계 줄(lines.aggregate=1, '외 N건': 단가가 명세표 합계)이나
+    자재 분리 거래처의 자재 줄처럼 단가로 쓰지 않기로 한 줄이 정답이면 채점할 수 없다 (정답지를 다시 만들기 전 대비)."""
+    ids = {ln.id for ln in index.lines}
+    out = [r for r in rows if _f(r.get("line_id")) is None or int(_f(r["line_id"])) in ids]
+    if len(out) != len(rows):
+        print(f"  정답 줄이 색인에 없음(합계 줄·자재 줄) {len(rows) - len(out)}행 채점 제외")
+    return out
+
+
 def load_answer_rows(year: int) -> list[dict]:
     """정답지 CSV → 행 dict (빈칸은 '', 숫자 열은 그대로 문자열 — 쓰는 쪽에서 _f)."""
     import csv
@@ -489,8 +499,8 @@ def run_scores(year: int, ai: bool = False, limit: int = 200, seed: int = 0, top
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)  # DB 읽기 전용
     index = LineIndex.build(load_job_lines(con, official_only=True))  # 시트 확정 줄 제외
     if ai:
-        return run_ai_scores(load_answer_rows(year), index, limit=limit, seed=seed, top=top)
-    res = score_rows(load_answer_rows(year), index)
+        return run_ai_scores(scorable_rows(load_answer_rows(year), index), index, limit=limit, seed=seed, top=top)
+    res = score_rows(scorable_rows(load_answer_rows(year), index), index)
     path = OUT_DIR / "results_noai.csv"
     pd.DataFrame(res).to_csv(path, index=False, encoding="utf-8-sig")
     print(f"== 백테스트 채점 (사다리 a·b, API 없음) {year} → {path.relative_to(ROOT)}")
@@ -653,7 +663,7 @@ def run_plus(year: int, top: int = 10) -> dict:
     db = (ROOT / settings.DB_PATH) if not Path(settings.DB_PATH).is_absolute() else Path(settings.DB_PATH)
     con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)  # DB 읽기 전용
     index = LineIndex.build(load_job_lines(con, official_only=True))
-    res = score_plus(load_answer_rows(year), index)
+    res = score_plus(scorable_rows(load_answer_rows(year), index), index)
     print(f"== 다품목(+) 줄 전후 비교 {year}")
     for line in report_plus(res, top):
         print(("  " if not line.startswith("  ") else "") + line)

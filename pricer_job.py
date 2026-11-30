@@ -10,12 +10,12 @@
      D가 '20/30'처럼 여럿이면 E의 품목(구경) 수와 같을 때만 품목별 단가, 아니면 사전단가 아님.
      confidence: 같은 거래처 과거 단가 중앙값과 3배 이상 차이 → low(단가는 적되 확인필요),
      과거 단가 없음 → mid, 그 외 high.
-  b. 동일품 — 같은 거래처(사업자번호, 없으면 정규화 이름)의 DB lines(kind=job, '외 N건' 합계 줄 제외) 중
-     구경 ±0.3mm, 공차 동일(둘 다 있을 때), 치대 동일(둘 다 있을 때), 품목 성질 키워드(ITEM_KEYWORDS 7개) 집합 동일,
-     기장: 시트에 기장이 있으면 후보도 기장이 있고 ±5% 안이어야 함. 시트에 기장이 없으면 후보와 공차가 둘 다 있고
-     같아야 함(구경만 같은 줄은 동일품 아님). 시트·후보 어느 한쪽이라도 기장이 없으면 결과는 최대 mid.
-     이상치: 고른 후보 단가가 같은 거래처 임가공 최근 24개월 중앙값의 3배 초과면 동일품으로 쓰지 않고 미결
-     (산출근거 '[이상치 제외: 날짜 금액]', AI 프롬프트에 그 단가를 참고하지 말라고 적음 — 사전단가 3배 규칙과 같은 취지).
+  b. 동일품 — 같은 거래처(사업자번호, 없으면 정규화 이름)의 DB lines(kind=job, 합계 줄 aggregate=1 제외 —
+     cases.load_job_lines) 중 구경 ±0.3mm, 공차 동일(둘 다 있을 때), 치대 동일(둘 다 있을 때),
+     품목 성질 키워드(ITEM_KEYWORDS 7개) 집합 동일,
+     기장: 시트에 기장이 있으면 후보도 기장이 있고 ±5% 안이어야 함 (후보에 기장 없으면 제외).
+     시트에 기장이 없으면: 후보도 없으면 그대로(밸브류처럼 기장이 의미 없는 품목 — high 가능),
+     후보에만 있으면 최대 mid.
      → 가장 최근 건 기준, 경과 기간별:
        6개월 이내 직전 단가 그대로 high /
        6~12개월 그대로, confidence는 config/sheets.yaml pricing.same_item_6_12m_confidence (기본 mid)
@@ -41,10 +41,10 @@ from __future__ import annotations
 import re
 import statistics
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 
-from cases import DbLine, LineIndex, is_summary_line
+from cases import DbLine, LineIndex
 from inflation import RAISE_DEFAULT
 from job_parse import (RAW_FIELDS, is_stock_removal, item_texts, norm, parse_chidae, parse_dias, parse_row,
                        parse_specials)
@@ -67,9 +67,7 @@ QTY_RATIO = 3.0
 PRESET_MIN = 5_000       # 사전단가로 인정하는 범위 (원)
 PRESET_MAX = 5_000_000
 PRESET_OUTLIER = 3.0     # 같은 거래처 과거 단가 중앙값 대비 이 배율 이상 차이 → low
-SAME_OUTLIER = 3.0       # 동일품 후보 단가 > 같은 거래처 임가공 최근 24개월 중앙값 × 이 배율 → 동일품으로 안 씀
-SAME_OUTLIER_DAYS = 730
-NOLEN_MAX_CONF = "mid"   # 시트 또는 후보에 기장이 없는 동일품의 상한
+NOLEN_MAX_CONF = "mid"   # 시트엔 기장이 없고 후보엔 있는 동일품의 상한
 SAME_REF_MAX = 3         # 지시 행 AI 프롬프트에 참고로 넣는 동일품 후보 수
 
 # 동일품 비교 키워드: 품목 성질만 (조도·치대·긴급 같은 작업 조건·지시는 명세표 품목명에 잘 안 남는다)
@@ -143,12 +141,10 @@ class Quote:
     cost_usd: float = 0.0   # B단계 API 비용
     directive: str = ""   # 운영자 지시문 (D·Q) — 미결이면 B단계 프롬프트 맨 위에 최우선으로
     tag: str = ""         # 산출근거 본문 맨 앞: '[지시]' / 계산 못 한 지시 '[지시: cm²당 20원 — 기장 없음]'
-    note: str = ""        # basis 앞 표시 '[이상치 제외: 2025-09-08 120,000원]' — AI 결과로 바뀌어도 pricer가 옮겨 붙임
 
     def label(self) -> str:
-        """산출근거 본문 '[tag] method | [note] basis | conf' (블록태그·가견적 태그는 pricer가 앞에 붙임)."""
-        basis = f"{self.note} {self.basis}" if self.note else self.basis
-        body = f"{self.method} | {basis} | {self.confidence or '-'}"
+        """산출근거 본문 '[tag] method | basis | conf' (블록태그·가견적 태그는 pricer가 앞에 붙임)."""
+        body = f"{self.method} | {self.basis} | {self.confidence or '-'}"
         return f"{self.tag} {body}" if self.tag else body
 
 
@@ -238,34 +234,17 @@ def _chidae_same(inp: JobInput, ln: DbLine) -> bool:
 
 
 def _len_same(inp: JobInput, ln: DbLine) -> bool:
-    """시트에 기장이 있으면 후보도 기장이 있고 ±5% 안. 시트에 기장이 없으면 기장 대신 공차가 둘 다 있어야
-    (공차 같음은 _tol_same) — 구경만 같은 줄은 동일품이 아니다."""
+    """시트에 기장이 있으면 후보도 기장이 있고 ±5% 안. 시트에 기장이 없으면 후보 기장과 무관하게 통과
+    (후보에만 기장이 있으면 quote_same_item이 최대 mid)."""
     if inp.length:
         return bool(ln.length) and abs(ln.length - inp.length) <= SAME_LEN_TOL * inp.length
-    return inp.tol_hi is not None and ln.tol_hi is not None
-
-
-def client_job_median(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_ids=()) -> float | None:
-    """같은 거래처 임가공 최근 24개월(cutoff 이전) 단가 중앙값 ('외 N건' 합계 줄 제외). 없으면 None."""
-    lo = cutoff_date - timedelta(days=SAME_OUTLIER_DAYS)
-    ps = [ln.unit_price for ln in index.client_lines(inp.reg_no, inp.client)
-          if lo <= ln.date < cutoff_date and ln.id not in exclude_ids and ln.unit_price and ln.unit_price > 0
-          and not is_summary_line(ln)]
-    return statistics.median(ps) if ps else None
-
-
-def is_same_outlier(ln: DbLine, med: float | None) -> bool:
-    return bool(med and ln.unit_price > SAME_OUTLIER * med)
+    return True
 
 
 def line_desc(ln: DbLine) -> str:
     """'2025-10-17 12,000원 Ø80 L201 1개'."""
     return (f"{ln.date.isoformat()} {ln.unit_price:,}원" + (f" Ø{ln.dia:g}" if ln.dia is not None else "")
             + (f" L{ln.length:g}" if ln.length else "") + (f" {ln.qty:g}개" if ln.qty else ""))
-
-
-def outlier_note(ln: DbLine) -> str:
-    return f"[이상치 제외: {ln.date.isoformat()} {ln.unit_price:,}원]"
 
 
 def same_item_lines(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_ids=(),
@@ -280,7 +259,6 @@ def same_item_lines(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_
     kw = inp.item_keywords
     out = [ln for ln in index.client_lines(inp.reg_no, inp.client)
            if ln.date < cutoff_date and ln.id not in exclude_ids and ln.unit_price and ln.unit_price > 0
-           and not is_summary_line(ln)
            and ln.dia is not None and abs(ln.dia - inp.dia) <= SAME_DIA_TOL
            and _tol_same(inp, ln) and _len_same(inp, ln) and _chidae_same(inp, ln)
            and (line_keywords(ln) == kw or (loose_kw and kw < line_keywords(ln)))]
@@ -294,12 +272,6 @@ def quote_same_item(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_
     if not cands:
         return None
     ln = cands[0]
-    med = client_job_median(inp, index, cutoff_date, exclude_ids)
-    if is_same_outlier(ln, med):
-        why = f"거래처 임가공 24개월 중앙값 {med:,.0f}원의 {SAME_OUTLIER:g}배 초과"
-        return Quote(M_PENDING, basis=f"동일품 후보 {line_desc(ln)} — {why} → AI", ref_line_id=ln.id,
-                     note=outlier_note(ln),
-                     hint=f"동일품 후보 {line_desc(ln)}는 이상치({why}) — 이 단가는 참고하지 말 것")
     days = (cutoff_date - ln.date).days
     qty_off = bool(inp.qty and ln.qty and (inp.qty >= QTY_RATIO * ln.qty or inp.qty * QTY_RATIO <= ln.qty))
     if qty_off or days > STALE_DAYS:
@@ -328,9 +300,9 @@ def quote_same_item(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_
     if extra:  # 시트에 없는 성질 키워드가 명세표에만 → 같은 품목일 가능성이 높지만 확인 필요
         conf = "mid"
         parts.append(f"명세표에만 '{','.join(sorted(extra))}' (시트엔 없음) → 최대 mid")
-    if not (inp.length and ln.length) and conf == "high":   # 기장 대조 못 한 동일품
+    if not inp.length and ln.length and conf == "high":   # 시트에만 기장 없음 → 기장 대조 못 함
         conf = NOLEN_MAX_CONF
-        parts.append(f"기장 없음({'시트' if not inp.length else '명세표'}) → 최대 {NOLEN_MAX_CONF}")
+        parts.append(f"기장 없음(시트) → 최대 {NOLEN_MAX_CONF}")
     if len(cands) > 1:
         parts.append(f"동일품 {len(cands)}건 중 최근")
     return Quote(M_SAME, price, conf, " / ".join(parts), ln.id)
@@ -439,21 +411,12 @@ def directive_text(raw: dict) -> str:
                       if is_directive(raw.get(f, "")))
 
 
-def same_item_refs(inp: JobInput, index: LineIndex | None, cutoff_date: date, exclude_ids=()) -> tuple[str, str]:
-    """지시 행 AI 프롬프트용 동일품 후보 참고 → (hint, note). 이상치 후보는 참고에서 빼고 note '[이상치 제외: …]'."""
+def same_item_refs(inp: JobInput, index: LineIndex | None, cutoff_date: date, exclude_ids=()) -> str:
+    """지시 행 AI 프롬프트용 동일품 후보 참고 (hint, 최근 SAME_REF_MAX건). 없으면 ''."""
     if index is None:
-        return "", ""
-    cands = same_item_lines(inp, index, cutoff_date, exclude_ids, loose_kw=True)
-    med = client_job_median(inp, index, cutoff_date, exclude_ids) if cands else None
-    bad = [ln for ln in cands if is_same_outlier(ln, med)]
-    good = [ln for ln in cands if not is_same_outlier(ln, med)][:SAME_REF_MAX]
-    parts = []
-    if good:
-        parts.append("동일품 후보(참고 사례 — 운영자 지시가 우선): " + "; ".join(line_desc(ln) for ln in good))
-    if bad:
-        parts.append(f"이상치 제외(거래처 임가공 24개월 중앙값 {med:,.0f}원의 {SAME_OUTLIER:g}배 초과 — 참고하지 말 것): "
-                     + "; ".join(line_desc(ln) for ln in bad))
-    return " / ".join(parts), " ".join(outlier_note(ln) for ln in bad)
+        return ""
+    cands = same_item_lines(inp, index, cutoff_date, exclude_ids, loose_kw=True)[:SAME_REF_MAX]
+    return ("동일품 후보(참고 사례 — 운영자 지시가 우선): " + "; ".join(line_desc(ln) for ln in cands)) if cands else ""
 
 
 def _won(num: str, man: str | None) -> int:
@@ -532,8 +495,8 @@ def quote_directive(inp: JobInput, text: str, index: LineIndex | None, cutoff_da
         if price <= 0:
             return fail(m.group(0).strip(), "단가 0")
         return ok(price, f"개당 {price:,}원 (지시 '{m.group(0).strip()}')")
-    hint, note = same_item_refs(inp, index, cutoff_date, exclude_ids)
-    return Quote(M_PENDING, basis="운영자 지시 → AI", directive=text, tag=DIRECTIVE_TAG, hint=hint, note=note)
+    return Quote(M_PENDING, basis="운영자 지시 → AI", directive=text, tag=DIRECTIVE_TAG,
+                 hint=same_item_refs(inp, index, cutoff_date, exclude_ids))
 
 
 # ---------------------------------------------------------------- 레이덱스 유사품 필터 (한 회사 전용)

@@ -40,15 +40,6 @@ class DbLine:
         return self.reg_no or "name:" + compact_name(self.client)[0]
 
 
-# 명세표 합계 줄: 경리나라 내려받기가 여러 줄 명세표를 첫 줄 품목 + '외 N건'·수량 1·단가=공급가 합계로 접은 것.
-# 단가가 개당 단가가 아니다 (2025-09-08 케이엠제이 'Ø80 … / 305 / 외 1건' 120,000 = 두 줄 합계) → 동일품 후보로 쓰지 않음.
-SUMMARY_RE = re.compile(r"외\s*\d+\s*건")
-
-
-def is_summary_line(ln: "DbLine") -> bool:
-    return bool(SUMMARY_RE.search(f"{ln.item} {ln.spec}"))
-
-
 # 자재 따로 결제 거래처(client_aliases.yaml material_separate)의 자재 성격 줄
 _MATERIAL_WORD_RE = re.compile(r"파이|자재|재료|소재")
 _MATERIAL_SOFT_RE = re.compile(r"소관|용접용")
@@ -57,11 +48,11 @@ _PROCESS_RE = re.compile(r"호닝|가공|연마|보링")
 
 def is_material_line(item: str, spec: str) -> bool:
     """자재 성격 줄: 품목명에 파이프·파이·자재·재료·소재 / 소관·용접용인데 작업 말(호닝·가공·연마·보링) 없음 /
-    규격이 파이프 규격 / '외 N건' 합계 줄. '소관용접후호닝'·'용접용시린더호닝'은 임가공 그대로."""
+    규격이 파이프 규격. '소관용접후호닝'·'용접용시린더호닝'은 임가공 그대로. ('외 N건' 합계 줄은 aggregate로 이미 빠짐)"""
     from feedback import is_pipe_spec
 
     c = re.sub(r"\s+", "", item or "")
-    if _MATERIAL_WORD_RE.search(c) or is_pipe_spec(spec) or SUMMARY_RE.search(f"{item} {spec}"):
+    if _MATERIAL_WORD_RE.search(c) or is_pipe_spec(spec):
         return True
     return bool(_MATERIAL_SOFT_RE.search(c) and not _PROCESS_RE.search(c))
 
@@ -88,6 +79,7 @@ def load_job_lines(con: sqlite3.Connection, start: str = "0000-00-00", end: str 
     파이프 판매 줄(feedback.is_pipe_line — 호닝파이프/소관파이프/H.P로 시작, 또는 작업 단어 없는 파이프 품목·규격)은
     kind와 무관하게 뺀다 — 옛 분류로
     job이 된 호닝파이프 줄('160-190-2340')이 동일품·유사품·거래처 단가·AI 참고 사례에 섞이지 않게.
+    합계 줄(aggregate=1, '외 N건' — 단가가 명세표 공급가 합계)도 뺀다 (feedback.is_aggregate_line).
     material_separate(사업자번호 집합, None이면 client_aliases.yaml)의 거래처는 자재 성격 줄(is_material_line)도 뺀다."""
     from feedback import is_pipe_line
 
@@ -104,7 +96,7 @@ def load_job_lines(con: sqlite3.Connection, start: str = "0000-00-00", end: str 
     out = []
     for lid, d, client, item, spec, qty, up, sup, dia, length, lo, hi, reg in con.execute(
             "SELECT id, date, client, item, spec, qty, unit_price, supply, dia, length, tol_lo, tol_hi, reg_no"
-            " FROM lines WHERE kind='job' AND date BETWEEN ? AND ?"
+            " FROM lines WHERE kind='job' AND COALESCE(aggregate, 0)=0 AND date BETWEEN ? AND ?"
             + (" AND COALESCE(source, 'export')<>'sheet'" if official_only else "") + " ORDER BY date, id", (start, end)):
         if is_pipe_line(item, spec):
             continue

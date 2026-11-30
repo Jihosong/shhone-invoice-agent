@@ -84,7 +84,8 @@ def replace_by_official(con: sqlite3.Connection) -> int:
     dates = sorted({ln[1] for ln in sheet})
     q = ",".join("?" * len(dates))
     for oid, d, client, reg, dia, length in con.execute(
-            f"SELECT id, date, client, reg_no, dia, length FROM lines WHERE source='export' AND date IN ({q})", dates):
+            f"SELECT id, date, client, reg_no, dia, length FROM lines WHERE source='export' AND COALESCE(aggregate, 0)=0"
+            f" AND date IN ({q})", dates):   # 합계 줄('외 N건')은 시트 줄을 대체하는 공식 줄로 치지 않음
         official.setdefault(d, []).append((oid, client, reg or "", dia, length))
 
     def same_client(reg, client, o_client, o_reg):

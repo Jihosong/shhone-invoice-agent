@@ -4,6 +4,7 @@
 입력 1: 매출거래명세표 목록 (.xls)   → clients, statements
         공통메모 열이 있으면 '(AI)'로 끝나는 건 → statements.issued_by='AI' (발행기 issue.memo_text)
 입력 2: 품목별판매현황 (.xls)        → lines
+        '외 N건' 줄(여러 줄 명세표가 첫 품목 한 줄로 접혀 온 것 — 단가 = 공급가 합계) → lines.aggregate=1, 단가로 안 씀
 입력 3: 거래처 목록 (.xls/.xlsx)     → clients.ceo_name (대표자명, 동명 구분용) — import_client_list
         python agent.py import clients <파일>  (사업자번호 기준 갱신, 없으면 추가 source='list')
 출력  : agent.db (SQLite), data/거래내역_마스터.xlsx (거래내역/거래처마스터/동명거래처)
@@ -105,6 +106,27 @@ def is_pipe_spec(spec) -> bool:
 def is_pipe_line(item, spec) -> bool:
     """파이프 판매 줄 (규칙 ①·②·③) — kind='pipe', 임가공 이력에서 제외."""
     return is_pipe_item(item) or (is_pipe_spec(spec) and not _has_work_word(_compact_item(item)))
+
+
+# 합계 줄: 품목별판매현황이 여러 줄 명세표를 첫 품목 + '외 N건' 한 줄로 내보낸 것 (수량 1·단가=공급가 합계가 대부분).
+# 2023-10 ~ 2026-01-30 내려받기에만 있음 (그 기간 다줄 명세표 1272건 중 559건, 2026-02 이후 0건 — 원본 파일 자체가
+# 한 줄이라 import 매칭 문제가 아님. 둘째 줄 이후 품목·단가는 어느 파일에도 없음).
+# aggregate=1 로 표시하고 견적·즉시 학습 대조·백테스트(cases.load_job_lines) 어디서도 단가로 쓰지 않는다.
+AGGREGATE_RE = re.compile(r"외\s*\d+\s*건")
+AGGREGATE_WARN_FROM = "2026-02-01"   # 이날 이후 합계 줄이 새로 보이면 import 때 경고 (내려받기 형식 바뀜)
+
+
+def is_aggregate_line(item, spec) -> bool:
+    return bool(AGGREGATE_RE.search(f"{item or ''} {spec or ''}"))
+
+
+def mark_aggregate_lines(con) -> int:
+    """aggregate 칸이 비어 있는 줄을 채움 (합계 줄 1, 아니면 0). 반환: 이번에 1로 표시한 수. 멱등."""
+    rows = con.execute("SELECT id, item, spec FROM lines WHERE aggregate IS NULL").fetchall()
+    agg = [(lid,) for lid, item, spec in rows if is_aggregate_line(item, spec)]
+    con.execute("UPDATE lines SET aggregate=0 WHERE aggregate IS NULL")
+    con.executemany("UPDATE lines SET aggregate=1 WHERE id=?", agg)
+    return len(agg)
 
 
 def category_of(item, kind=None):
@@ -255,8 +277,9 @@ CREATE INDEX IF NOT EXISTS ix_stm_key ON statements(date, reg_no);
 # lines.source: 'export' = 품목별판매현황 import, 'sheet' = 시트 확정 단가 즉시 학습(sheet_lines.py, row_id=시트 행)
 # seq: sheet 줄의 품목 순번 (한 시트 행의 '+' 다품목 → 같은 row_id, seq 1·2·3). export 줄은 NULL
 # unmatched: sheet 줄이 날짜로부터 90일 넘게 공식 줄로 대체되지 않음 → '미대조' 표시한 날 (삭제 안 함, 견적에는 계속 씀)
+# aggregate: 1 = '외 N건' 합계 줄 (is_aggregate_line) — 단가로 안 씀. 칸을 처음 만들 때 기존 줄 소급 표시
 LINES_EXTRA = {"reg_no": "TEXT", "spec_norm": "TEXT", "category": "TEXT", "row_id": "TEXT", "seq": "INTEGER",
-               "unmatched": "TEXT"}
+               "unmatched": "TEXT", "aggregate": "INTEGER"}
 # source: 'import' = 명세표 목록, 'manual' = agent.py clients add, 'list' = 거래처 목록에만 있음(명세표 없음)
 # ceo_name: 대표자명 (거래처 목록 import) — 시트 '거래처(대표명)'으로 동명 구분
 CLIENTS_EXTRA = {"source": "TEXT", "ceo_name": "TEXT"}
@@ -276,6 +299,8 @@ def ensure_columns(con):
     for name, typ in LINES_EXTRA.items():
         if name not in have:
             con.execute(f"ALTER TABLE lines ADD COLUMN {name} {typ}")
+    if "aggregate" not in have:
+        mark_aggregate_lines(con)   # 칸을 막 만든 경우만 (시작 때 한 번) — 기존 '외 N건' 줄 소급 표시
     for table, extra in (("clients", CLIENTS_EXTRA), ("statements", STATEMENTS_EXTRA)):
         have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
         for name, typ in extra.items():
@@ -500,9 +525,18 @@ def main(stm_path, line_path, db_path, master_path=None):
                      int(r.단가) if pd.notna(r.단가) else None,
                      int(r.공급가) if pd.notna(r.공급가) else None,
                      norm_text(r.비고), p["kind"], p["dia"], p["tol_lo"], p["tol_hi"], p["length"], p["pipe_id"], p["pipe_od"],
-                     regs.get(client), normalize_spec(r.spec), category_of(r.item, p["kind"])))
+                     regs.get(client), normalize_spec(r.spec), category_of(r.item, p["kind"]),
+                     int(is_aggregate_line(r.item, r.spec))))
     con.executemany("INSERT INTO lines(date,client,item,spec,qty,unit_price,supply,note,kind,dia,tol_lo,tol_hi,length,pipe_id,pipe_od,"
-                    "reg_no,spec_norm,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                    "reg_no,spec_norm,category,aggregate) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    agg = [r for r in rows if r[-1]]
+    if agg:
+        print("합계 줄('외 N건', aggregate=1 — 단가로 안 씀)=%d (%s ~ %s)" % (len(agg), min(r[0] for r in agg),
+                                                                    max(r[0] for r in agg)))
+        new = [r for r in agg if r[0] >= AGGREGATE_WARN_FROM]
+        if new:
+            print("경고: %s 이후 합계 줄 %d개 — 여러 줄 명세표가 한 줄로 접혀 내려옴. 품목별판매현황을 다시 받아 확인할 것: %s" % (
+                AGGREGATE_WARN_FROM, len(new), ", ".join(f"{r[0]} {r[1]} '{r[2]}'" for r in new[:5])))
     n_link, n_ai = link_issued(con)
     if n_ai:
         print("AI 명세표 ↔ 우리 발행 기록(issue_file_blocks) 연결=%d / %d (명세표 일자=발행일·거래처·합계)" % (n_link, n_ai))
