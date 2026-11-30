@@ -115,7 +115,7 @@ def test_directive_skips_same_item():
 def test_directive_in_s_skips_preset():
     assert ladder(job("Ø50/2개", d="8")).method == M_PRESET
     q = ladder(job("Ø50/2개", d="8", s="임가공이지 소재값 무시"))
-    assert q.method == M_PENDING and q.directive.startswith("S: 임가공이지") and q.tag == "[지시]"
+    assert q.method == M_PENDING and q.directive.startswith("Q: 임가공이지") and q.tag == "[지시]"
 
 
 # ---------------------------------------------------------------- 자유 지시 → AI (최대 mid)

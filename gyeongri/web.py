@@ -94,7 +94,19 @@ DEFAULTS = {
 }
 
 # 전용 프로필 Preferences 에 넣을 값 (크롬이 꺼져 있을 때만 쓸 수 있음 — 켜져 있으면 크롬이 덮어씀)
-PROFILE_PREFS = {"credentials_enable_service": False, "profile": {"password_manager_enabled": False}}
+# 로컬 네트워크 허용: 로그인 화면이 부르는 로컬 '경리스퀘어'(127.0.0.1) 접근을 사이트 설정으로 영구 허용 — 사람이 풍선에서
+# '허용'을 누른 것과 같은 기록(2026-11-30 확인: content_settings.exceptions.loopback_network
+# "https://ai.serp.co.kr:443,*" setting 1). CDP Browser.setPermission 은 연결이 끊기면 사라져서, 연결 없는 동안 세션
+# 만료로 로그인 화면이 저절로 열리면 풍선이 다시 떴다 (2026-11-29 20:23 실패 원인).
+SERP_ORIGIN = "https://ai.serp.co.kr:443,*"
+LOCAL_NETWORK_SETTINGS = ("loopback_network", "local_network", "local_network_access")   # 버전별 이름
+PROFILE_PREFS = {"credentials_enable_service": False,
+                 "profile": {"password_manager_enabled": False,
+                             "content_settings": {"exceptions": {"loopback_network": {SERP_ORIGIN: {"setting": 1}}}}}}
+# 확인(profile_prefs_ok)에는 안 넣고 같이만 써 두는 값 — 크롬 버전에 따라 없는 이름이면 크롬이 지울 수 있어서
+# (확인에 넣으면 매번 '설정 빠짐 → 크롬 재시작'이 될 수 있음)
+EXTRA_PREFS = {"profile": {"content_settings": {"exceptions": {
+    n: {SERP_ORIGIN: {"setting": 1}, "https://[*.]serp.co.kr:443,*": {"setting": 1}} for n in LOCAL_NETWORK_SETTINGS}}}}
 
 
 def _merge(dst: dict, src: dict) -> bool:
@@ -132,7 +144,7 @@ def prefs_path(profile_dir) -> Path:
 
 
 def profile_prefs_ok(profile_dir) -> bool:
-    """비밀번호 저장 제안 끄기가 프로필에 들어 있나."""
+    """비밀번호 저장 제안 끄기·로컬 네트워크 허용이 프로필에 들어 있나."""
     try:
         data = json.loads(prefs_path(profile_dir).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -148,11 +160,114 @@ def apply_profile_prefs(profile_dir) -> bool:
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     except ValueError:
         data = {}
-    if not _merge(data, PROFILE_PREFS):
+    changed = _merge(data, PROFILE_PREFS)
+    changed = _merge(data, EXTRA_PREFS) or changed   # 크롬이 꺼진 때(띄우기 직전)만 불리므로 매번 다시 넣어도 됨
+    # 풍선을 여러 번 무시한 기록(3번이면 크롬이 자동 차단) 지움
+    auto = (((data.get("profile") or {}).get("content_settings") or {}).get("exceptions") or {}).get(
+        "permission_autoblocking_data")
+    if isinstance(auto, dict):
+        for origin in [o for o in auto if "serp.co.kr" in o]:
+            auto.pop(origin, None)
+            changed = True
+    if not changed:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return True
+
+# 크롬 정책 (HKCU\Software\Policies\Google\Chrome\<이름>\1,2,…) — 로그인 화면이 부르는 로컬 '경리스퀘어'(127.0.0.1)
+# 접근을 사이트별로 영구 허용 → 크롬을 다시 띄워도 '이 기기(로컬 네트워크) 접근 허용?' 풍선이 안 뜸.
+# 이름이 버전마다 바뀌어 셋 다 넣음: 루프백(127.0.0.1)=LoopbackNetworkAllowedForUrls(146+), 사설망=LocalNetworkAllowedForUrls(146+),
+# 옛 이름 LocalNetworkAccessAllowedForUrls(139~145). 크롬은 모르는 이름을 무시한다.
+CHROME_POLICY_KEY = r"Software\Policies\Google\Chrome"
+LOCAL_NETWORK_POLICIES = ("LoopbackNetworkAllowedForUrls", "LocalNetworkAllowedForUrls",
+                          "LocalNetworkAccessAllowedForUrls")
+LOCAL_NETWORK_URLS = ("https://ai.serp.co.kr", "https://[*.]serp.co.kr")
+
+
+def policy_plan(current: dict[str, list[str]], urls=LOCAL_NETWORK_URLS,
+                names=LOCAL_NETWORK_POLICIES) -> dict[str, list[str]]:
+    """정책 이름별 지금 값 목록 → 더 넣어야 할 값 (빠진 URL만, 다른 값은 그대로 둠). 다 있으면 {}."""
+    return {n: [u for u in urls if u not in current.get(n, [])] for n in names
+            if any(u not in current.get(n, []) for u in urls)}
+
+
+def read_chrome_policies(names=LOCAL_NETWORK_POLICIES) -> dict[str, list[str]]:
+    """정책 이름별 값 (HKLM + HKCU 합침)."""
+    import winreg
+    out = {}
+    for n in names:
+        vals = []
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            vals += [v for v in _reg_values(winreg, hive, CHROME_POLICY_KEY + "\\" + n) if v not in vals]
+        out[n] = vals
+    return out
+
+
+def _reg_values(winreg, hive, path: str) -> list[str]:
+    vals = []
+    try:
+        with winreg.OpenKey(hive, path) as k:
+            i = 0
+            while True:
+                try:
+                    _, v, _ = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                vals.append(str(v))
+                i += 1
+    except OSError:
+        pass
+    return vals
+
+
+_policy_warned = False
+
+
+def warn_policy_once() -> None:
+    global _policy_warned
+    if not _policy_warned:
+        _policy_warned = True
+        logger.info("크롬 정책 레지스트리 쓰기 권한 없음(관리자 필요) → 프로필 사이트 허용만 사용. "
+                    "정책까지 넣으려면 관리자 PowerShell에서 scripts/chrome_policy.ps1")
+
+
+def ensure_chrome_policy(urls=LOCAL_NETWORK_URLS) -> list[str]:
+    """빠진 로컬 네트워크 허용 정책을 HKCU에 더함 (HKLM·HKCU에 이미 있으면 그대로). → 더한 '이름=URL' 목록.
+    Policies 키는 보통 관리자만 쓸 수 있음 → 권한 없으면 안내 한 번만 남기고 [] (프로필 사이트 허용이 기본 해결책).
+    크롬은 정책 레지스트리 변경을 실행 중에도 다시 읽는다 (chrome://policy 에서 확인)."""
+    try:
+        import winreg
+    except ImportError:   # 윈도가 아님
+        return []
+    added = []
+    current = read_chrome_policies()
+    for name, missing in policy_plan(current, urls).items():
+        try:
+            key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, CHROME_POLICY_KEY + "\\" + name)
+        except PermissionError:   # Policies 키는 관리자만 — 프로필 허용(PROFILE_PREFS)으로 충분, 정책은 선택
+            warn_policy_once()
+            return added
+        with key as k:
+            nums = []
+            i = 0
+            while True:
+                try:
+                    vn, _, _ = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                if str(vn).isdigit():
+                    nums.append(int(vn))
+                i += 1
+            nxt = max(nums, default=0) + 1
+            for u in missing:
+                winreg.SetValueEx(k, str(nxt), 0, winreg.REG_SZ, u)
+                nxt += 1
+                added.append(f"{name}={u}")
+    if added:
+        logger.info("크롬 정책(HKCU) 로컬 네트워크 허용 추가: {}", ", ".join(added))
+    return added
+
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -185,9 +300,10 @@ def _url_key(url: str) -> tuple[str, str]:
 
 
 def login_state(url: str, main_url: str, login_url: str, has_password: bool) -> str:
-    """'logged_in'(주소가 main_url — 쿼리 무시) / 'login'(비번 칸 보임 또는 login_url) / 'unknown'."""
+    """'logged_in'(주소가 main_url — 쿼리 무시 — 이고 비번 칸 없음) / 'login'(비번 칸 보임 또는 login_url) / 'unknown'.
+    경리나라는 로그아웃·세션 만료 뒤 로그인 화면을 main_url 주소 그대로 보여 주기도 함(2026-11-30 확인) → 비번 칸이 우선."""
     key = _url_key(url)
-    if key[1] and key == _url_key(main_url):
+    if key[1] and key == _url_key(main_url) and not has_password:
         return "logged_in"
     if has_password or (key[1] and key == _url_key(login_url)):
         return "login"
@@ -247,7 +363,39 @@ def dialog_action(kind: str, message: str) -> str:
             return "dismiss"
         if "로그인" in m and any(k in m for k in ("중복", "종료", "끊", "계속", "다른", "접속")):
             return "accept"
+        if "로그아웃" in m:   # '로그아웃 하시겠습니까?' (시험용 logout)
+            return "accept"
     return "dismiss"
+
+
+# 로그인 뒤 중복 로그인 확인 버튼 (공백 무시 — 버튼 글자가 짧을 때만)
+_DUP_LOGIN = ("기존접속종료후로그인", "기존접속종료", "기존접속끊고", "기존사용자로그아웃", "강제로그인", "로그인계속",
+              "계속로그인")
+# 비밀번호 오류 문구 (alert·화면 글자, 공백 무시)
+_PW_ERRORS = ("비밀번호가일치하지", "비밀번호가올바르지", "비밀번호가틀", "비밀번호를잘못", "비밀번호오류",
+              "아이디또는비밀번호", "아이디나비밀번호", "로그인정보가일치하지", "로그인정보가올바르지", "비밀번호를다시확인")
+
+
+def dup_login_score(text: str) -> bool:
+    t = norm(text)
+    return bool(t) and len(t) <= 20 and any(k in t for k in _DUP_LOGIN)
+
+
+def is_password_error(text: str) -> bool:
+    t = norm(text)
+    return any(k in t for k in _PW_ERRORS)
+
+
+PASSWORD_ALERT = "[삼화AI] 경리나라 로그인 실패 — 비밀번호 확인 필요"
+
+
+def notifier_password_alert() -> None:
+    """비밀번호 오류 문자 — 하루 1회 (notifier.daily_alert)."""
+    try:
+        import notifier
+        notifier.daily_alert(PASSWORD_ALERT)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("비밀번호 오류 문자 실패: {}", e)
 
 
 def parse_step(step: str) -> tuple[str, str | None]:
@@ -592,11 +740,12 @@ class GyeongriWeb:
 
     def _launch_chrome(self) -> None:
         if self.remote_session():
-            raise RuntimeError("SSH 세션에서는 크롬을 띄우지 않음 — 데스크톱 세션(예약 작업 /IT)에서 실행")
+            import desktop_run
+            raise RuntimeError("SSH 세션에서는 크롬을 띄우지 않음 — " + desktop_run.hint())
         prof = self.profile_dir()
         prof.mkdir(parents=True, exist_ok=True)
         if apply_profile_prefs(prof):
-            logger.info("크롬 전용 프로필: 비밀번호 저장 제안 끔")
+            logger.info("크롬 전용 프로필: 비밀번호 저장 제안 끔·경리나라 로컬 네트워크 접근 허용")
         args = [self._chrome_path(), f"--remote-debugging-port={int(self.cfg['cdp_port'])}",
                 "--remote-debugging-address=127.0.0.1", f"--user-data-dir={prof}", "--start-maximized",
                 "--window-size=1920,1080", "--no-first-run", "--no-default-browser-check",
@@ -616,6 +765,10 @@ class GyeongriWeb:
         """크롬에 붙는다. 이 객체가 이미 붙어 있으면 그대로, 포트가 열려 있으면(이미 띄운 크롬) 재사용, 아니면 띄움."""
         if self.context is not None and self.browser is not None and self.browser.is_connected():
             return StepResult(True, "이미 열림(재사용)")
+        try:   # 크롬 실행 때마다 확인 (빠졌으면 다시 넣음)
+            ensure_chrome_policy()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("크롬 정책(로컬 네트워크 허용) 쓰기 실패: {}", e)
         reused = self._port_open()
         restarted = False
         if reused and not profile_prefs_ok(self.profile_dir()) and not self.remote_session():
@@ -648,7 +801,7 @@ class GyeongriWeb:
         self.page = (mains or pages or [None])[0] or self.context.new_page()
         self._maximize()
         return StepResult(True, ("기존 크롬 재사용" if reused else "크롬 새로 띄움")
-                          + (" (비번 저장 제안 끄려고 재시작)" if restarted else "")
+                          + (" (프로필 설정 넣으려고 재시작)" if restarted else "")
                           + ("" if granted else " (로컬 네트워크 권한 부여 실패)"))
 
     def _close_running_chrome(self) -> bool:
@@ -911,10 +1064,21 @@ class GyeongriWeb:
                            self._visible_password() is not None)
 
     def _main_page(self):
+        """로그인된 메인 창 (주소가 main_url이고 비밀번호 칸이 안 보임) 또는 None."""
         for p in self.context.pages:
-            if login_state(p.url, self.cfg["main_url"], self.cfg["login_url"], False) == "logged_in":
+            if login_state(p.url, self.cfg["main_url"], self.cfg["login_url"], False) == "logged_in"                     and not self._has_password(p):
                 return p
         return None
+
+    @staticmethod
+    def _has_password(page) -> bool:
+        for fr in list(page.frames):
+            try:
+                if fr.locator("input[type=password]:visible").count():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
     def _page_text_has(self, pred) -> bool:
         for fr in self._frames():
@@ -985,7 +1149,27 @@ class GyeongriWeb:
             return self._fail("login", "아이디 칸 못 찾음")
         n_dialogs = len(self.dialogs)
         if not self._wait_clear(pw_loc):
-            return self._fail("login", "로딩 덮개(스피너)가 15초 넘게 안 걷힘")
+            # 흔한 원인: 로그인 화면이 (연결 없을 때 세션 만료로) 저절로 열리며 로컬 네트워크 권한 풍선이 떠 요청이 멈춤.
+            # 정책·권한을 다시 넣고 로그인 화면을 새로 열어 한 번 더 기다림
+            logger.warning("로그인 화면 로딩 덮개가 안 걷힘 → 로컬 네트워크 권한 다시 주고 새로 고침")
+            try:
+                ensure_chrome_policy()
+            except Exception:  # noqa: BLE001
+                pass
+            self._grant_local_network()
+            try:
+                self.page.goto(self.cfg["login_url"], timeout=30000)
+            except Exception as e:  # noqa: BLE001
+                return self._fail("login", f"로그인 화면 다시 열기 실패: {type(e).__name__}")
+            self._settle()
+            found = self._visible_password()
+            if not found:
+                return self._fail("login", f"새로 고친 로그인 화면에 비밀번호 칸 없음 (주소 {self.page.url})")
+            fr, pw_loc = found
+            id_loc = self._id_field(fr)
+            if id_loc is None or not self._wait_clear(pw_loc):
+                return self._fail("login", "로딩 덮개(스피너)가 새로 고친 뒤에도 15초 넘게 안 걷힘 "
+                                           "(크롬 '로컬 네트워크 접근 허용' 풍선이 떠 있는지 확인)")
         try:
             self.pause()
             id_loc.fill(uid, timeout=5000)
@@ -1003,19 +1187,110 @@ class GyeongriWeb:
         if not clicked:
             pw_loc.press("Enter")
         deadline = time.time() + timeout_s
+        handled: list[str] = []
         while time.time() < deadline:
             time.sleep(0.3)
             main = self._main_page()
             if main is not None:
                 self.page = main
                 self._settle()
-                return StepResult(True, "로그인 완료")
+                return StepResult(True, "로그인 완료" + (f" ({', '.join(handled)})" if handled else ""),
+                                  data={"handled": handled})
+            # 비밀번호 오류 → 다시 시도하지 않음 (잠김 방지) + 문자 하루 1회
+            msgs = [d["message"] for d in self.dialogs[n_dialogs:]]
+            if any(is_password_error(m) for m in msgs) or self._page_text_has(is_password_error):
+                why = next((m for m in msgs if is_password_error(m)), "화면 문구")
+                notifier_password_alert()
+                res = self._fail("login", f"비밀번호 오류 — 재시도 안 함 ({_clean(why)[:80]})")
+                res.data["password"] = True
+                return res
+            got = self.login_confirm()   # 중복 로그인 '기존 접속 종료 후 로그인' / 보안 '나중에' / 공지 '닫기'
+            if got:
+                handled.append(got)
+                logger.info("로그인 뒤 확인창 처리: {}", got)
+                continue
             sec = self.dismiss_security()
             if sec is not None and not sec.ok:
                 return sec
         msgs = [d["message"] for d in self.dialogs[n_dialogs:]]
         why = ("알림: " + " / ".join(_clean(m)[:80] for m in msgs)) if msgs else f"주소 {self.page.url}"
         return self._fail("login", f"{timeout_s}초 안에 메인 화면(main_url) 도달 못 함 — {why}")
+
+    def login_confirm(self) -> str:
+        """로그인 버튼을 누른 뒤 뜨는 화면 안 확인창을 글자로 처리 → 누른 것 설명('' = 없음).
+        ① 중복 로그인 '기존 접속 종료 후 로그인'류 (다른 PC 접속이 끊김 — 결과에 남김) ② 공지 '닫기/오늘 하루 보지 않기'.
+        보안프로그램 '나중에'는 dismiss_security. (JS confirm 중복 로그인은 dialog_action이 확인)"""
+        for fr in self._frames():
+            try:
+                cands = fr.evaluate(_JS_CANDS, [list(_DUP_LOGIN), None])
+            except Exception:  # noqa: BLE001
+                continue
+            for c in cands:
+                if dup_login_score(c["text"]):
+                    try:
+                        fr.locator(f'[data-gy-cand="{c["idx"]}"]').first.click(timeout=5000)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    self._settle()
+                    logger.warning("경리나라 중복 로그인 확인창 → '{}' 누름 (같은 계정의 다른 접속이 끊김)", c["text"])
+                    return f"중복 로그인: {c['text']}"
+        if self.state() == "login":   # 로그인 화면 자체의 버튼은 건드리지 않음
+            return ""
+        hit = self._best_close(self.page, min_score=2)
+        if hit:
+            _, fr, c = hit
+            try:
+                fr.locator(f'[data-gy-close="{c["idx"]}"]').first.click(timeout=3000)
+                return f"공지 닫기: {c['text'] or c['aria'] or c['title']}"
+            except Exception:  # noqa: BLE001
+                return ""
+        return ""
+
+    def logout(self) -> StepResult:
+        """시험용: 화면의 '로그아웃'을 눌러 로그아웃 (확인창은 dialog_action이 처리)."""
+        if self._main_page() is not None:
+            self.page = self._main_page()
+        ok, txt = self.click_text(["로그아웃", "logout"], hover=False, wait_s=2)
+        if not ok:   # 글자 없는 전원(⏻) 아이콘 — title·alt·aria·class·id·onclick·href 로 찾음
+            js = r"""() => { const hit = [...document.querySelectorAll('a,button,img,span,i,li')].find(e => {
+                const s = [e.title, e.alt, e.getAttribute('aria-label'), e.className, e.id, e.getAttribute('onclick'),
+                           e.getAttribute('href')].join(' ').toLowerCase(); const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && (s.includes('logout') || s.includes('로그아웃')); });
+              if (!hit) return ''; hit.setAttribute('data-gy-logout', '1'); return hit.outerHTML.slice(0, 80); }"""
+            for fr in self._frames():
+                try:
+                    html = fr.evaluate(js)
+                except Exception:  # noqa: BLE001
+                    continue
+                if html:
+                    try:
+                        fr.locator('[data-gy-logout="1"]').first.click(timeout=5000)
+                        ok, txt = True, html
+                        self._settle()
+                        break
+                    except Exception:  # noqa: BLE001
+                        continue
+        if not ok:
+            return self._fail("logout", "로그아웃 버튼 못 찾음")
+        if not self.wait_for(lambda: self._main_page() is None, timeout=4):
+            self.screenshot("logout_after_click")
+            # 화면 안 확인창 'AI 경리나라를 종료하시겠습니까?' [로그아웃] [취소] — 글자가 정확히 '로그아웃'/'확인'인 버튼
+            js2 = r"""() => { const bs = [...document.querySelectorAll('a,button,input[type=button],span')].filter(e => {
+                const t = (e.innerText || e.value || '').replace(/\s+/g, ''); const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && ['로그아웃', '확인'].includes(t)
+                       && !String(e.className).includes('btn_logout'); });
+              const b = bs.pop(); if (!b) return false; b.setAttribute('data-gy-logout2', '1'); return true; }"""
+            for fr in self._frames():
+                try:
+                    if fr.evaluate(js2):
+                        fr.locator('[data-gy-logout2="1"]').first.click(timeout=5000)
+                        txt += " → 확인창 '로그아웃'"
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+        if not self.wait_for(lambda: self._main_page() is None, timeout=15):
+            return self._fail("logout", f"로그아웃 눌렀는데 메인 화면 그대로 ({txt[:60]})")
+        return StepResult(True, f"로그아웃 → 주소 {self.page.url}")
 
     @staticmethod
     def _wait_clear(loc, secs: float = 15) -> bool:

@@ -27,6 +27,8 @@
     python agent.py gyeongri color <명세표번호…> <색>   # 메모 색 (노랑·초록·파랑·주황·빨강·하양)
     python agent.py gyeongri manager <명세표번호…> <이름>  # 공급자 담당자 (웹에 바꾸는 화면 없음 — 사유 반환)
     python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
+    python agent.py gyeongri login-test [--restart]  # 로그인 시험: 정책 → 로그인 → 로그아웃 → 다시 로그인
+    scripts/desktop_run.bat <위 인자…>  # SSH(화면 없음)에서 화면 필요 명령을 데스크톱 세션에서 실행·출력·종료 코드
     python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
     python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
     python agent.py gyeongri print-pending  # 우리가 올린 것 중 인쇄 기록 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)
@@ -538,6 +540,14 @@ def cmd_gyeongri_print_pending(args: argparse.Namespace) -> None:
     sys.exit(cli.cmd_print_pending(args.days))
 
 
+def cmd_gyeongri_login_test(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    sys.exit(cli.cmd_login_test(restart=args.restart, logout=not args.no_logout, grant=not args.no_grant))
+
+
 def cmd_gyeongri_status(args: argparse.Namespace) -> None:
     import sys
 
@@ -648,6 +658,11 @@ def main() -> None:
     p_gym.add_argument("items", nargs="+")
     p_gym.set_defaults(func=cmd_gyeongri_manager)
     p_gy.add_parser("status", help="크롬·로그인·오늘 업로드 건수").set_defaults(func=cmd_gyeongri_status)
+    p_gyl = p_gy.add_parser("login-test", help="로그인 실제 시험: 정책 확인 → 로그인 → 로그아웃 → 스스로 다시 로그인")
+    p_gyl.add_argument("--restart", action="store_true", help="먼저 전용 크롬을 완전히 종료하고 다시 띄움")
+    p_gyl.add_argument("--no-logout", action="store_true", help="로그아웃·재로그인 단계 생략")
+    p_gyl.add_argument("--no-grant", action="store_true", help="CDP 임시 로컬 네트워크 권한 없이 (프로필 허용만 시험)")
+    p_gyl.set_defaults(func=cmd_gyeongri_login_test)
     p_gyp = p_gy.add_parser("print", help="명세표 인쇄(기본 프린터, 대기열 확인) → 초록·명세표인쇄완료(AI): print <번호…>")
     p_gyp.add_argument("nos", nargs="+", help="명세표번호(TRANS_STAT_SEQ)")
     p_gyp.set_defaults(func=cmd_gyeongri_print)

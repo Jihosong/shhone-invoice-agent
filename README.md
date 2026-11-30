@@ -89,25 +89,30 @@ python agent.py run
 
 ### 에이전트 전용 열 — 보호 범위·조건부 서식
 
-열 번호는 `config/sheets.yaml`에서만 관리한다. 시트에서 열을 넣거나 지우면 yaml부터 고친 뒤 에이전트를 켠다
-(예전 번호로 돌면 엉뚱한 칸에 상태·단가를 쓴다).
+열 번호는 `config/sheets.yaml`에서만 관리한다. 시트에서 열을 넣거나 지우면 yaml부터 고친 뒤 에이전트를 켠다.
+**열 밀림 안전장치** (`header_check`): 매 바퀴 헤더 행(임가공 2행, 파이프 1행)의 상태·행ID·작성자 등 머리글을 설정과 비교
+(공백 무시, 포함 비교) — 다르면 그 탭은 읽기·쓰기 전부 중단 + ERROR + 오류 문자(내용이 바뀔 때 한 번). 모든 시트 쓰기
+(SheetWriter)도 쓰기 직전 같은 검사를 해서 다르면 아무것도 안 쓴다 (`gyeongri print-pending` 같은 단독 명령 포함).
 
 | 시트 | 상태 | 단가 | 산출근거 | 명세표번호 | 행ID | 작성자(잠금) | 발행 트리거 (`issue_trigger`) |
 |---|---|---|---|---|---|---|---|
-| 임가공 (2026-11 T·U 삭제 후) | V | W | X | Y | Z | O | I 작업시작 (`work_start`) |
+| 임가공 (2026-11-30 재배치) | T | U | V | W | X | L | I 작업시작 (`work_start`) |
 | 호닝파이프 | R | S | T | U | V | I | G 작업완료·절단 완료 (`work_end`) |
 
-- **보호 범위**: 행ID 열(임가공 `Z3:Z`, 파이프 `V2:V`)은 사람이 고치지 않게 보호(경고만 또는 서비스 계정·관리자만 편집).
-  상태·단가·산출근거(임가공 `V:X`, 파이프 `R:T`)는 사람이 상태 칸 `확인`/비우기·단가 수정으로 처리하므로 보호하지 않는다
+- 임가공 2026-11-30 재배치 (당월·견적 탭 동일): A 날짜 B 거래처 C 사진 D 메시지 E 공차×갯수 F 난이도 G 작업자 H 치대
+  I 작업시작 J 작업완료 K 검수완료/출력 L 작성자 M 연락처 N 문자알림 O 출고완료 P 전송결과 Q 세부정보 R 작업시작시간
+  S 총작업시간 T 상태 U 단가 V 산출근거 W 명세표번호 X 행ID (검수자·전송시간 삭제, 작성자를 K 뒤로).
+- **보호 범위**: 행ID 열(임가공 `X3:X`, 파이프 `V2:V`)은 사람이 고치지 않게 보호(경고만 또는 서비스 계정·관리자만 편집).
+  상태·단가·산출근거(임가공 `T:V`, 파이프 `R:T`)는 사람이 상태 칸 `확인`/비우기·단가 수정으로 처리하므로 보호하지 않는다
   (보호하려면 '경고 표시'로). 서비스 계정은 어느 보호 범위에서든 편집자로 넣어 둔다.
-- **조건부 서식** (범위: 임가공 `V3:X`, 파이프 `R2:T` / 맞춤 수식, 첫 행 기준 — 임가공 예):
-  - `=$V3="견적확인필요"` 노랑 · `=REGEXMATCH($V3,"^보류")` 주황 · `=$V3="발행후수정-확인"` 빨강
-  - `=$V3="명세표발행대기"` 하늘 · `=REGEXMATCH($V3,"^명세표발행완료")` 회색 · `=$V3="동명확인"` 보라
-  - 파이프는 `$V3` → `$R2`. 예전 임가공 서식(`$X3`, 범위 `X:Z`)·보호 범위(`AB`)가 남아 있으면 지우고 새로 건다 —
+- **조건부 서식** (범위: 임가공 `T3:V`, 파이프 `R2:T` / 맞춤 수식, 첫 행 기준 — 임가공 예):
+  - `=REGEXMATCH($T3,"^견적확인필요")` 노랑 · `=REGEXMATCH($T3,"^보류")` 주황 · `=$T3="발행후수정-확인"` 빨강
+  - `=$T3="명세표발행대기"` 하늘 · `=REGEXMATCH($T3,"^명세표발행완료")` 회색 · `=$T3="동명확인"` 보라
+  - 파이프는 `$T3` → `$R2`. 예전 임가공 서식(`$V3`, 범위 `V:X`)·보호 범위(`Z`)가 남아 있으면 지우고 새로 건다 —
     열을 지우면 구글 시트가 범위를 자동으로 당겨 주지만 수식 안의 `$X3` 같은 글자는 그대로라 어긋날 수 있다.
 - 백테스트(`backtest.py build`)는 2행 헤더 이름으로 열을 찾으므로 옛 탭(T·U 있음)과 새 탭 모두 그대로 읽는다.
-  S열 헤더는 탭마다 `호닝 전 매니저 노트` / `물품 세부 정보` / `Informasi Bagian` 중 하나로 찾는다.
-  T·U(호닝 후 치수·노트)는 더 이상 읽지 않는다 — 견적 입력·`watch_vals`·AI 프롬프트 모두 D·E·F·H·S.
+  세부정보 열 헤더는 탭마다 `호닝 전 매니저 노트` / `물품 세부 정보` / `Informasi Bagian` 중 하나로 찾는다.
+  운영(당월·견적 탭)은 Q 물품 세부 정보(`pre_note`) — 견적 입력·`watch_vals`·AI 프롬프트·운영자 지시 모두 D·E·F·H·Q.
 
 ## 운영 (NUC 자동 시작 — Windows 작업 스케줄러)
 
@@ -295,7 +300,7 @@ python agent.py outbox            # 파일별 포함 묶음·상태
 (비번은 로그·스크린샷 파일명·dump 어디에도 남기지 않는다 — dump는 입력칸 값을 읽지 않음).
 
 ```bash
-python agent.py gyeongri check    # 데스크톱 세션에서 (SSH면 일회성 예약 작업 /IT 로)
+python agent.py gyeongri check    # 데스크톱 세션에서 (SSH면 scripts\desktop_run.bat gyeongri check)
 python agent.py gyeongri print <명세표번호…>   # 인쇄 → 초록·명세표인쇄완료(AI)·printed_at (실패면 노랑 그대로 + 문자)
 python agent.py gyeongri print-pending         # 우리가 올린 것 중 인쇄 기록 없는 노랑만 (재실행해도 중복 없음)
 ```
@@ -323,10 +328,26 @@ python agent.py gyeongri print-pending         # 우리가 올린 것 중 인쇄
   (로그인 쿠키 유지), 다음 실행이 같은 크롬에 다시 붙는다. 창은 최대화(1920×1080).
 - **로컬 네트워크 권한**: 로그인 화면이 로컬 '경리스퀘어' 서비스(`https://wls.serp.co.kr:38301` → 127.0.0.1)를 부른다.
   크롬 142+는 공개 사이트 → 로컬 호출에 '로컬 네트워크 접근' 권한을 물어서(프롬프트는 페이지 밖 브라우저 UI) 답할 때까지
-  요청이 멈추고 로딩 표시(`jex-indicator`)가 안 걷힌다. 새 전용 프로필이라 허용 이력이 없으므로 `open()`이 매번 CDP
-  `Browser.setPermission`으로 사이트 권한을 준다. 로그인 전 입력칸이 덮개에 가려 있으면 걷힐 때까지(15초) 기다린다.
+  요청이 멈추고 로딩 표시(`jex-indicator`)가 안 걷힌다. CDP `Browser.setPermission`은 playwright 연결이 끊기면 사라져서,
+  연결 없는 동안 세션 만료로 로그인 화면이 저절로 열리면 풍선이 다시 떴다(2026-11-29 20:23 '자동 업로드 실패(로그인)' 2건 원인 —
+  실패 스크린샷: 빈 로그인 화면 + 스피너만, 중복 로그인·공지·비번 오류 없음).
+  **영구 처리(2026-11-30)**: 크롬을 띄우기 직전 전용 프로필 Preferences에 사람이 '허용'을 누른 것과 같은 사이트 설정
+  (`content_settings.exceptions.loopback_network` / `local_network` / `local_network_access` — `https://ai.serp.co.kr:443,*` setting 1)
+  을 넣고, 풍선 무시 기록(3번이면 자동 차단)을 지운다. CDP 권한 없이도 크롬 완전 재시작 후 풍선 없이 로그인됨을 실제 확인
+  (`gyeongri login-test --restart --no-grant`). 크롬 정책(`LoopbackNetworkAllowedForUrls`·`LocalNetworkAllowedForUrls`·
+  `LocalNetworkAccessAllowedForUrls` = `https://ai.serp.co.kr`, `https://[*.]serp.co.kr`)은 레지스트리 Policies 키가 관리자 전용이라
+  선택: 관리자 PowerShell에서 `scripts\chrome_policy.ps1` 한 번 (HKLM, `chrome://policy`에서 확인). 그래도 덮개가 15초 안 걷히면
+  권한을 다시 주고 로그인 화면을 새로 열어 한 번 더 기다린다.
+- **로그인 판정·확인창**: 경리나라는 로그아웃·세션 만료 뒤 로그인 화면을 **메인 주소 그대로** 보여 주기도 해서, 주소가 main_url이어도
+  비밀번호 칸이 보이면 로그인 필요로 본다. 로그인 버튼 뒤: 중복 로그인('기존 접속 종료 후 로그인'류 버튼, JS confirm) → 누름
+  (같은 계정 다른 접속이 끊김 — WARNING 로그), 보안프로그램 '나중에', 공지 '닫기' → main_url 도달까지. 비밀번호 오류 문구
+  (alert·화면)면 재시도 없이 실패 + 문자 '[삼화AI] 경리나라 로그인 실패 — 비밀번호 확인 필요'(하루 1회).
+- **로그인 시험**: `scripts\desktop_run.bat gyeongri login-test [--restart] [--no-grant]` — 로그인 → 로그아웃(⏻ + 확인창) →
+  스스로 다시 로그인, 처리한 확인창·대화상자, 중복 로그인 여부 출력.
+- **SSH에서 화면 필요 명령**: `scripts\desktop_run.bat <agent.py 인자…>` — 로그온한 데스크톱 세션에 일회성 예약 작업(/IT)을 만들어
+  실행, 출력을 그대로 보여 주고 종료 코드로 끝난 뒤 작업을 지운다(`data/desktop_run/`에 인자·출력). 이미 데스크톱이면 그 자리에서.
 - **동작**(`gyeongri/web.py`, 예외 대신 `StepResult(ok, note, screenshot)`, 실패하면 `data/probe/web_fail_<단계>_<시각>.png`):
-  `open()` · `ensure_logged_in()`(주소가 main_url이면 로그인 상태, 비번 칸 보이면 로그인 화면; 보안프로그램 설치 안내는
+  `open()` · `ensure_logged_in()`(주소가 main_url이고 비번 칸이 없으면 로그인 상태, 비번 칸 보이면 로그인 화면; 보안프로그램 설치 안내는
   '설치하지 않고 계속/나중에/닫기'류 글자로 닫음) · `close_popups()`(새 창 팝업 + '오늘 하루 보지 않기/다시 보지 않음/닫기/X'
   글자·aria·close class, 최대 5개) · `goto_excel_upload()` · `goto_statement_list()` · `dump(name)` → `data/probe/web_<name>_<시각>.txt`
   (창 → 프레임 → 버튼·링크·입력칸·파일 input·표 머리·onclick 요소, 머리에 요약·키워드) + 전체 스크린샷 PNG.

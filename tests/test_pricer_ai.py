@@ -229,7 +229,7 @@ COLS = {"date": 1, "client": 2, "main_msg": 4, "spec_qty": 5, "difficulty": 6, "
 class FakeWriter:
     last = None
 
-    def __init__(self, cols, *a):
+    def __init__(self, cols, *a, **kw):
         self.writes = {}
         FakeWriter.last = self
 
@@ -349,7 +349,7 @@ def test_prompt_lists_all_raw_fields_and_chidae():
            "pre_note": "흑피", "post_size": "77.02", "post_note": "OK"}  # 옛 T·U 키는 무시
     msg = build_user_message(JobInput.from_raw(raw, "가사", REG, CUT), LineIndex.build([]), CUT)
     for lbl in ("D 주요 메시지: -0.5", "E 공차x갯수·조도", "F 난이도: 상", "H 연마량/치대: -0.3",
-                "S 호닝 전 매니저 노트: 흑피"):
+                "Q 물품 세부 정보: 흑피"):
         assert lbl in msg
     assert "호닝 후" not in msg and "77.02" not in msg  # T·U는 시트에서 삭제 → 프롬프트에 없음
     assert "치대 0.3mm" in msg and "연마량(치대) 표기다. 단가가 아니다" in msg

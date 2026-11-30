@@ -9,7 +9,48 @@ LOGIN = "https://ai.serp.co.kr/wserp_0002_01.act"
 # ---------------------------------------------------------------- 로그인 상태
 def test_login_state_main_url_ignores_query_and_case():
     assert gw.login_state(MAIN + "?x=1#top", MAIN, LOGIN, False) == "logged_in"
-    assert gw.login_state("https://AI.serp.co.kr/wserp_0001_01.act", MAIN, LOGIN, True) == "logged_in"
+    assert gw.login_state("https://AI.serp.co.kr/wserp_0001_01.act", MAIN, LOGIN, False) == "logged_in"
+
+
+def test_login_form_at_main_url_is_login():
+    """경리나라는 로그아웃·세션 만료 뒤 로그인 화면을 메인 주소 그대로 보여 줌 (2026-11-30) → 비번 칸이 보이면 로그인 필요."""
+    assert gw.login_state(MAIN, MAIN, LOGIN, True) == "login"
+
+
+def test_password_error_and_dup_login_texts():
+    assert gw.is_password_error("아이디 또는 비밀번호가 일치하지 않습니다.")
+    assert gw.is_password_error("비밀번호가 올바르지 않습니다 (3/5)")
+    assert not gw.is_password_error("아이디찾기 · 비밀번호 변경")
+    assert gw.dup_login_score("기존 접속 종료 후 로그인")
+    assert not gw.dup_login_score("다른 곳에서 로그인 중입니다. 기존 접속을 종료하고 로그인하시겠습니까? 아래 버튼을 누르세요")
+    assert gw.dialog_action("confirm", "로그아웃 하시겠습니까?") == "accept"
+
+
+def test_policy_plan_only_missing():
+    cur = {"LoopbackNetworkAllowedForUrls": ["https://ai.serp.co.kr"], "LocalNetworkAllowedForUrls":
+           ["https://ai.serp.co.kr", "https://[*.]serp.co.kr"]}
+    plan = gw.policy_plan(cur)
+    assert plan["LoopbackNetworkAllowedForUrls"] == ["https://[*.]serp.co.kr"]
+    assert "LocalNetworkAllowedForUrls" not in plan
+    assert plan["LocalNetworkAccessAllowedForUrls"] == list(gw.LOCAL_NETWORK_URLS)
+
+
+def test_profile_prefs_allow_local_network(tmp_path):
+    import json
+    prof = tmp_path / "p"
+    p = gw.prefs_path(prof)
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"profile": {"content_settings": {"exceptions": {
+        "permission_autoblocking_data": {gw.SERP_ORIGIN: {"setting": {"LoopbackNetwork": {"ignore_count": 2}}}},
+        "loopback_network": {gw.SERP_ORIGIN: {"setting": 1, "last_modified": "1"}}}}}}), encoding="utf-8")
+    assert not gw.profile_prefs_ok(prof)   # 비번 저장 제안 끄기 빠짐
+    assert gw.apply_profile_prefs(prof)
+    assert gw.profile_prefs_ok(prof)
+    ex = json.loads(p.read_text(encoding="utf-8"))["profile"]["content_settings"]["exceptions"]
+    assert ex["loopback_network"][gw.SERP_ORIGIN] == {"setting": 1, "last_modified": "1"}   # 사람 기록 그대로
+    assert ex["local_network"][gw.SERP_ORIGIN]["setting"] == 1
+    assert gw.SERP_ORIGIN not in ex["permission_autoblocking_data"]   # 무시 횟수(자동 차단 직전) 지움
+    assert not gw.apply_profile_prefs(prof)   # 다 있으면 안 씀
 
 
 def test_login_state_login_by_url_or_password_field():

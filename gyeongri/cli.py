@@ -1,6 +1,6 @@
 """agent.py gyeongri upload / find / color / manager / print / status — 에이전트와 무관한 단독 명령.
 
-데스크톱 세션(크롬이 보이는 곳)에서 실행. SSH라면 일회성 예약 작업(/IT)으로.
+데스크톱 세션(크롬이 보이는 곳)에서 실행. SSH라면 scripts/desktop_run.bat <인자…> (일회성 예약 작업 /IT로 넘겨 실행).
 """
 from __future__ import annotations
 
@@ -12,6 +12,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROBE_DIR = ROOT / "data" / "probe"
+
+
+def _no_screen(cmd: str = "") -> str:
+    import desktop_run
+    return "화면 없음(SSH·세션 0) — " + desktop_run.hint(cmd or "gyeongri …")
 
 
 def _db() -> sqlite3.Connection:
@@ -238,7 +243,7 @@ def cmd_print(nos: list[str]) -> int:
     import notifier
     from gyeongri.web import GyeongriWeb, headless_session
     if headless_session():
-        print("화면 없음(SSH·세션 0) — 데스크톱 세션에서 실행 (일회성 예약 작업 /IT)")
+        print(_no_screen())
         return 1
     cfg, con = _cfg(), _db()
     notifier.setup(cfg, con)
@@ -278,7 +283,7 @@ def cmd_print_pending(days: int = 31) -> int:
     from gyeongri import record
     from gyeongri.web import GyeongriWeb, StepResult, headless_session
     if headless_session():
-        print("화면 없음(SSH·세션 0) — 데스크톱 세션에서 실행 (일회성 예약 작업 /IT)")
+        print(_no_screen())
         return 1
     con = _db()
     cand = record.unprinted_numbers(con, (date.today() - timedelta(days=days)).isoformat())
@@ -394,3 +399,102 @@ def cmd_status() -> int:
     files, stmts = uploads_today(_db())
     print(f"오늘 업로드: 파일 {files}개 · 명세표 {stmts}장")
     return 0
+
+
+# ---------------------------------------------------------------- login-test
+_JS_DEEP_TEXT = r"""() => { const out = [];
+  const walk = n => { if (!n) return; if (n.nodeType === 3) out.push(n.textContent);
+    if (n.shadowRoot) walk(n.shadowRoot); for (const c of n.childNodes || []) walk(c); };
+  walk(document.body); return out.join(' ').replace(/\s+/g, ' '); }"""
+
+
+def policy_status(web) -> str:
+    """chrome://policy 에서 로컬 네트워크 허용 정책이 크롬에 적용됐는지 (이름별 '적용'/'모름'/'없음')."""
+    from gyeongri.web import LOCAL_NETWORK_POLICIES
+    page = web.context.new_page()
+    try:
+        page.goto("chrome://policy", timeout=15000)
+        try:   # '정책 새로고침' — 레지스트리 바꾼 직후 반영
+            page.evaluate("() => chrome.send && chrome.send('reloadPolicies')")
+        except Exception:  # noqa: BLE001
+            pass
+        page.wait_for_timeout(1500)
+        page.reload()
+        page.wait_for_timeout(1500)
+        text = page.evaluate(_JS_DEEP_TEXT)
+    finally:
+        page.close()
+    out = []
+    for n in LOCAL_NETWORK_POLICIES:
+        i = text.find(n)
+        if i < 0:
+            out.append(f"{n}: 없음")
+            continue
+        seg = text[i:i + 300]
+        bad = any(k in seg for k in ("Unknown policy", "알 수 없는 정책", "Ignored", "무시됨", "Error", "오류"))
+        out.append(f"{n}: {'모름/무시(이 크롬 버전에 없는 이름)' if bad else '적용'}")
+    return " | ".join(out)
+
+
+def cmd_login_test(restart: bool = False, logout: bool = True, grant: bool = True) -> int:
+    """경리나라 로그인 실제 시험 (데스크톱 세션): 정책 확인 → (restart면 전용 크롬 완전 종료 후 다시 띄움) → 로그인 →
+    (logout이면 로그아웃 후 스스로 다시 로그인). 로그인 뒤 확인창(중복 로그인 등) 처리 내역·JS 대화상자 출력.
+    grant=False: CDP 임시 로컬 네트워크 권한을 주지 않음 → 프로필 사이트 허용만으로 풍선 없이 되는지 확인."""
+    import time
+
+    from gyeongri.web import GyeongriWeb, ensure_chrome_policy, headless_session, read_chrome_policies
+    if headless_session():
+        print(_no_screen("gyeongri login-test"))
+        return 1
+    from gyeongri.web import SERP_ORIGIN, prefs_path
+    added = ensure_chrome_policy()
+    pol = read_chrome_policies()
+    print("크롬 정책:", ("추가 " + ", ".join(added)) if added else
+          ("있음 " + str({k: v for k, v in pol.items() if v})) if any(pol.values()) else
+          "없음 (레지스트리 쓰기에 관리자 권한 필요 — scripts/chrome_policy.ps1, 선택)")
+    web = GyeongriWeb()
+    ok_all = True
+    try:
+        if restart and web._port_open():
+            closed = web._close_running_chrome()
+            print(f"전용 크롬 완전 종료: {'성공' if closed else '실패'}")
+            web.detach()
+            web = GyeongriWeb()
+        if not grant:
+            web._grant_local_network = lambda: ["(시험: CDP 권한 안 줌)"]
+            print("CDP 임시 권한: 안 줌 (프로필 허용만)")
+        t0 = time.monotonic()
+        res = web.open()
+        print(f"열기: {res.note}")
+        if not res.ok:
+            return 1
+        if any(pol.values()):
+            print("정책 적용(chrome://policy):", policy_status(web))
+        try:
+            ex = json.loads(prefs_path(web.profile_dir()).read_text(encoding="utf-8"))["profile"]["content_settings"][
+                "exceptions"]
+            print("프로필 사이트 허용(로컬 네트워크):", {k: ex[k][SERP_ORIGIN].get("setting") for k in ex
+                                               if isinstance(ex[k], dict) and SERP_ORIGIN in ex[k]
+                                               and "network" in k})
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"프로필 사이트 허용 읽기 실패: {e}")
+        steps = [("로그인", web.ensure_logged_in)]
+        if logout:
+            steps += [("로그아웃", web.logout), ("다시 로그인", web.ensure_logged_in)]
+        for name, fn in steps:
+            n_dialogs = len(web.dialogs)
+            t = time.monotonic()
+            r = fn()
+            ok_all &= r.ok
+            print(f"{name}: {'성공' if r.ok else '실패'} — {r.note} ({time.monotonic() - t:.1f}초)"
+                  + (f" 스크린샷 {r.screenshot}" if r.screenshot else ""))
+            for d in web.dialogs[n_dialogs:]:
+                print(f"   대화상자 [{d['type']}] {d['message'][:120]} → {d['action']}")
+            if not r.ok:
+                break
+        dup = [h for h in (web.dialogs or []) if "로그인" in h["message"] and "중복" in h["message"]]
+        print(f"중복 로그인 확인창: {'있었음 — 같은 계정의 다른 접속이 끊겼을 수 있음 (전용 계정 필요)' if dup else '없음'}")
+        print(f"전체 {time.monotonic() - t0:.1f}초")
+    finally:
+        web.detach()
+    return 0 if ok_all else 1

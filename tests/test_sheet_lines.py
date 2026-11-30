@@ -174,7 +174,7 @@ def test_ai_issue_close_learns_block_rows(monkeypatch):
     con.execute("INSERT INTO issue_file_blocks(block_id, file_name, sheet) VALUES('B1', 'f.xls', 'imgagong')")
 
     class W:
-        def __init__(self, *a):
+        def __init__(self, *a, **kw):
             pass
 
         def add(self, *a, **k):

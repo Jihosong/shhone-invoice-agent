@@ -131,7 +131,7 @@ class Quote:
     hint: str = ""   # 미결일 때 B단계 참고 사례 맨 위에 둘 한 줄 (예: 수량 차이 큰 직전 동일품)
     max_conf: str | None = None   # B단계 결과 confidence 상한 (24개월 초과 동일품 → mid)
     cost_usd: float = 0.0   # B단계 API 비용
-    directive: str = ""   # 운영자 지시문 (D·S) — 미결이면 B단계 프롬프트 맨 위에 최우선으로
+    directive: str = ""   # 운영자 지시문 (D·Q) — 미결이면 B단계 프롬프트 맨 위에 최우선으로
     tag: str = ""         # 산출근거 본문 맨 앞: '[지시]' / 계산 못 한 지시 '[지시: cm²당 20원 — 기장 없음]'
 
     def label(self) -> str:
@@ -352,8 +352,8 @@ def raise_rate(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_ids=(
     return client_trend(lines).raise_rate()
 
 
-# ---------------------------------------------------------------- 운영자 지시 (D·S)
-DIRECTIVE_FIELDS = (("main_msg", "D"), ("pre_note", "S"))   # D 주요 메시지, S 물품 세부 정보
+# ---------------------------------------------------------------- 운영자 지시 (D·Q)
+DIRECTIVE_FIELDS = (("main_msg", "D"), ("pre_note", "Q"))   # D 주요 메시지, Q 물품 세부 정보 (2026-11-30 S→Q)
 _AREA = r"(?:센[티치]\s*스퀘어|평방\s*센[티치]|제곱\s*센[티치]|cm\s*(?:²|2|\^2)|㎠)"
 # 지시 어휘 — 하나라도 있으면 '지시 있음' (사전단가·동일품 지름길을 건너뜀)
 DIRECTIVE_RE = re.compile(
@@ -373,7 +373,7 @@ _WON_TO_RE = re.compile(_WON + r"\s*으로")
 
 
 def directive_text(raw: dict) -> str:
-    """D·S 중 지시 어휘가 있는 칸 → 'D: … / S: …' (지시 없으면 '')."""
+    """D·Q 중 지시 어휘가 있는 칸 → 'D: … / Q: …' (지시 없으면 '')."""
     return " / ".join(f"{lab}: {norm(raw.get(f, ''))}" for f, lab in DIRECTIVE_FIELDS
                       if DIRECTIVE_RE.search(norm(raw.get(f, ""))))
 
@@ -594,7 +594,7 @@ def _per_item_tokens(text: str, n: int, ok) -> list[str] | None:
 
 def split_items(inp: JobInput) -> list[JobInput]:
     """다품목 행 → 품목 구간마다 JobInput (구간 글에 공통 머리 상속, 다른 칸 원문은 그대로).
-    사전단가·운영자 지시(D·S)는 줄 전체에 하나면 모든 품목에, '/'로 품목 수만큼 있으면 품목마다 제 몫
+    사전단가·운영자 지시(D·Q)는 줄 전체에 하나면 모든 품목에, '/'로 품목 수만큼 있으면 품목마다 제 몫
     (D '6/5.5/5', D '개당 5000원 / 개당 6000원'). 수량은 item_qtys (D에서 나눈 행의 E 수량 보충). 품목이 하나면 [inp]."""
     field_ = _item_src_field(inp.raw)
     texts = item_texts(inp.raw.get(field_, ""))

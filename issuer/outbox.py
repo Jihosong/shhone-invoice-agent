@@ -159,7 +159,7 @@ class Issuer:
     def process_sheet(self, key: str, scfg: dict, snap: dict) -> None:
         cols = scfg["columns"]
         label = snap.get("label", key)
-        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label)
+        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg)
         filed = self.filed(key)
         counts = Counter()
         for block_id, rows in group_blocks(snap["rows"]):
@@ -473,7 +473,7 @@ class Issuer:
             scfg = self.cfg["sheets"][key]
             if "basis" not in scfg["columns"]:
                 continue
-            writer = SheetWriter(scfg["columns"], scfg["data_start_row"], scfg["hash_columns"])
+            writer = SheetWriter(scfg["columns"], scfg["data_start_row"], scfg["hash_columns"], check=scfg)
             for c in cs:
                 for r in c.rows:
                     tag = (r.get("block_tag") or "") + f" [→ {name}]"

@@ -153,9 +153,9 @@ TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료"}
 # 어느 칸이 바뀌었는지 알려고 행마다 이 칸들의 마지막 값을 rows.watch_vals(JSON)에 둔다.
 WATCH_SPEC = ("main_msg", "spec_qty", "difficulty")   # D·E·F: 사양
 WATCH_STOCK = "stock_removal"                         # H: 연마량/치대
-WATCH_NOTES = {"pre_note": "호닝 전 노트"}  # S (옛 T·U 호닝 후 칸은 시트에서 삭제)
+WATCH_NOTES = {"pre_note": "세부정보"}  # Q 물품 세부 정보 (2026-11-30 S→Q) — 단가 무관, 표시만
 WATCH_FIELDS = (*WATCH_SPEC, WATCH_STOCK, *WATCH_NOTES)
-PRICE_FIELDS = (*WATCH_SPEC, WATCH_STOCK)            # 단가에 영향 주는 칸 (D·E·F·H) — S는 표시만
+PRICE_FIELDS = (*WATCH_SPEC, WATCH_STOCK)            # 단가에 영향 주는 칸 (D·E·F·H) — Q는 표시만
 # 사람 단가를 유지한 채 재확인을 요청한 표시 (산출근거 맨 앞, 묶음 표시 뒤). 사람이 '확인'/비우면 pricer가
 # 견적완료(사람확인), 단가를 고치면 견적완료(사람수정) — 가견적 표시 '[가견적-…]'과 같은 대접
 RECHECK_RE = re.compile(r"^\[([^\[\]]*) — 단가 재확인\](?: 사람 단가 [\d,/]+ 유지)?(?: \| |\s*$)")
@@ -330,6 +330,27 @@ def now_iso() -> str:
 
 def fingerprint(values: list[str]) -> str:
     return hashlib.sha1("|".join(values).encode("utf-8")).hexdigest()
+
+
+def header_problems(values: list[list[str]], scfg: dict) -> list[str]:
+    """열 밀림 안전장치: 시트 설정 header_check {열 이름: 기대 머리글}을 헤더 행(header_rows의 마지막 행)과 비교
+    (공백 무시, 포함 비교). 다른 칸 → ['T열(status) 기대 '상태' 실제 '총 작업 시간'', …]. 설정이 없으면 []."""
+    expect = scfg.get("header_check") or {}
+    if not expect:
+        return []
+    hrow = int(scfg.get("header_rows") or 1)
+    header = values[hrow - 1] if len(values) >= hrow else []
+    out = []
+    for name, want in expect.items():
+        col = (scfg.get("columns") or {}).get(name)
+        if not col:
+            out.append(f"{name} 열 설정 없음")
+            continue
+        got = header[col - 1] if col - 1 < len(header) else ""
+        if re.sub(r"\s+", "", str(want)) not in re.sub(r"\s+", "", got or ""):
+            letter = re.sub(r"\d", "", rowcol_to_a1(1, col))
+            out.append(f"{letter}열({name}) 기대 {want!r} 실제 {(got or '').strip()!r}")
+    return out
 
 
 CURRENT_TAB = "당월"  # 이 이름의 탭이 있으면 위치·달과 무관하게 그것을 감시
@@ -784,8 +805,10 @@ class SheetWriter:
       watcher의 중간 상태('확정')는 pricer의 최종 상태(견적완료(사람확인) 등)에 덮여 시트에 안 써짐.
     """
 
-    def __init__(self, cols: dict, data_start_row: int, hash_columns: list[str], label: str = ""):
+    def __init__(self, cols: dict, data_start_row: int, hash_columns: list[str], label: str = "",
+                 check: dict | None = None):
         self.cols = cols
+        self.check = check   # 시트 설정 (header_check·header_rows) — 주면 쓰기 직전 머리글이 다르면 아무것도 안 씀
         self.data_start_row = data_start_row
         self.hash_columns = hash_columns
         self.label = label
@@ -855,7 +878,13 @@ class SheetWriter:
         if not self.items or dry_run:
             return 0
         self.unwritten_ids = set(self.new_ids)   # 다시 읽기·쓰기가 실패하면 전부 못 쓴 것
-        updates, _ = self.resolve(ws.get_all_values())
+        fresh = ws.get_all_values()
+        bad = header_problems(fresh, self.check) if self.check else []
+        if bad:   # 열 밀림 — 엉뚱한 칸에 쓰지 않음 (watcher가 바퀴마다 ERROR·문자)
+            logger.error("sheet={} 쓰기 {}건 안 함 — 열 머리글이 설정과 다름: {}", self.label or getattr(ws, "title", ""),
+                         len(self.items), "; ".join(bad))
+            return 0
+        updates, _ = self.resolve(fresh)
         self.last_updates = updates   # 실제 쓴 셀 [{range, values}] — 보고용 (gyeongri 업로드 기록)
         if updates:
             # 잠금·트랜잭션 없음: 실패하면 예외만 위로 (호출한 쪽이 이 묶음을 버리고 다음 바퀴에 다시 판단·쓰기)
@@ -1090,6 +1119,18 @@ class Watcher:
         if quote:
             label = f"{label}/{ws.title.strip()}"
         values = ws.get_all_values()
+        bad = header_problems(values, scfg)
+        if bad:
+            # 열이 밀림(시트 열을 옮겼는데 sheets.yaml을 안 고침) → 이 탭은 읽기·쓰기 전부 중단. 지난 바퀴 스냅샷도 버림
+            # (pricer·issuer가 옛 열 번호로 쓰지 않게)
+            self.snapshots.pop(snap_key, None)
+            msg = f"'{ws.title}' 탭 머리글이 설정과 다름 → 이 탭 처리 중단 (sheets.yaml 열 번호 확인): " + "; ".join(bad)
+            self._log_on_change((snap_key, "header"), "ERROR", "sheet={} {}", label, msg)
+            self.notify((snap_key, "header"), f"[{label}] 열 머리글 불일치 '{ws.title}' 탭 처리 중단: " + "; ".join(bad[:3]),
+                        error=True)
+            return set()
+        self._log_on_change((snap_key, "header"), None)
+        self.notify((snap_key, "header"), None)
         # 재시작 첫 바퀴(보호 모드): 지문이 DB와 같은 행은 상태·쓰기 없음 (RESTART_GUARD 설명)
         first = snap_key not in self.__dict__.setdefault("_first_done", set())
         gid = None if getattr(ws, "id", None) is None else str(ws.id)  # 탭 정체성 (이름이 같아도 다른 탭 구분)
@@ -1102,7 +1143,7 @@ class Watcher:
         item_cols = scfg.get("item_columns") or []
         # 견적완료 이후 변경 규칙은 임가공(job)만 — 파이프는 예전처럼 지문이 바뀌면 재견적
         watch_fields = [f for f in WATCH_FIELDS if f in cols] if scfg.get("kind") == "job" else []
-        # 칸별 지난 값(rows.watch_vals) — 임가공은 D·E·F·H·S, 호닝파이프는 품목 칸 (발행 후 변경 설명용)
+        # 칸별 지난 값(rows.watch_vals) — 임가공은 D·E·F·H·Q, 호닝파이프는 품목 칸 (발행 후 변경 설명용)
         diff_fields = watch_fields or [c for c in item_hash_cols if c in cols]
         price_fields = [f for f in PRICE_FIELDS if f in watch_fields] if watch_fields else diff_fields
         trig_name = scfg.get("issue_trigger") or "work_end"  # 발행 트리거 칸 (임가공 work_start, 파이프 work_end)
@@ -1129,7 +1170,7 @@ class Watcher:
             filed_map[bid] = (fn, rm, iss)
             human_map[bid] = (hf, ha)  # 사람처리-명세표중복확인 표시한 때 / 사람이 확인(상태 칸 비움)한 때
 
-        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label)
+        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg)
         writer.quote = quote
         stamp = f"{now.month}/{now.day} {now:%H:%M}"  # 변경 표시 '[변경 11/27 14:05: …]'
         known = known_states(self.common["status_values"])
@@ -1199,7 +1240,7 @@ class Watcher:
                         self.con.execute("UPDATE rows SET author=? WHERE row_id=?", (human, e["row_id"]))
             block_last = max(e["last_change"] for e in entries)
             filed = filed_map.get(blk["id"])  # (파일명, removed_at, issued_at) | None
-            # 견적완료 이후 변경 (임가공): 견적완료·명세표발행대기·발행완료 행의 D·E·F·H·S 변경은 산출근거 끝에 '[변경 …]'.
+            # 견적완료 이후 변경 (임가공): 견적완료·명세표발행대기·발행완료 행의 D·E·F·H·Q 변경은 산출근거 끝에 '[변경 …]'.
             # 그 행의 변경은 그 행으로 끝 — 묶음 재견적 안 함. 파일에 아직 안 담긴 명세표발행대기(담기 유예 중)는
             # 명세표발행대기 전 상태(rows.pre_pending)로 보고 견적완료 이후 변경 규칙(큰 변경 재견적 등)을 그대로 적용
             for e in entries:
@@ -1810,7 +1851,7 @@ class Watcher:
             bool(rules.get("post_quote_recheck")) and self.human_priced(status, basis))
 
     def post_quote_change(self, e: dict, cols: dict, price: str, rules: dict, stamp: str) -> dict | None:
-        """견적완료 이후 행(post_quote_final)의 D·E·F·H·S 변경 → 산출근거 끝에 '[변경 11/27 14:05: H -0.3 추가]'.
+        """견적완료 이후 행(post_quote_final)의 D·E·F·H·Q 변경 → 산출근거 끝에 '[변경 11/27 14:05: H -0.3 추가]'.
         None = 해당 없음 (변경 없음, 또는 지문 변경이 이 칸들이 아님 — 거래처 칸 등 → 예전 규칙).
         dict: changes(바뀐 칸 설명), recheck(견적확인필요로), reasons(재확인 사유), body(산출근거 본문 → 새 본문).
         post_quote_recheck(기본 켜짐)이면 '큰 변경' = D·E·F 변경, 또는 H 변경이 |치대|÷구경 ≥ ratio 또는 ≥ mm
@@ -1819,7 +1860,7 @@ class Watcher:
           (AI 프롬프트에 '연마량 -0.5 추가됨, 치대 반영', high면 새 단가로 견적완료, 아니면 견적확인필요)
         - 사람 단가 행 → '[사양 변경 — 단가 재확인] 사람 단가 N 유지' / '[연마량 -0.5 추가(구경 대비 0.8%) — 단가 재확인]'
           + 견적확인필요. 예전 DB(watch_vals 없음)라 어느 칸인지 모름 → '[내용 변경 — 단가 재확인]'
-        S 변경, 기준 미만 H 변경, 파일에 담긴 명세표발행대기·발행완료 행은 표시만 (발행후수정-확인은 post_edit_step).
+        Q 변경, 기준 미만 H 변경, 파일에 담긴 명세표발행대기·발행완료 행은 표시만 (발행후수정-확인은 post_edit_step).
         파일에 아직 안 담긴 명세표발행대기(담기 유예 중)는 e['pq_status'](명세표발행대기 전 상태)로 판정."""
         diff = e["watch_diff"]
         basis = e["row"][cols["basis"] - 1] if "basis" in cols else ""
@@ -1889,7 +1930,7 @@ class Watcher:
           마감됐으면 명세표발행완료(AI), 아니면 명세표발행대기)로 돌아가고 변경 설명을 지움.
         - 파일에 담긴 명세표발행대기·명세표발행완료(AI)·발행후수정-확인 행의 단가 칸(D·E·F·H, 파이프는 품목 칸)·거래처 칸이
           바뀌었거나, 파일에 담긴 묶음에 줄이 새로 붙음 → 재견적 없이 발행후수정-확인 + 변경 설명(rows.post_edit_note)
-          누적. S 등 단가와 무관한 칸은 여기서 보지 않음 (산출근거 끝 '[변경 …]' 표시만)."""
+          누적. Q 등 단가와 무관한 칸은 여기서 보지 않음 (산출근거 끝 '[변경 …]' 표시만)."""
         rid = e["row_id"]
         if e["db_status"] == ST_POST_EDIT and status == "":
             back = e["pre_edit"] or (ST_ISSUED if filed and filed[2] else ST_PENDING)

@@ -210,7 +210,7 @@ def test_job_block_goes_pending(tmp_path):
     writes = []
 
     class W:
-        def __init__(self, *a):
+        def __init__(self, *a, **kw):
             pass
 
         def add(self, rownum, name, value, *a, **k):

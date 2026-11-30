@@ -258,7 +258,7 @@ def _tag_basis(issuer, snapshots: dict, cands, tag: str) -> None:
         scfg = issuer.cfg["sheets"][key]
         if "basis" not in scfg["columns"] or key not in snapshots:
             continue
-        writer = SheetWriter(scfg["columns"], scfg["data_start_row"], scfg["hash_columns"])
+        writer = SheetWriter(scfg["columns"], scfg["data_start_row"], scfg["hash_columns"], check=scfg)
         for c in cs:
             for r in c.rows:
                 cur = issuer._cell(scfg, r, "basis")

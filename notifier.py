@@ -905,6 +905,34 @@ def alert(msg: str, cfg: dict | None = None) -> None:
         logger.warning("오류 문자 실패: {}", e)
 
 
+_daily_sent: dict[str, str] = {}
+
+
+def daily_alert(text: str, cfg: dict | None = None) -> bool:
+    """오류성 문자 text(접두 포함 완성 문구)를 하루 1회만 즉시 (sms_log에 오늘 같은 본문이 있으면 안 보냄). 보냈으면 True."""
+    sent.append(text)
+    today = date.today().isoformat()
+    if _daily_sent.get(text) == today:   # 이 프로세스에서 오늘 이미 (sms_log 저장 전이어도)
+        return False
+    try:
+        inst = _inst or _standalone(cfg)
+        if inst.con is not None:
+            ensure_tables(inst.con)
+            if inst.con.execute("SELECT 1 FROM sms_log WHERE at LIKE ? AND body=? AND ok=1",
+                                (date.today().isoformat() + "%", text)).fetchone():
+                logger.info("오늘 이미 보낸 문자 — 생략: {}", text)
+                return False
+        _daily_sent[text] = today
+        inst.error(text, plain=True)
+        if inst is not _inst:
+            inst.close(wait=15)
+        inst.save()
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("문자 실패: {}", e)
+        return False
+
+
 def row_label(row: list[str], cols: dict) -> tuple[str, str]:
     """시트 행 → ('선기산업', 'Ø160') (거래처 칸, 사양의 Ø 구경 또는 파이프 규격)."""
     def cell(name):

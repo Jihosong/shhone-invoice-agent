@@ -307,7 +307,7 @@ class Pricer:
         w = snap.get("writer")
         if w is not None:
             return w, True, len(w)
-        w = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label)
+        w = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg)
         w.quote = bool(snap.get("quote"))
         return w, False, 0
 
