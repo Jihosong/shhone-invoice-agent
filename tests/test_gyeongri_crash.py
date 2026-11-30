@@ -37,20 +37,34 @@ class FakePage:
 
 
 class FakeContext:
-    def __init__(self, pages):
-        self.queue = list(pages)
+    """new_page 는 queue 에서 차례로 (없으면 about:blank). pages = 열린 탭 (existing + 만든 것 + 지금 작업 탭)."""
+    web = None   # fixture 가 묶음 — 테스트가 web.page 로 넣은 탭도 열린 탭으로 침
+
+    def __init__(self, queue=(), existing=()):
+        self.queue = list(queue)
+        self.existing = list(existing)
         self.made = []
 
     def new_page(self):
-        p = self.queue.pop(0) if self.queue else FakePage()
+        p = self.queue.pop(0) if self.queue else FakePage(url="about:blank")
         self.made.append(p)
         return p
+
+    @property
+    def pages(self):
+        cur = [self.web.page] if self.web is not None and self.web.page is not None else []
+        out = []
+        for p in self.existing + cur + self.made:
+            if not p.closed and p not in out:
+                out.append(p)
+        return out
 
 
 @pytest.fixture
 def web():
     w = gw.GyeongriWeb(cfg={"main_url": "https://x/main", "login_url": "https://x/login", "menu": {}})
     w.context = FakeContext([])
+    FakeContext.web = w
     w._maximize = lambda page=None: None
     w._settle = lambda page=None, ms=0: None
     w.logins = []

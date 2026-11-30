@@ -822,6 +822,7 @@ _JS_PRINT_HOOK = r"""
 
 
 class GyeongriWeb:
+    _fresh_pending = False   # fresh_tab 뒤 아직 팝업 정리 안 함
     _in_guard = False   # __init__ 없이 만든 객체(테스트)도 guard·begin_step 이 돌게
     page = context = None
 
@@ -904,7 +905,10 @@ class GyeongriWeb:
         raise TimeoutError(f"크롬 디버깅 포트 {self.cfg['cdp_port']} 응답 없음")
 
     def open(self) -> StepResult:
-        """크롬에 붙는다. 이 객체가 이미 붙어 있으면 그대로, 포트가 열려 있으면(이미 띄운 크롬) 재사용, 아니면 띄움."""
+        """작업 시작: 크롬에 붙는다(포트가 열려 있으면 이미 띄운 크롬 재사용, 아니면 띄움) → 경리나라 탭을 전부 닫고(크래시 탭
+        포함) 새 탭 하나에서 login_url 을 연다(fresh_tab). 로그인은 다음 ensure_logged_in — 세션 쿠키는 탭을 닫아도 남으므로
+        로그인이 살아 있으면 재로그인 없이 지나간다. 작업이 끝나면 detach() 가 그 탭을 닫는다(크롬은 둠).
+        이 객체가 이미 붙어 있으면(같은 작업 안) 그대로."""
         if self.context is not None and self.browser is not None and self.browser.is_connected():
             return StepResult(True, "이미 열림(재사용)")
         try:   # 크롬 실행 때마다 확인 (빠졌으면 다시 넣음)
@@ -937,19 +941,99 @@ class GyeongriWeb:
         self.context.on("page", self._watch_page)
         for p in self.context.pages:
             self._watch_page(p)
-        pages = [p for p in self.context.pages if not p.url.startswith(("devtools://", "chrome-extension://"))]
-        host = urlsplit(self.cfg["main_url"]).netloc
-        mains = [p for p in pages if login_state(p.url, self.cfg["main_url"], self.cfg["login_url"], False) != "unknown"
-                 or (urlsplit(p.url).netloc == host and urlsplit(p.url).path.rstrip("/").endswith("wserp_0001_01.act"))]
-        self.page = (mains or pages or [None])[0] or self.context.new_page()
-        why = self.crash_reason()
-        if why:   # 지난번에 죽은 탭이 남아 있음 → 닫고 새 탭 (로그인은 다음 단계 ensure_logged_in)
-            record_crash("open", why)
-            self._new_tab()
-        self._maximize()
+        try:
+            closed = self.fresh_tab()
+        except Exception as e:  # noqa: BLE001
+            return StepResult(False, f"새 탭 열기 실패: {type(e).__name__}: {str(e)[:100]}", data={"step": "open"})
         return StepResult(True, ("기존 크롬 재사용" if reused else "크롬 새로 띄움")
                           + (" (프로필 설정 넣으려고 재시작)" if restarted else "")
+                          + (f" · 이전 경리나라 탭 {closed}개 닫고 새 탭" if closed else " · 새 탭")
                           + ("" if granted else " (로컬 네트워크 권한 부여 실패)"))
+
+    # ------------------------------------------------------------------ 작업 탭 (작업마다 새 탭, 끝나면 닫기)
+    def is_gyeongri_url(self, url: str) -> bool:
+        """경리나라(serp.co.kr) 탭이거나 크롬 오류 화면 — 작업 시작·끝에 닫을 탭."""
+        url = url or ""
+        if url.startswith("chrome-error://"):
+            return True
+        host = (urlsplit(url).hostname or "").lower()
+        if not host:
+            return False
+        mine = {(urlsplit(self.cfg[k]).hostname or "").lower() for k in ("main_url", "login_url")} - {""}
+        bases = {h.split(".", 1)[1] for h in mine if h.count(".") >= 2}
+        return host in mine or any(host == b or host.endswith("." + b) for b in bases)
+
+    def _page_targets(self) -> list[dict]:
+        """크롬의 탭(CDP page 대상) 전부 — playwright context.pages 에 안 잡히는 탭(오래 둬 잠든·버려진·죽은 탭)까지.
+        2026-11-30 확인: 아침부터 둔 경리나라 탭이 /json/list 엔 있는데 playwright 엔 안 보였음. 못 읽으면 []."""
+        try:
+            infos = self.browser.new_browser_cdp_session().send("Target.getTargets")["targetInfos"]
+        except Exception:  # noqa: BLE001
+            return []
+        return [t for t in infos if t.get("type") == "page"]
+
+    def _close_tabs(self, pages) -> int:
+        """playwright 탭들 + playwright 에 안 보이는 경리나라 탭(CDP Target.closeTarget)을 닫는다 → 닫은 수.
+        크롬 창에 탭이 하나도 안 남으면 크롬이 꺼지므로, 남는 탭이 없으면 빈 탭(about:blank)을 먼저 연다."""
+        pages = [p for p in pages if not p.is_closed()]
+        targets = self._page_targets()
+        keep_pw = [p for p in self.context.pages if p not in pages and not p.is_closed()]
+        keep_cdp = sum(1 for t in targets if not self.is_gyeongri_url(t.get("url", "")))
+        closing_plain = sum(1 for p in pages if not self.is_gyeongri_url(p.url))   # 닫을 탭 중 경리나라 주소 아닌 것
+        if not keep_pw and keep_cdp <= closing_plain and (pages or any(self.is_gyeongri_url(t.get("url", ""))
+                                                                       for t in targets)):
+            self.context.new_page()   # about:blank — 크롬 유지
+        n = 0
+        for p in pages:
+            try:
+                p.close()
+                n += 1
+            except Exception as e:  # noqa: BLE001
+                logger.warning("탭 닫기 실패 {}: {}", getattr(p, "url", ""), e)
+        if targets:   # playwright 에 안 잡힌 경리나라 탭
+            try:
+                cdp = self.browser.new_browser_cdp_session()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("CDP 세션 실패 — 안 보이는 탭 못 닫음: {}", e)
+                return n
+            for t in self._page_targets():
+                if not self.is_gyeongri_url(t.get("url", "")):
+                    continue
+                try:
+                    if cdp.send("Target.closeTarget", {"targetId": t["targetId"]}).get("success", True):
+                        logger.info("playwright 에 안 보이던 경리나라 탭 닫음: {}", t.get("url", "")[:80])
+                        n += 1
+                except Exception as e:  # noqa: BLE001 — 막 닫힌 탭 등
+                    logger.debug("탭 닫기(CDP) 건너뜀 {}: {}", t.get("url", "")[:60], e)
+        return n
+
+    def fresh_tab(self) -> int:
+        """새 탭 → 경리나라 탭 전부 닫기(크래시·세션 끊긴 화면·권한 풍선 남은 탭 포함) → 새 탭에서 login_url.
+        → 닫은 탭 수. (새 탭을 먼저 열어 크롬 창이 비지 않게)"""
+        old = [p for p in self.context.pages if self.is_gyeongri_url(p.url) or p is self.page
+               or getattr(p, "_gy_crashed", False)]
+        page = self.context.new_page()
+        self._watch_page(page)
+        closed = self._close_tabs([p for p in old if p is not page])
+        self.page = page
+        self._fresh_pending = True   # 로그인 뒤 팝업 정리 한 번
+        self._maximize()
+        page.goto(self.cfg["login_url"], timeout=30000)
+        self._settle()
+        if closed:
+            logger.info("경리나라 탭 {}개 닫고 새 탭에서 시작", closed)
+        return closed
+
+    def close_task_tabs(self) -> int:
+        """작업 끝: 경리나라 탭(작업 탭·뷰어 등)을 닫는다 — 작업 사이엔 경리나라 탭을 열어 두지 않음(세션 유지 핑 없음)."""
+        if self.context is None:
+            return 0
+        try:
+            pages = [p for p in self.context.pages if p is self.page or self.is_gyeongri_url(p.url)]
+            return self._close_tabs(pages)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("작업 탭 닫기 실패: {}", e)
+            return 0
 
     def _close_running_chrome(self) -> bool:
         """이미 떠 있는 전용 크롬을 CDP로 닫는다(프로필 설정 적용용). 닫혔으면 True."""
@@ -1009,8 +1093,10 @@ class GyeongriWeb:
         logger.info("로컬 네트워크 권한 {}: {}", origin, ok or "없음")
         return ok
 
-    def detach(self) -> None:
-        """playwright 연결만 끊는다 — 크롬 창은 그대로."""
+    def detach(self, keep_tab: bool = False) -> None:
+        """작업 끝: 경리나라 탭을 닫고(keep_tab=False) playwright 연결을 끊는다 — 크롬 자체는 그대로."""
+        if not keep_tab:
+            self.close_task_tabs()
         if self._pw_api is not None:
             try:
                 self._pw_api.stop()
@@ -1072,28 +1158,14 @@ class GyeongriWeb:
             return ("크롬 오류 화면: " + " ".join(txt.split())[:80]) if is_crash_text(txt) else ""
         return f"page.evaluate 실패: {type(err).__name__}: {str(err)[:80]}"
 
-    def _new_tab(self):
-        """죽은 작업 탭을 닫고 새 탭을 작업 창으로."""
-        old = self.page
-        try:
-            if old is not None and not old.is_closed():
-                old.close()
-        except Exception as e:  # noqa: BLE001
-            logger.warning("죽은 탭 닫기 실패: {}", e)
-        self.page = self.context.new_page()
-        self._watch_page(self.page)
-        return self.page
-
     def recover_crash(self, step: str, reason: str) -> StepResult:
-        """크래시 복구: 횟수 기록 → 탭 닫고 새 탭 → login_url → 로그인 확인(필요하면 재로그인). 시간 상한은 로그인처럼 멈춤."""
+        """크래시 복구 = 작업 시작과 같은 절차: 횟수 기록 → 경리나라 탭 전부 닫고 새 탭 → login_url → 로그인 확인(필요하면
+        재로그인). 시간 상한은 로그인처럼 멈춤."""
         record_crash(step, reason)
         _progress("크롬 탭 크래시 복구")
         with self._login_clock():
             try:
-                self._new_tab()
-                self._maximize()
-                self.page.goto(self.cfg["login_url"], timeout=30000)
-                self._settle()
+                self.fresh_tab()
             except Exception as e:  # noqa: BLE001
                 return StepResult(False, f"새 탭 열기 실패: {type(e).__name__}: {str(e)[:80]}", data={"step": step})
             res = self.ensure_logged_in()
@@ -1472,7 +1544,20 @@ class GyeongriWeb:
 
     def ensure_logged_in(self, timeout_s: int = LOGIN_WAIT_SEC, retry_gap: float = LOGIN_RETRY_GAP) -> StepResult:
         """로그인 확인·로그인. 폼 대기 최대 LOGIN_FORM_SEC, 제출 뒤 main_url 대기 최대 timeout_s,
-        실패하면 retry_gap초 뒤 한 번 더(총 2회) — 비밀번호 오류·계정 비어 있음은 재시도 안 함(잠김 방지)."""
+        실패하면 retry_gap초 뒤 한 번 더(총 2회) — 비밀번호 오류·계정 비어 있음은 재시도 안 함(잠김 방지).
+        새 작업 탭(fresh_tab)이면 로그인 뒤 한 번 공지·팝업 정리(close_popups — 실패해도 작업은 계속)."""
+        res = self._ensure_logged_in(timeout_s, retry_gap)
+        if res.ok and self._fresh_pending:
+            self._fresh_pending = False
+            try:
+                pop = self.close_popups()
+                if pop.data.get("closed") or not pop.ok:
+                    logger.info("새 탭 로그인 뒤 팝업 정리: {}", pop.note)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("새 탭 로그인 뒤 팝업 정리 실패(계속): {}", e)
+        return res
+
+    def _ensure_logged_in(self, timeout_s: int = LOGIN_WAIT_SEC, retry_gap: float = LOGIN_RETRY_GAP) -> StepResult:
         main = self._main_page()
         if main is not None:
             self.page = main
