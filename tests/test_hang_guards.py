@@ -303,7 +303,8 @@ def test_upload_timeout_backs_off_to_stage_one(tmp_path, status, label):
     assert rig.col("basis")[0].endswith(f"[자동업로드 실패: {label}]")
     assert auto(rig, path.name)[:2] == (status, label)
     import notifier
-    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패({label}) — 직접 업로드 필요: {path.name}"]
+    from tests.test_issuer_web_mode import HANDOFF
+    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패({label}) — 직접 업로드 필요: {path.name}" + HANDOFF]
 
 
 # ================================================================= 4. 감시견

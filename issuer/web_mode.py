@@ -15,6 +15,8 @@ Issuer.bundle 이 파일을 만든 직후 handle_new_file() 을 부른다(파일
   printed_at, 문자 "[삼화AI] 명세표 등록·인쇄 완료: (주)선기산업 525,800 외 N장" / 인쇄 실패 → 노랑·명세표발행완료(AI) 그대로,
   등록 문자 + "[삼화AI] 인쇄 실패(사유) — 직접 인쇄: 거래처 금액".
 - 화면 없음(SSH·세션 0): 업로드를 시도하지 않고 파일은 outbox에, 산출근거 "[자동업로드 보류: 화면 없음]", 문자 4번.
+- 실패 확정(재시도까지 끝난 실패·불명·중복 의심·보류·예외)이면 파일 사본을 드롭박스 인계 폴더 미업로드\ 로 넘기고
+  문자 끝에 " → 드롭박스 00_AGENT\미업로드" (issuer/handoff.py — 사람이 메인 PC에서 올림).
 """
 from __future__ import annotations
 
@@ -103,6 +105,18 @@ def duplicate_message(file_name: str, dups) -> str:
 
 def hold_message(file_name: str) -> str:
     return f"{PREFIX} 자동 업로드 보류(화면 없음) — 직접 업로드 필요: {file_name}"
+
+
+def give_up(issuer, name: str, reason: str, message: str) -> bool:
+    """실패 확정: 인계 폴더로 사본(되면 문자 끝에 위치 안내) + 실패 문자. 인계 실패는 경고만. → 인계됐나."""
+    from issuer import handoff
+    ok = False
+    try:
+        ok = handoff.send(issuer.con, issuer.cfg, name, reason)
+    except Exception as e:  # noqa: BLE001 — 인계 때문에 발행기가 멈추면 안 됨
+        logger.warning("미업로드 인계 예외 {}: {}", name, e)
+    notifier.upload_failed(message + (handoff.sms_suffix(issuer.cfg) if ok else ""))
+    return ok
 
 
 # ---------------------------------------------------------------- 브라우저 쪽 (기본 구현)
@@ -310,7 +324,7 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
         logger.warning("issuer web 모드: 화면 없음 — 업로드 보류 {} (파일은 outbox에, 데스크톱에서 사람이 재시도)", name)
         record.set_auto_status(con, name, "보류", "화면 없음")
         _tag_basis(issuer, snapshots, cands, HOLD_TAG)
-        notifier.upload_failed(hold_message(name))
+        give_up(issuer, name, "화면 없음(보류)", hold_message(name))
         return "보류"
     color = (issuer.icfg.get("web_color") or "노랑")
     up = (uploader_factory or (lambda: BrowserUploader(color, con=con, cfg=issuer.cfg)))()
@@ -361,8 +375,8 @@ def handle_new_file(issuer, path: Path, cands, snapshots: dict,
         label = step_label("duplicate" if status == "중복 의심" else step) + (" — 결과 불명" if status == "불명" else "")
         record.set_auto_status(con, name, status or "실패", label)
         _tag_basis(issuer, snapshots, cands, FAIL_TAG.format(step=label))
-        notifier.upload_failed(duplicate_message(name, res.get("duplicates")) if status == "중복 의심"
-                               else failure_message(label, name))
+        give_up(issuer, name, label, duplicate_message(name, res.get("duplicates")) if status == "중복 의심"
+                else failure_message(label, name))
         logger.warning("issuer web 모드: {} 자동 업로드 {}({}) — 파일 outbox 그대로, 직접 업로드 필요. {} {}", name, status,
                        label, res.get("note", ""), res.get("screenshot", ""))
         return status or "실패"
@@ -441,7 +455,7 @@ def retry_pending_uploads(issuer, snapshots: dict, uploader_factory=None, headle
         except Exception:
             logger.exception("issuer web 모드: {} 재시도 중 예외 — 직접 업로드 필요", name)
             record.set_auto_status(con, name, "실패", "예외")
-            notifier.upload_failed(failure_message("예외", name))
+            give_up(issuer, name, "예외", failure_message("예외", name))
         done.append(name)
     return done
 

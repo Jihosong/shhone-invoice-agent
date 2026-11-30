@@ -23,7 +23,9 @@ from gyeongri.statements import norm_reg
 
 # uploaded_at·statement_nos: 업로드 성공 / auto_*: 에이전트 web 모드 자동 업로드 결과(성공·실패·불명·중복 의심·보류·사람 업로드)
 UPLOAD_FILE_COLUMNS = {"uploaded_at": "TEXT", "statement_nos": "TEXT", "auto_status": "TEXT", "auto_step": "TEXT",
-                       "auto_at": "TEXT", "printed_at": "TEXT"}   # printed_at: 파일의 명세표가 다 인쇄된 시각
+                       "auto_at": "TEXT", "printed_at": "TEXT",   # printed_at: 파일의 명세표가 다 인쇄된 시각
+                       # handoff_*: 실패 확정 파일을 드롭박스 미업로드 폴더로 넘긴 기록 (issuer/handoff.py)
+                       "handoff_name": "TEXT", "handoff_at": "TEXT", "handoff_reason": "TEXT", "handoff_done_at": "TEXT"}
 # statement_no: 경리나라 명세표번호 / gy_*: 그 번호로 경리나라 목록에서 다시 읽은 지금 값(agent.py gyeongri sync) —
 # 사람이 거래일·금액을 바꿔도 따라감. gy_status: 있음 | 못 찾음(지워졌거나 범위 밖 — 오류 아님)
 UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT", "gy_date": "TEXT", "gy_total": "INTEGER", "gy_status": "TEXT",

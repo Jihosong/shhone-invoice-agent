@@ -18,6 +18,7 @@ from watcher import ST_ISSUED, ST_PENDING
 COLS = {**ti.COLS, "statement_no": 14}
 SCFG = {**ti.SCFG, "columns": COLS}
 C = {name: i for i, name in enumerate(COLS)}
+HANDOFF = " → 드롭박스 00_AGENT\미업로드"   # 실패 문자 끝 (인계 폴더 기본값 = 테스트 임시 .../Dropbox/00_AGENT)
 
 
 class FakeUploader:
@@ -137,7 +138,7 @@ def test_failure_keeps_file_and_pending_tags_basis(tmp_path, status, step, label
     assert rig.col("basis")[0].startswith("[") and f"[→ {path.name}]" in rig.col("basis")[0]
     assert rig.col("basis")[0].endswith(f"[자동업로드 실패: {label}]")
     assert auto(rig, path.name)[:2] == (status, label)
-    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패({label}) — 직접 업로드 필요: {path.name}"]
+    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패({label}) — 직접 업로드 필요: {path.name}" + HANDOFF]
 
 
 def test_failure_not_retried_and_human_close_works(tmp_path):
@@ -160,7 +161,7 @@ def test_duplicate_suspected_stops_like_failure(tmp_path):
     assert rig.col("basis")[0].endswith("[자동업로드 실패: 중복 의심 — 확인]")
     assert auto(rig, path.name)[:2] == ("중복 의심", "중복 의심 — 확인")
     assert notifier.sent[0].startswith(f"[삼화AI] 자동 업로드 중단(중복 의심 — 확인): {path.name} — {ti.CLIENT} ")
-    assert notifier.sent[0].endswith(" 기존 OLD0")
+    assert notifier.sent[0].endswith(" 기존 OLD0" + HANDOFF)
 
 
 def test_known_numbers_passed_to_uploader(tmp_path):
@@ -183,7 +184,7 @@ def test_headless_holds_without_upload(tmp_path):
     assert rig.col("status") == [ST_PENDING]
     assert rig.col("basis")[0].endswith("[자동업로드 보류: 화면 없음]")
     assert auto(rig, path.name)[:2] == ("보류", "화면 없음")
-    assert notifier.sent == [f"[삼화AI] 자동 업로드 보류(화면 없음) — 직접 업로드 필요: {path.name}"]
+    assert notifier.sent == [f"[삼화AI] 자동 업로드 보류(화면 없음) — 직접 업로드 필요: {path.name}" + HANDOFF]
 
 
 # ---------------------------------------------------------------- file 모드 = 1단계 그대로
@@ -270,13 +271,13 @@ def test_summary_web_counts(tmp_path):
                     " statement_nos, auto_at) VALUES(?,?,?,1,1,0,?,?,?)", (fn, at, "p", st, nos, at))
     con.execute("INSERT INTO issue_file_blocks(block_id, file_name, statement_no, printed_at)"
                 " VALUES('k1','a.xls','N1','2026-11-29T10:05:00')")
-    assert notifier.web_stats(con, date(2026, 11, 29)) == {"ok": 2, "fail": 3, "printed": 1}
+    assert notifier.web_stats(con, date(2026, 11, 29)) == {"ok": 2, "fail": 3, "printed": 1, "handoff": 0}
     n, _ = _notifier(con, datetime(2026, 11, 29, 17, 40))
     n.print_wait_counter = lambda: 4
     st = n.stats(date(2026, 11, 29))
-    assert st["web"] == {"ok": 2, "fail": 3, "printed": 1, "yellow": 4}
+    assert st["web"] == {"ok": 2, "fail": 3, "printed": 1, "handoff": 0, "yellow": 4}
     text = notifier.summary_text(date(2026, 11, 29), st)
-    assert " / 자동 등록 2건 / 실패 3건 / 인쇄 1건 / 인쇄 대기(노랑) 4건 / " in text
+    assert " / 자동 등록 2건 / 실패 3건 / 미업로드 인계 0건 / 인쇄 1건 / 인쇄 대기(노랑) 4건 / " in text
     n.print_wait_counter = None
     assert "인쇄 대기(노랑) ?건" in notifier.summary_text(date(2026, 11, 29), n.stats(date(2026, 11, 29)))
     n2, _ = _notifier(con, datetime(2026, 11, 29, 17, 40), mode="file")
@@ -329,7 +330,7 @@ def test_retry_fails_again_sends_failure_once(tmp_path):
     assert auto(rig, name)[:2] == ("실패", "로그인")
     basis = rig.col("basis")[0]
     assert basis.endswith("[자동업로드 실패: 로그인]") and "재시도 대기" not in basis
-    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패(로그인) — 직접 업로드 필요: {name}"]
+    assert notifier.sent == [f"[삼화AI] 자동 업로드 실패(로그인) — 직접 업로드 필요: {name}" + HANDOFF]
     _age(rig, name, 30)
     rig.cycle()
     assert FakeUploader.calls == [name, name]                                     # 세 번째는 없음

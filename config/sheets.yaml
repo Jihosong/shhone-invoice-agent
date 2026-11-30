@@ -83,6 +83,9 @@ issue:
   color_retry_min: 3              # 인쇄는 됐는데 색(초록) 실패한 명세표 — 이 간격으로 하루까지 재시도 (대상 없으면 브라우저 안 엶)
   print_wait_days: 31             # 일일 요약 '인쇄 대기(노랑)' — 목록 최근 이 날수에서 노랑 개수
   outbox_dir: data/outbox
+  # 자동 업로드 실패 확정 파일 → 드롭박스 인계 (미업로드\ 사본·_목록.txt, 처리되면 처리완료\). "" 이면 끔
+  handoff_dir: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT'
+  upload_retry_min: 5             # 등록 전 단계(로그인·메뉴·파일 선택) 실패 → 이 분 뒤 자동 재시도 1회
   bundle_interval_min: 3
   bundle_grace_min: 1             # 명세표발행대기 → 파일 담기 유예 (분). 시트 설정 bundle_grace_min이 우선
   # 공통메모(명세표마다 첫 줄에만). '(AI)'로 끝나야 월간 import가 AI 발행(statements.issued_by='AI')으로 알아봄.

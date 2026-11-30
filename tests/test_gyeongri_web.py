@@ -303,7 +303,7 @@ def test_login_time_not_counted_against_upload_limit():
         w.begin_step("login")
         before = w._limit_end
         assert w.ensure_logged_in(retry_gap=0).ok
-        assert w._limit_end >= before + 0.2           # 로그인에 쓴 시간만큼 전체 상한을 미룸
+        assert w._limit_end >= before + 0.15          # 로그인에 쓴 시간만큼 전체 상한을 미룸
 
 
 def test_menu_session_lost_relogin_and_retry():

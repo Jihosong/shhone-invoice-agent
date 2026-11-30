@@ -77,6 +77,7 @@ class Issuer:
         self.web_uploader_factory = None   # 테스트용 (None = 브라우저)
         self.web_headless = None           # 테스트용 (None = 실제 세션 판정)
         self.color_retry_web = None        # 테스트용 (None = GyeongriWeb) — 인쇄 뒤 색 재시도
+        self._handoff_swept = False        # 시작 1회: outbox에 남은 실패 파일 → 드롭박스 인계
 
     def log_mode_once(self) -> None:
         """첫 바퀴에 모드 한 줄 (agent.log)."""
@@ -172,6 +173,7 @@ class Issuer:
         path = self.bundle(snapshots, out_dir, only) if bundle else None
         if self.mode == "web" and not self.dry_run:
             from issuer import web_mode
+            self.handoff_tick()
             try:   # 등록 전 단계에서 실패해 '재시도 대기'인 파일 — 5분 지나면 한 번 더
                 web_mode.retry_pending_uploads(self, snapshots, self.web_uploader_factory, self.web_headless)
             except Exception:
@@ -181,6 +183,17 @@ class Issuer:
             except Exception:
                 logger.exception("인쇄 뒤 색 재시도 실패")
         return path
+
+    def handoff_tick(self) -> None:
+        """미업로드 인계 폴더: 시작 1회 남은 실패 파일 인계 + 바퀴마다 처리된 사본 → 처리완료. 실패는 경고만."""
+        from issuer import handoff
+        try:
+            if not self._handoff_swept:
+                self._handoff_swept = True
+                handoff.sweep(self.con, self.cfg, self.outbox_dir())
+            handoff.reconcile(self.con, self.cfg)
+        except Exception as e:  # noqa: BLE001 — 드롭박스 문제로 발행기가 멈추면 안 됨
+            logger.warning("미업로드 인계 정리 실패: {}", e)
 
     def _cell(self, scfg, r, name) -> str:
         cols = scfg["columns"]
@@ -496,7 +509,7 @@ class Issuer:
                 web_mode.handle_new_file(self, path, cands, snapshots, self.web_uploader_factory, self.web_headless)
             except Exception:
                 logger.exception("issuer web 모드: {} 처리 중 예외 — 파일은 outbox에 그대로, 직접 업로드 필요", name)
-                notifier.upload_failed(web_mode.failure_message("예외", name))
+                web_mode.give_up(self, name, "예외", web_mode.failure_message("예외", name))
         return path
 
     def _mark_basis(self, snapshots, cands: list[Candidate], name: str) -> None:
