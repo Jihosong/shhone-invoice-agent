@@ -770,6 +770,13 @@ class Notifier:
         st["ai_calls"], st["ai_cost"] = ai_usage(self.ai_log, day)
         st["warnings"], st["errors"] = log_counts(self.log_dir, day)
         st["notes"] = list(self.notes.get(iso, []))
+        try:   # 경리나라 크롬 탭 크래시 (gyeongri/web.py — 파일에 날짜별, 다른 프로세스 것도)
+            from gyeongri.web import crash_count
+            n = crash_count(day)
+            if n:
+                st["notes"].append(f"크롬 탭 크래시 {n}회")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("크롬 탭 크래시 횟수 읽기 실패: {}", e)
         return st
 
     # ------------------------------------------------------------ 4. 오류

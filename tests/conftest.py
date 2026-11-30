@@ -20,3 +20,10 @@ def _handoff_tmp(tmp_path, monkeypatch):
         r = d.resolve()
         return d if any(r == a or a in r.parents for a in allowed) else safe
     monkeypatch.setattr(handoff, "handoff_dir", guarded)
+
+
+@pytest.fixture(autouse=True)
+def _crash_log_tmp(tmp_path, monkeypatch):
+    """크롬 탭 크래시 횟수 파일을 임시로 — 테스트가 실제 data/chrome_crashes.json 을 읽거나 쓰지 않게."""
+    from gyeongri import web
+    monkeypatch.setattr(web, "CRASH_LOG", tmp_path / "chrome_crashes.json")

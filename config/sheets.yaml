@@ -263,6 +263,7 @@ gyeongri:
   profile_dir: data/chrome-profile   # 전용 크롬 프로필 (사람이 쓰는 프로필과 별개, git 제외)
   cdp_port: 9333                     # 크롬 원격 디버깅 포트 (127.0.0.1만)
   chrome_path: ""                    # 비우면 Program Files 기본 위치
+  # chrome_min_major: 150            # 이보다 낮은 크롬 주 버전이면 로그 경고 (비우면 날짜로 자동 — 4주마다 1씩)
   menu:                              # 메뉴 글자 경로 (공백 무시, 위에서부터 시도). '글자@CSS' = 그 CSS 안에서만 찾기
     excel_upload:
       - [거래처, 매출거래명세표, 거래명세표 등록, 엑셀일괄등록]

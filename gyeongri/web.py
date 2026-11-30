@@ -57,6 +57,14 @@ class StepTimeout(Exception):
         self.step = step
         self.what = what
 
+
+class TabCrashed(Exception):
+    """작업 탭 렌더러가 죽음 (crash 이벤트) — wait_for 가 시간 상한까지 헛돌지 않고 바로 알림."""
+
+    def __init__(self, step: str = ""):
+        super().__init__(f"크롬 탭 크래시 ({step or '-'})")
+        self.step = step
+
 DEFAULTS = {
     "login_url": "https://ai.serp.co.kr/wserp_0002_01.act",
     "main_url": "https://ai.serp.co.kr/wserp_0001_01.act",
@@ -414,6 +422,120 @@ def notifier_password_alert() -> None:
         logger.warning("비밀번호 오류 문자 실패: {}", e)
 
 
+# ---------------------------------------------------------------- 크롬 탭 크래시
+# 경리나라 탭 렌더러가 죽는 경우: "앗, 이런! 이 웹페이지를 표시하는 도중 문제가 발생했습니다. 오류 코드: STATUS_ACCESS_VIOLATION".
+# 감지: playwright page 'crash' 이벤트 · 본문 글자 · page.evaluate 실패. 복구: 그 탭을 닫고 새 탭 → login_url → 로그인 확인 →
+# 같은 단계 1회 재시도(GyeongriWeb.guard). 횟수는 CRASH_LOG(날짜별)에 — 일일 요약 "크롬 탭 크래시 N회", 하루 3회 넘으면 문자 1통.
+# (--disable-features=RendererCodeIntegrity 로 크래시를 피하는 방법은 크롬 보안 기능을 끄는 것이라 쓰지 않는다.)
+CRASH_LOG = ROOT / "data" / "chrome_crashes.json"
+CRASH_ALERT_OVER = 3   # 하루 이 횟수를 넘으면 문자
+CRASH_ALERT = "[삼화AI] 크롬 탭 크래시 잦음 — 크롬 업데이트·경리스퀘어 확인"
+CRASH_KEEP_DAYS = 14
+_CRASH_STATUS = re.compile(r"STATUS_[A-Z0-9_]{3,}")
+# playwright 예외 글자 — 렌더러가 죽었거나 탭이 닫혀 더 못 씀
+_CRASH_ERRORS = ("target crashed", "page crashed", "target closed", "target page, context or browser has been closed",
+                 "page has been closed", "renderer")
+# 주소 이동 중 잠깐 생기는 evaluate 실패 — 크래시 아님 (한 번 더 확인)
+_NAV_ERRORS = ("execution context was destroyed", "navigat", "cannot find context", "frame was detached")
+
+
+def is_crash_text(text: str) -> bool:
+    """크롬 오류 화면 글자인가: '앗, 이런' · 'STATUS_…' · (짧은 화면의) '오류 코드'.
+    '오류 코드'는 경리나라 화면 안내문에도 나올 수 있어 크롬 오류 화면처럼 글자가 짧을 때만."""
+    t = text or ""
+    if "앗, 이런" in t or "Aw, Snap" in t or _CRASH_STATUS.search(t):
+        return True
+    return "오류 코드" in t and len(" ".join(t.split())) < 400
+
+
+def is_crash_error(e: BaseException | None) -> bool:
+    if e is None:
+        return False
+    if isinstance(e, TabCrashed):
+        return True
+    m = str(e).lower()
+    return any(k in m for k in _CRASH_ERRORS)
+
+
+def _crash_data(path: Path | None = None) -> dict:
+    try:
+        d = json.loads(Path(path or CRASH_LOG).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def crash_count(day=None, path: Path | None = None) -> int:
+    """그날 크롬 탭 크래시 횟수 (일일 요약용)."""
+    from datetime import date as _date
+    day = (day or _date.today()).isoformat()
+    try:
+        return int(_crash_data(path).get(day) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def record_crash(step: str, reason: str, path: Path | None = None, today=None, alert=None) -> int:
+    """크래시 1회 기록 → 오늘 횟수. 하루 CRASH_ALERT_OVER 회를 넘으면 문자 CRASH_ALERT (notifier.daily_alert — 하루 1통)."""
+    from datetime import date as _date, timedelta
+    p = Path(path or CRASH_LOG)
+    today = today or _date.today()
+    d = _crash_data(p)
+    key = today.isoformat()
+    try:
+        n = int(d.get(key) or 0) + 1
+    except (TypeError, ValueError):
+        n = 1
+    d[key] = n
+    old = (today - timedelta(days=CRASH_KEEP_DAYS)).isoformat()
+    d = {k: v for k, v in d.items() if k >= old}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(d, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+    except OSError as e:
+        logger.warning("크롬 탭 크래시 횟수 저장 실패: {}", e)
+    logger.warning("크롬 탭 크래시 {}회(오늘) — 단계 {}: {}", n, step or "-", reason)
+    if n > CRASH_ALERT_OVER:
+        try:
+            if alert is not None:
+                alert(CRASH_ALERT)
+            else:
+                import notifier
+                notifier.daily_alert(CRASH_ALERT)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("크롬 탭 크래시 문자 실패: {}", e)
+    return n
+
+
+# 크롬 버전: 4주마다 새 주 버전 — 기준(142 = 2025-10-28 정식)에서 날짜로 지금 예상 버전을 셈, 2단계 넘게 뒤처지면 경고
+CHROME_REF = (142, "2025-10-28")
+CHROME_RELEASE_DAYS = 28
+CHROME_STALE_MAJORS = 2
+
+
+def chrome_major(version: str) -> int | None:
+    m = re.search(r"(\d+)\.\d+", version or "")
+    return int(m.group(1)) if m else None
+
+
+def chrome_outdated(version: str, today=None, min_major: int | None = None) -> int | None:
+    """오래된 크롬이면 기대 최소 주 버전, 아니면(또는 버전 모름) None. min_major(sheets.yaml gyeongri.chrome_min_major)를
+    주면 그것 기준."""
+    from datetime import date as _date
+    major = chrome_major(version)
+    if major is None:
+        return None
+    if not min_major:
+        today = today or _date.today()
+        ref_major, ref_day = CHROME_REF
+        expect = ref_major + max(0, (today - _date.fromisoformat(ref_day)).days) // CHROME_RELEASE_DAYS
+        min_major = expect - CHROME_STALE_MAJORS
+    return int(min_major) if major < int(min_major) else None
+
+
+_chrome_version_logged = False
+
+
 def parse_step(step: str) -> tuple[str, str | None]:
     """메뉴 경로 한 칸: '글자' 또는 '글자@CSS' (CSS 안에서만 찾음 — 같은 글자가 여러 곳에 있을 때)."""
     text, sep, scope = str(step).partition("@")
@@ -700,6 +822,9 @@ _JS_PRINT_HOOK = r"""
 
 
 class GyeongriWeb:
+    _in_guard = False   # __init__ 없이 만든 객체(테스트)도 guard·begin_step 이 돌게
+    page = context = None
+
     def __init__(self, cfg: dict | None = None, user_id: str | None = None, password: str | None = None,
                  out_dir: Path = PROBE_DIR):
         self.cfg = cfg or load_config()
@@ -716,6 +841,7 @@ class GyeongriWeb:
         self._limit_end: float | None = None   # 전체 상한 (time.monotonic), limit() 안에서만
         self._step_end: float | None = None    # 지금 단계 상한
         self._step = ""
+        self._in_guard = False   # guard() 안 (겹친 guard 는 그냥 실행 — 재시도는 바깥 한 번만)
         pace = self.cfg.get("pace") or (0, 0)
         self.pace = (float(pace[0]), float(pace[1]))
 
@@ -806,6 +932,7 @@ class GyeongriWeb:
             self.context.set_default_navigation_timeout(STEP_SEC * 1000)
         except Exception:  # noqa: BLE001
             pass
+        self._log_chrome_version()
         granted = self._grant_local_network()
         self.context.on("page", self._watch_page)
         for p in self.context.pages:
@@ -815,6 +942,10 @@ class GyeongriWeb:
         mains = [p for p in pages if login_state(p.url, self.cfg["main_url"], self.cfg["login_url"], False) != "unknown"
                  or (urlsplit(p.url).netloc == host and urlsplit(p.url).path.rstrip("/").endswith("wserp_0001_01.act"))]
         self.page = (mains or pages or [None])[0] or self.context.new_page()
+        why = self.crash_reason()
+        if why:   # 지난번에 죽은 탭이 남아 있음 → 닫고 새 탭 (로그인은 다음 단계 ensure_logged_in)
+            record_crash("open", why)
+            self._new_tab()
         self._maximize()
         return StepResult(True, ("기존 크롬 재사용" if reused else "크롬 새로 띄움")
                           + (" (프로필 설정 넣으려고 재시작)" if restarted else "")
@@ -892,6 +1023,150 @@ class GyeongriWeb:
             return
         page._gy_watched = True
         page.on("dialog", self._on_dialog)
+        page.on("crash", lambda *_a, p=page: self._on_crash(p))
+
+    def _on_crash(self, page) -> None:
+        page._gy_crashed = True
+        logger.error("크롬 탭 크래시(crash 이벤트): {}", getattr(page, "url", ""))
+
+    def _log_chrome_version(self) -> None:
+        """크롬 버전을 로그에 (프로세스당 한 번) — 오래된 버전이면 경고 (탭 크래시가 잦을 때 먼저 볼 것)."""
+        global _chrome_version_logged
+        if _chrome_version_logged:
+            return
+        _chrome_version_logged = True
+        try:
+            ver = self.browser.version
+        except Exception as e:  # noqa: BLE001
+            logger.warning("크롬 버전 못 읽음: {}", e)
+            return
+        want = chrome_outdated(ver, min_major=self.cfg.get("chrome_min_major"))
+        if want:
+            logger.warning("크롬 버전 {} — 오래됨({} 이상 권장): 크롬 업데이트 필요 (탭 크래시 원인일 수 있음)", ver, want)
+        else:
+            logger.info("크롬 버전 {}", ver)
+
+    # ------------------------------------------------------------------ 탭 크래시 감지·복구
+    def crash_reason(self, page=None) -> str:
+        """작업 탭이 죽었으면 사유, 멀쩡하면 ''. crash 이벤트 · 탭 닫힘 · 본문 크롬 오류 글자 · evaluate 실패."""
+        page = page or self.page
+        if page is None:
+            return ""
+        if getattr(page, "_gy_crashed", False):
+            return "crash 이벤트"
+        try:
+            if page.is_closed():
+                return "탭 닫힘"
+        except Exception:  # noqa: BLE001
+            pass
+        err = None
+        for i in range(2):
+            try:
+                txt = page.evaluate("() => document.body ? document.body.innerText.slice(0, 3000) : ''") or ""
+            except Exception as e:  # noqa: BLE001
+                err = e
+                if i or is_crash_error(e) or not any(k in str(e).lower() for k in _NAV_ERRORS):
+                    break
+                time.sleep(0.5)   # 주소 이동 중 — 한 번 더
+                continue
+            return ("크롬 오류 화면: " + " ".join(txt.split())[:80]) if is_crash_text(txt) else ""
+        return f"page.evaluate 실패: {type(err).__name__}: {str(err)[:80]}"
+
+    def _new_tab(self):
+        """죽은 작업 탭을 닫고 새 탭을 작업 창으로."""
+        old = self.page
+        try:
+            if old is not None and not old.is_closed():
+                old.close()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("죽은 탭 닫기 실패: {}", e)
+        self.page = self.context.new_page()
+        self._watch_page(self.page)
+        return self.page
+
+    def recover_crash(self, step: str, reason: str) -> StepResult:
+        """크래시 복구: 횟수 기록 → 탭 닫고 새 탭 → login_url → 로그인 확인(필요하면 재로그인). 시간 상한은 로그인처럼 멈춤."""
+        record_crash(step, reason)
+        _progress("크롬 탭 크래시 복구")
+        with self._login_clock():
+            try:
+                self._new_tab()
+                self._maximize()
+                self.page.goto(self.cfg["login_url"], timeout=30000)
+                self._settle()
+            except Exception as e:  # noqa: BLE001
+                return StepResult(False, f"새 탭 열기 실패: {type(e).__name__}: {str(e)[:80]}", data={"step": step})
+            res = self.ensure_logged_in()
+        if res.ok:
+            logger.info("크롬 탭 크래시 복구: 새 탭 {} ({})", res.note, step)
+        return res
+
+    def check_crash(self, step: str) -> StepResult | None:
+        """단계 시작 전: 작업 탭이 죽었으면 복구 → 복구 결과, 멀쩡하면 None."""
+        if self.page is None or self.context is None:
+            return None
+        why = self.crash_reason()
+        if not why:
+            return None
+        logger.warning("{} 단계 시작 전 크롬 탭 크래시({}) → 새 탭으로 복구", step, why)
+        return self.recover_crash(step, why)
+
+    @staticmethod
+    def _failed(res) -> bool:
+        if res is None:
+            return True
+        if isinstance(res, StepResult):
+            return not res.ok
+        if isinstance(res, tuple):
+            return bool(res) and res[0] is None
+        if isinstance(res, list):
+            return any(isinstance(r, dict) and r.get("ok") is False for r in res)
+        return False
+
+    def guard(self, step: str, fn):
+        """단계 fn() 을 크래시 감시 아래 실행: 시작 전 탭 확인(죽었으면 복구), 실패·예외면 탭 확인 → 크래시면 새 탭 복구 후
+        fn() 한 번 더. 복구도 실패하거나 다시 크래시면 StepResult(실패, data step·crash) — 발행기의 5분 재시도 규칙으로.
+        크래시가 아닌 실패는 그대로(예외는 다시 던짐). 등록(저장)·인쇄 명령처럼 되돌릴 수 없는 동작엔 쓰지 않는다."""
+        if self._in_guard:
+            return fn()
+        self._in_guard = True
+        try:
+            pre = self.check_crash(step)
+            if pre is not None and not pre.ok:
+                return StepResult(False, f"크롬 탭 크래시 — 복구 실패: {pre.note}", pre.screenshot,
+                                  data={"step": step, "crash": True})
+            try:
+                res, err = fn(), None
+            except StepTimeout:
+                raise
+            except Exception as e:  # noqa: BLE001
+                res, err = None, e
+            if err is None and not self._failed(res):
+                return res
+            why = self.crash_reason() or (f"{type(err).__name__}: {str(err)[:80]}" if is_crash_error(err) else "")
+            if not why:
+                if err is not None:
+                    raise err
+                return res
+            logger.warning("{} 단계 중 크롬 탭 크래시({}) → 새 탭으로 복구 후 한 번 더", step, why)
+            rec = self.recover_crash(step, why)
+            if not rec.ok:
+                return StepResult(False, f"크롬 탭 크래시({why}) — 복구 실패: {rec.note}", rec.screenshot,
+                                  data={"step": step, "crash": True})
+            try:
+                res = fn()
+            except StepTimeout:
+                raise
+            except Exception as e:  # noqa: BLE001
+                if not is_crash_error(e) and not self.crash_reason():
+                    raise
+                res = None
+            if res is None or (self._failed(res) and self.crash_reason()):
+                record_crash(step, "복구 뒤 다시 크래시")
+                return StepResult(False, "크롬 탭 크래시 — 새 탭으로 다시 해도 크래시", data={"step": step, "crash": True})
+            return res
+        finally:
+            self._in_guard = False
 
     def _on_dialog(self, dialog) -> None:
         act = dialog_action(dialog.type, dialog.message)
@@ -948,6 +1223,8 @@ class GyeongriWeb:
                 v = pred()
             except Exception:  # noqa: BLE001
                 v = None
+                if self.page is not None and getattr(self.page, "_gy_crashed", False):
+                    raise TabCrashed(self._step)   # 죽은 탭에서 시간 상한까지 헛돌지 않게
             if v:
                 return v
             self.check_time()
@@ -972,6 +1249,10 @@ class GyeongriWeb:
 
     def begin_step(self, step: str) -> None:
         """단계 시작: 전체 상한을 이미 넘었으면 StepTimeout, 아니면 이 단계 상한 = min(지금+STEP_SEC, 전체 상한)."""
+        if not self._in_guard and self.page is not None:   # 단계 시작 전 탭 확인 (죽었으면 새 탭으로 복구)
+            pre = self.check_crash(step)
+            if pre is not None and not pre.ok:
+                logger.warning("{} 단계 전 크롬 탭 크래시 복구 실패: {}", step, pre.note)
         if self._limit_end is None:
             return
         self._step = step
@@ -1917,20 +2198,25 @@ class GyeongriWeb:
                    dates: dict[str, str] | None = None, client: str | None = None) -> dict:
         from gyeongri.printer import pdf_pages
         t0 = time.monotonic()
-        work = self.page
         out = {"no": no, "ok": False, "reason": "", "seconds": 0.0}
-        self.close_viewers()
-        try:
-            pdf, why = self.download_pdf(no, row, dates)
-        finally:
+
+        def download():
+            work = self.page
             self.close_viewers()
-            self.page = work if work is not None and not work.is_closed() else (self._main_page() or self.page)
             try:
-                fr = self._list_frame()
-                if fr is not None:
-                    self._uncheck_rows(fr)
-            except Exception:  # noqa: BLE001
-                pass
+                return self.download_pdf(no, row, dates)
+            finally:
+                self.close_viewers()
+                self.page = work if work is not None and not work.is_closed() else (self._main_page() or self.page)
+                try:
+                    fr = self._list_frame()
+                    if fr is not None:
+                        self._uncheck_rows(fr)
+                except Exception:  # noqa: BLE001
+                    pass
+        # PDF 받기(브라우저)만 크래시 감시·1회 재시도 — 프린터로 보내는 건 그 뒤라 중복 인쇄 없음
+        got = self.guard("print", download)
+        pdf, why = (None, got.note) if isinstance(got, StepResult) else got
         if pdf is None:
             r = self._fail("print", f"{no} {why}")
             out.update(reason=why, screenshot=r.screenshot, seconds=round(time.monotonic() - t0, 1))
@@ -2085,7 +2371,11 @@ class GyeongriWeb:
                         end: str | None = None) -> list[dict] | StepResult:
         """매출거래명세표 목록에서 날짜(~end)·거래처(이름 또는 사업자번호)·합계로 찾기.
         → [{no(명세표번호=TRANS_STAT_SEQ), date, client, reg_no, total, color, color_label, manager, …}]
-        실패하면 StepResult(ok=False)."""
+        실패하면 StepResult(ok=False). 크롬 탭 크래시면 새 탭으로 복구해 한 번 더(읽기만이라 안전)."""
+        return self.guard("find", lambda: self._find_statements(day, client, total, end))
+
+    def _find_statements(self, day: str, client: str | None = None, total: int | None = None,
+                         end: str | None = None) -> list[dict] | StepResult:
         from gyeongri.statements import match_row, norm_date
         day = norm_date(day)
         end = norm_date(end) if end else day
@@ -2218,7 +2508,11 @@ class GyeongriWeb:
 
     def set_color(self, nos: list[str], color: str, dates: dict[str, str] | None = None) -> list[dict] | StepResult:
         """명세표번호들의 메모 색을 바꾼다: 목록에서 줄 찾기 → 메모 아이콘 → 색 → 저장(#memoSetBtn) → 아이콘 색 확인.
-        기존 메모 글자는 팝업이 서버에서 다시 받아 채운 그대로 둔다(메모가 있는데 입력칸이 비어 있으면 저장 안 함)."""
+        기존 메모 글자는 팝업이 서버에서 다시 받아 채운 그대로 둔다(메모가 있는데 입력칸이 비어 있으면 저장 안 함).
+        크롬 탭 크래시면 새 탭으로 복구해 처음부터 한 번 더 (이미 그 색인 줄은 건너뛰므로 안전)."""
+        return self.guard("set_color", lambda: self._set_color(nos, color, dates))
+
+    def _set_color(self, nos: list[str], color: str, dates: dict[str, str] | None = None) -> list[dict] | StepResult:
         from gyeongri.statements import color_code, icon_color
         code = color_code(color, self.cfg.get("colors"))
         cc = self.cfg["color"]
@@ -2423,6 +2717,16 @@ class GyeongriWeb:
                 return {"status": "불명" if saved else "실패", "step": "timeout", "screenshot": shot,
                         "note": f"시간 초과 — {e.step or '-'} 단계 {e.what}"
                                 + (" (저장은 누름 — 목록에서 등록 여부 확인 필요)" if saved else "")}
+            except Exception as e:  # noqa: BLE001
+                # guard 밖(대조·저장 중)에서 탭이 죽음 — 저장 전이면 '실패'(등록 전 단계 → 5분 재시도), 누른 뒤면 '불명'
+                if not is_crash_error(e):
+                    raise
+                saved = getattr(self, "_saved", False)
+                step = getattr(e, "step", "") or self._step
+                record_crash(step, f"{type(e).__name__}: {str(e)[:80]}")
+                return {"status": "불명" if saved else "실패", "step": "crash", "crash": True,
+                        "note": f"크롬 탭 크래시 — {step or '-'} 단계"
+                                + (" (저장은 누름 — 목록에서 등록 여부 확인 필요)" if saved else "")}
 
     def _upload_file(self, path: str | Path, dry_run: bool = False, known_nos=()) -> dict:
         """우리 엑셀일괄등록 파일 업로드. 순서: 파일 읽기 → 로그인 확인 → 중복 확인(파일의 명세표 일자(=발행일) 목록에서
@@ -2449,7 +2753,7 @@ class GyeongriWeb:
         if not res.ok:
             return fail("open", res.note)
         self.begin_step("login")
-        res = self.ensure_logged_in()
+        res = self.guard("login", self.ensure_logged_in)
         if not res.ok:
             return fail("login", res.note, res.screenshot)
         # ---- 중복 확인 (날짜별로 목록 조회)
@@ -2469,7 +2773,7 @@ class GyeongriWeb:
         # ---- 파일 넣기 → 대조
         self.check_time()
         self.begin_step("upload")
-        res = self.load_upload_file(path)
+        res = self.guard("upload", lambda: self.load_upload_file(path))   # 저장 전 — 크래시면 새 탭에서 다시 넣기
         if not res.ok:
             return fail(res.data.get("step", "upload"), res.note, res.screenshot, ours=ours)
         self.check_time()

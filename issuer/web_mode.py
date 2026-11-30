@@ -41,13 +41,13 @@ RETRY_RE = re.compile(r"\s*\[자동업로드 재시도 대기 \d{1,2}:\d{2}\]")
 RETRY_STATUS = "재시도 대기"
 # 등록(저장) 버튼을 누르기 전 단계 — 실패해도 경리나라에 아무것도 안 들어갔으므로 자동 재시도 안전
 PRE_SAVE_STEPS = frozenset({"open", "login", "security", "popups", "find", "list", "list_dates", "statement_list",
-                            "excel_upload", "upload", "file_chooser"})
+                            "excel_upload", "upload", "file_chooser", "crash"})   # crash = 저장 전 탭 크래시
 
 STEP_LABELS = {  # upload_file 단계 → 사람이 읽을 단계명
     "read_file": "파일 읽기", "open": "크롬 열기", "login": "로그인", "duplicate": "중복 확인", "find": "목록 조회",
     "list": "목록 조회", "list_dates": "목록 기간", "excel_upload": "엑셀일괄등록 이동", "upload": "파일 넣기",
     "compare": "대조", "save": "저장", "verify": "저장 확인", "exception": "예외", "duplicate": "중복 의심 — 확인",
-    "timeout": "시간 초과", "color": "색",
+    "timeout": "시간 초과", "color": "색", "crash": "크롬 탭 크래시",
 }
 
 
