@@ -2,9 +2,10 @@
 
 모든 견적완료 이후 변경: 산출근거 끝 '[변경 11/27 14:05: H -0.3 추가]'(최근 3개).
 post_quote_recheck: false — 견적완료(자동·사람확인·사람수정)·명세표발행대기·발행완료 행은 단가·상태 유지.
-post_quote_recheck: true(기본) — 큰 변경(D·E·F, H 치대 ≥ 0.4%·1mm): 자동 행 재견적(AI에 변경 명시,
+post_quote_recheck: true(기본) — 큰 변경(D·E·F·Q, H는 크기와 상관없이): 자동 행 재견적(AI에 변경 명시,
 high → 견적완료 '연마량 반영 재견적 a→b', 아니면 견적확인필요), 사람 단가 행 단가 유지 + 견적확인필요.
-S 변경·작은 H·명세표발행대기 이후는 표시만. 견적 전 행은 재견적. 파일에 담긴 명세표발행대기는 '-수정됨' 그대로.
+post_quote_chidae_ratio > 0이면 기준 미만 H는 표시만. 견적 전 행은 재견적. 파일에 담긴 뒤는 발행후수정-확인.
+(테스트 리그의 세부정보 칸은 19열 'S' — 운영 시트는 Q)
 """
 import schema
 import re
@@ -115,6 +116,12 @@ def recheck_on(monkeypatch):
     monkeypatch.setattr(watcher, "load_config", lambda: {"pricing": {"post_quote_recheck": True}})
 
 
+def chidae_ratio(monkeypatch, ratio=0.004):
+    """예전 기준(|치대| ÷ 구경 ≥ ratio일 때만 재견적, 미만은 표시만)."""
+    monkeypatch.setattr(watcher, "load_config", lambda: {"pricing": {"post_quote_recheck": True,
+                                                                     "post_quote_chidae_ratio": ratio}})
+
+
 def recheck_off(monkeypatch):
     monkeypatch.setattr(watcher, "load_config", lambda: {"pricing": {"post_quote_recheck": False}})
 
@@ -218,7 +225,8 @@ def pending_at(rig):
     return rig.w.con.execute("SELECT pending_at FROM rows WHERE row_id=?", (rig.row()[ID],)).fetchone()[0]
 
 
-def test_unfiled_pending_small_change_keeps_tags_and_restarts_grace():
+def test_unfiled_pending_small_change_keeps_tags_and_restarts_grace(monkeypatch):
+    chidae_ratio(monkeypatch)
     rig = pending(auto(), filed=False)
     rig.w.con.execute("UPDATE rows SET pending_at='2026-01-01T00:00:00'")
     rig.row()[H] = "-0.1"  # Ø50 대비 0.2% — 견적완료였어도 표시만
@@ -228,12 +236,13 @@ def test_unfiled_pending_small_change_keeps_tags_and_restarts_grace():
     assert pending_at(rig) > "2026-01-01T00:00:00"  # 유예 다시 셈
 
 
-def test_unfiled_pending_s_change_does_not_restart_grace():
-    rig = pending(auto(), filed=False)
-    rig.w.con.execute("UPDATE rows SET pending_at='2026-01-01T00:00:00'")
+def test_unfiled_pending_q_change_requotes():
+    rig, ai = auto_note((36000, "high"))
+    rig = pending(rig, filed=False)
     rig.row()[PRE] = "입구 찍힘"
-    assert rig.cycle() == [] and rig.row()[S] == ST_PENDING
-    assert pending_at(rig) == "2026-01-01T00:00:00"
+    assert requote(rig) == [ST_QUOTED]
+    assert rig.row()[P] == "36000" and "사양 변경 재견적 30,000→36,000" in rig.row()[B]
+    assert ai.notes[-1].startswith("사양 변경됨(S 입구 찍힘 추가)")
 
 
 def post_edit_tag(desc):
@@ -275,12 +284,21 @@ def test_issued_e_change_post_edit_then_ok():
     assert "발행 후 변경" not in rig.row()[B]
 
 
-def test_issued_s_change_only_tags():
+def test_issued_q_change_post_edit_then_ok():
     rig = issued(auto())
     rig.row()[PRE] = "입구 찍힘"
-    assert rig.cycle() == []
-    assert rig.row()[S] == ST_ISSUED and tag_re("S 입구 찍힘 추가").search(rig.row()[B])
-    assert "발행 후 변경" not in rig.row()[B]
+    assert rig.cycle() == [ST_POST_EDIT]
+    assert rig.row()[B].startswith(post_edit_tag("S 입구 찍힘 추가")) and rig.row()[P] == "30000"
+    rig.row()[S] = "확인"
+    assert rig.cycle() == [ST_ISSUED] and "발행 후 변경" not in rig.row()[B]
+
+
+def test_filed_pending_q_change_post_edit():
+    rig = pending(auto(), filed=True)
+    rig.row()[PRE] = "입구 찍힘"
+    assert rig.cycle() == [ST_POST_EDIT]
+    assert rig.row()[B].startswith(post_edit_tag("S 입구 찍힘 추가")) and rig.row()[P] == "30000"
+    assert rig.w.con.execute("SELECT requote FROM rows").fetchone() == (None,)
 
 
 # ---------------------------------------------------------------- post_quote_recheck: true (기본 켜짐) — 사람 단가 행
@@ -289,9 +307,9 @@ def test_recheck_on_by_default():
     assert load_config()["pricing"]["post_quote_recheck"] is True
 
 
-def test_recheck_h_small_keeps(monkeypatch):
+def test_recheck_h_small_keeps_when_ratio_set(monkeypatch):
     rig = human_edit()
-    recheck_on(monkeypatch)
+    chidae_ratio(monkeypatch)
     rig.row()[H] = "-0.1"  # 0.2% < 0.4%
     assert rig.cycle() == []
     assert rig.row()[S] == ST_QUOTED_EDIT and tag_re("H -0.1 추가").search(rig.row()[B])
@@ -312,28 +330,55 @@ def test_recheck_h_large_then_ok(monkeypatch):
     assert rig.row()[P] == "5000" and "사람 확인 | 연마량 -0.3 추가(구경 대비 0.6%) | 사람 수정 5000" in rig.row()[B]
 
 
-def test_recheck_h_on_d300_keeps(monkeypatch):
+def test_recheck_h_on_d300_keeps_when_ratio_set(monkeypatch):
     rig = human_edit(E300)
-    recheck_on(monkeypatch)
+    chidae_ratio(monkeypatch)
     rig.row()[H] = "-0.5"  # 0.17%
     assert rig.cycle() == [] and rig.row()[S] == ST_QUOTED_EDIT
 
 
-def test_recheck_e_edit_rechecks_s_edit_keeps(monkeypatch):
+def test_recheck_h_small_rechecks_by_default(monkeypatch):
+    rig = human_edit(E300)
+    recheck_on(monkeypatch)
+    rig.row()[H] = "-0.1"  # 0.03% — 크기와 상관없이
+    assert rig.cycle() == [ST_CHECK] and rig.row()[P] == "5000"
+    assert rig.row()[B].startswith(
+        "[가사 11/26 1/1] [연마량 -0.1 추가(구경 대비 0.0%) — 단가 재확인] 사람 단가 5,000 유지 | 사람 수정 5000")
+
+
+def test_recheck_h_delete_rechecks_by_default(monkeypatch):
     rig = human_edit()
     recheck_on(monkeypatch)
-    rig.row()[PRE] = "메모"
-    assert rig.cycle() == [] and rig.row()[S] == ST_QUOTED_EDIT
+    rig.row()[H] = "-0.3"
+    rig.cycle()
+    rig.row()[S] = "확인"
+    age_all(rig.w)
+    assert rig.cycle() == [ST_QUOTED_OK]
+    rig.row()[H] = ""
+    assert rig.cycle() == [ST_CHECK]
+    assert "[연마량 -0.3 삭제 — 단가 재확인] 사람 단가 5,000 유지" in rig.row()[B]
+
+
+def test_recheck_e_edit_rechecks(monkeypatch):
+    rig = human_edit()
+    recheck_on(monkeypatch)
     rig.row()[E] = E50B
     assert rig.cycle() == [ST_CHECK]
     assert "[사양 변경 — 단가 재확인] 사람 단가 5,000 유지 | 사람 수정 5000" in rig.row()[B]
 
 
-def test_human_s_change_keeps():
-    rig = human_ok()
+@pytest.mark.parametrize("make", [human_ok, human_edit], ids=["사람확인", "사람수정"])
+def test_human_q_change_rechecks_then_ok(make):
+    rig = make()
+    price = rig.row()[P]
     rig.row()[PRE] = "입구 찍힘"
-    assert rig.cycle() == [] and rig.row()[S] == ST_QUOTED_OK
+    assert rig.cycle() == [ST_CHECK] and rig.row()[P] == price  # 단가 유지, AI 안 부름
+    assert f"[사양 변경 — 단가 재확인] 사람 단가 {int(price):,} 유지 | " in rig.row()[B]
     assert tag_re("S 입구 찍힘 추가").search(rig.row()[B])
+    assert rig.cycle() == [] and rig.row()[S] == ST_CHECK  # 다음 바퀴 그대로
+    rig.row()[S] = "확인"
+    age_all(rig.w)
+    assert rig.cycle() == [ST_QUOTED_OK] and rig.row()[P] == price
 
 
 # ---------------------------------------------------------------- 자동 견적 행: 큰 변경 → 재견적
@@ -368,7 +413,8 @@ def requote(rig):
     return rig.cycle()
 
 
-def test_auto_h_small_keeps():
+def test_auto_h_small_keeps_when_ratio_set(monkeypatch):
+    chidae_ratio(monkeypatch)
     rig, ai = auto_note()
     rig.row()[H] = "-0.1"  # Ø50 대비 0.2% < 0.4%
     assert rig.cycle() == []
@@ -413,11 +459,52 @@ def test_auto_e_change_requotes_with_spec_note():
     assert "사양 변경 재견적 30,000→36,000 | " in rig.row()[B] and rig.row()[P] == "36000"
 
 
-def test_auto_s_change_keeps():
+def test_auto_h_small_requotes_by_default():
+    rig, ai = auto_note((31000, "high"))
+    rig.row()[H] = "-0.1"  # 0.2% — 크기와 상관없이 재견적
+    assert requote(rig) == [ST_QUOTED]
+    assert ai.notes[-1] == "연마량 -0.1 추가됨(구경 대비 0.2%), 치대 반영 (변경 전 견적 30,000원)"
+    assert rig.row()[P] == "31000" and "연마량 반영 재견적 30,000→31,000 | " in rig.row()[B]
+
+
+def test_auto_h_delete_requotes_by_default():
+    rig, ai = auto_note((32000, "high"))
+    rig.row()[H] = "-0.5"
+    assert requote(rig) == [ST_QUOTED]
+    rig.row()[H] = ""
+    assert requote(rig) == [ST_QUOTED]
+    assert ai.notes[-1] == "연마량 -0.5 삭제됨, 치대 없이 반영 (변경 전 견적 32,000원)"
+
+
+def test_auto_q_change_requotes():
+    rig, ai = auto_note((36000, "high"))
+    rig.row()[PRE] = "입구 찍힘"   # Q는 지문(hash_columns) 밖 — watch_vals로 잡음
+    assert requote(rig) == [ST_QUOTED]
+    assert ai.notes[-1] == "사양 변경됨(S 입구 찍힘 추가), 바뀐 사양 반영 (변경 전 견적 30,000원)"
+    assert rig.row()[P] == "36000" and "사양 변경 재견적 30,000→36,000 | " in rig.row()[B]
+    assert rig.w.con.execute("SELECT requote FROM rows").fetchone() == (None,)
+    assert rig.cycle() == [] and rig.row()[P] == "36000"  # 다음 바퀴 그대로 (재호출 없음)
+    assert len(ai.notes) == 2
+
+
+def test_auto_q_change_waits_for_settle():
+    """Q만 바뀌어도 안정화 대기 — 입력 중엔 확정·재견적 안 함."""
     rig, ai = auto_note()
+    rig.row()[PRE] = "입구"
+    assert rig.cycle() == [ST_TYPING]
     rig.row()[PRE] = "입구 찍힘"
-    assert rig.cycle() == []
-    assert (rig.row()[S], rig.row()[P]) == (ST_QUOTED, "30000") and tag_re("S 입구 찍힘 추가").search(rig.row()[B])
+    assert rig.cycle() == []          # 아직 입력중 (대기 다시 셈)
+    assert rig.row()[S] == ST_TYPING and ai.notes == [""]
+
+
+def test_auto_cleared_cells_restore_not_requote():
+    """상태·단가·산출근거 칸을 비우면 재계산이 아니라 지난 견적 복원 (AI 호출 없음)."""
+    rig, ai = auto_note()
+    rig.row()[S] = rig.row()[P] = rig.row()[B] = ""
+    rig.cycle()
+    age_all(rig.w)
+    rig.cycle()
+    assert (rig.row()[S], rig.row()[P]) == (ST_QUOTED, "30000")
     assert ai.notes == [""]
 
 
@@ -451,8 +538,16 @@ def test_prompt_states_change_note():
     assert "※ 견적완료 후 변경: 연마량 -0.5 추가됨(구경 대비 1.0%), 치대 반영 (변경 전 견적 30,000원)" in msg
 
 
-def test_stock_change_rules():
+def test_stock_change_default_any_size():
     r = CHIDAE_DEFAULTS
+    assert r["post_quote_chidae_ratio"] == 0 and load_config()["pricing"]["post_quote_chidae_ratio"] == 0
+    assert stock_change("", "-0.1", "Ø500", r) == ("연마량 -0.1 추가(구경 대비 0.0%)", True)
+    assert stock_change("-0.3", "", "Ø50", r) == ("연마량 -0.3 삭제", True)
+    assert stock_change("", "-0.05", "피스톤 2개", r) == ("연마량 -0.05 추가(구경 모름)", True)
+
+
+def test_stock_change_rules():
+    r = {**CHIDAE_DEFAULTS, "post_quote_chidae_ratio": 0.004}
     assert stock_change("", "-0.2", "Ø50 / 2개", r) == ("연마량 -0.2 추가(구경 대비 0.4%)", True)  # 경계 0.4% 포함
     assert stock_change("-0.1", "-0.3", "Ø50", r) == ("연마량 -0.1→-0.3(구경 대비 0.6%)", True)
     assert stock_change("-0.3", "", "Ø50", r) == ("연마량 -0.3 삭제", False)

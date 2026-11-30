@@ -155,13 +155,22 @@ def test_grace_then_bundle(tmp_path):
     assert f"[→ {path.name}]" in rig.row()[B]
 
 
-def test_grace_restarts_on_h_change():
+def test_grace_small_h_change_requotes_not_bundled():
     rig = Rig(E50).quoted().start()
     rig.cycle()
     rig.grace_over()
-    rig.row()[H] = "-0.1"  # 작은 H (0.2%) → 표시만, 그래도 유예 다시 셈
+    rig.row()[H] = "-0.1"  # 작은 H (0.2%)도 재견적 (post_quote_chidae_ratio 기본 0) → 파일에 안 담김
     assert rig.cycle(bundle=True) is None
-    assert rig.col(S) == [ST_PENDING] and rig.files() == []
+    assert rig.col(S) == [ST_TYPING] and rig.files() == []
+
+
+def test_grace_q_change_requotes_not_bundled():
+    rig = Rig(E50).quoted().start()
+    rig.cycle()
+    rig.grace_over()
+    rig.row()[PRE] = "내경 크롬 도금 추가"  # Q(세부정보)는 지문 밖이어도 사양 변경 → 재견적
+    assert rig.cycle(bundle=True) is None
+    assert rig.col(S) == [ST_TYPING] and rig.files() == []
 
 
 def test_grace_large_h_requotes_then_bundles_new_price(tmp_path):
@@ -246,14 +255,14 @@ def test_issued_e_change_post_edit_then_ok(tmp_path):
     assert rig.col(S) == [ST_ISSUED]
 
 
-def test_issued_s_change_only_tags(tmp_path):
+def test_issued_q_change_post_edit(tmp_path):
     rig, _ = filed(tmp_path)
     rig.row()[AUTHOR] = "AI"
     rig.cycle()
     rig.row()[PRE] = "입구 찍힘"
     rig.cycle()
-    assert rig.col(S) == [ST_ISSUED]
-    assert "S 입구 찍힘 추가]" in rig.row()[B] and "발행 후 변경" not in rig.row()[B]
+    assert rig.col(S) == [ST_POST_EDIT]
+    assert rig.row()[B].startswith("[발행 후 변경: ") and "입구 찍힘 추가]" in rig.row()[B]
 
 
 def test_close_while_post_edit_keeps_flag_until_ok(tmp_path):

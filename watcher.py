@@ -205,16 +205,18 @@ def status_cell(status: str, note: str = "") -> str:
 # 어느 칸이 바뀌었는지 알려고 행마다 이 칸들의 마지막 값을 rows.watch_vals(JSON)에 둔다.
 WATCH_SPEC = ("main_msg", "spec_qty", "difficulty")   # D·E·F: 사양
 WATCH_STOCK = "stock_removal"                         # H: 연마량/치대
-WATCH_NOTES = {"pre_note": "세부정보"}  # Q 물품 세부 정보 (2026-11-30 S→Q) — 단가 무관, 표시만
+WATCH_NOTES = {"pre_note": "세부정보"}  # Q 물품 세부 정보 (2026-11-30 S→Q) — 지시문·사양 메모: D·E·F와 같은 대접
 WATCH_FIELDS = (*WATCH_SPEC, WATCH_STOCK, *WATCH_NOTES)
-PRICE_FIELDS = (*WATCH_SPEC, WATCH_STOCK)            # 단가에 영향 주는 칸 (D·E·F·H) — Q는 표시만
+REQUOTE_SPEC = (*WATCH_SPEC, *WATCH_NOTES)           # '사양 변경' 칸 (D·E·F·Q) — 자동 행 재견적 / 사람 행 재확인
+PRICE_FIELDS = (*WATCH_SPEC, WATCH_STOCK, *WATCH_NOTES)  # 단가에 영향 주는 칸 (D·E·F·H·Q) — 발행 후 변경·유예 다시 셈
 # 사람 단가를 유지한 채 재확인을 요청한 표시 (산출근거 맨 앞, 묶음 표시 뒤). 사람이 '확인'/비우면 pricer가
 # 견적완료(사람확인), 단가를 고치면 견적완료(사람수정) — 가견적 표시 '[가견적-…]'과 같은 대접
 RECHECK_RE = re.compile(r"^\[([^\[\]]*) — 단가 재확인\](?: 사람 단가 [\d,/]+ 유지)?(?: \| |\s*$)")
-CHIDAE_DEFAULTS = {"post_quote_recheck": True,          # 사양·큰 치대 변경: 자동 행 재견적, 사람 단가 행 견적확인필요
-                   "post_quote_chidae_ratio": 0.004,   # |치대| ÷ 구경 이 이상이면 재확인
-                   "post_quote_chidae_mm": 1.0,         # 또는 |치대| 이 이상(mm)이면 재확인
-                   "post_quote_chidae_nodia_mm": 0.2}   # 구경을 모르면 |치대| 이 이상(mm)이면 재확인
+CHIDAE_DEFAULTS = {"post_quote_recheck": True,          # 사양·연마량 변경: 자동 행 재견적, 사람 단가 행 견적확인필요
+                   "post_quote_chidae_ratio": 0,        # 0(기본) = H 변경은 크기와 상관없이 재견적/재확인.
+                   #   0보다 크면: |치대| ÷ 구경 이 이상일 때만 (아래 mm·nodia_mm 기준도 함께), 미만은 표시만
+                   "post_quote_chidae_mm": 1.0,         # (ratio > 0일 때) 또는 |치대| 이 이상(mm)이면 재확인
+                   "post_quote_chidae_nodia_mm": 0.2}   # (ratio > 0일 때) 구경을 모르면 |치대| 이 이상(mm)이면 재확인
 # 산출근거 끝의 변경 표시 "[변경 11/27 14:05: H -0.3 추가]" — 한 행에 최근 CHANGE_TAG_KEEP개까지 누적
 HUMAN_BASIS_RE = re.compile(r"^사람 (?:수정|확인)")  # 사람 확정 행의 산출근거 머리 (pricer와 같음)
 CHANGE_TAG_RE = re.compile(r"\[변경 [^\[\]]*\]")
@@ -269,11 +271,13 @@ def _blank_stock(v: str) -> bool:
 
 
 def stock_change(old: str, new: str, spec_text: str, rules: dict) -> tuple[str, bool]:
-    """H(연마량/치대) 변경 → (설명, 재확인 필요). 구경(spec_text의 Ø 중 가장 작은 것) 대비 |치대|가
-    ratio 이상이거나 mm 이상이면 재확인. 구경을 모르면 nodia_mm 기준. 값을 못 읽으면 재확인. 지우면 설명만."""
+    """H(연마량/치대) 변경 → (설명, 재확인 필요). post_quote_chidae_ratio ≤ 0(기본)이면 크기와 상관없이
+    (삭제 포함) 재확인. ratio > 0이면: 구경(spec_text의 Ø 중 가장 작은 것) 대비 |치대|가 ratio 이상이거나
+    mm 이상이면 재확인, 구경을 모르면 nodia_mm 기준, 값을 못 읽으면 재확인, 지우면 설명만."""
     old, new = (old or "").strip(), (new or "").strip()
+    always = float(rules.get("post_quote_chidae_ratio") or 0) <= 0
     if _blank_stock(new):
-        return f"연마량 {old} 삭제", False
+        return f"연마량 {old} 삭제", always
     desc = f"연마량 {new} 추가" if _blank_stock(old) else f"연마량 {old}→{new}"
     v = parse_chidae(new)
     if v is None:
@@ -281,14 +285,16 @@ def stock_change(old: str, new: str, spec_text: str, rules: dict) -> tuple[str, 
     dias = [d for d in parse_dias(spec_text) if d > 0]
     if dias:
         ratio = v / min(dias)
-        need = ratio >= float(rules["post_quote_chidae_ratio"]) - 1e-12 or v >= float(rules["post_quote_chidae_mm"])
+        need = always or ratio >= float(rules["post_quote_chidae_ratio"]) - 1e-12             or v >= float(rules["post_quote_chidae_mm"])
         return f"{desc}(구경 대비 {ratio * 100:.1f}%)", need
-    return f"{desc}(구경 모름)", v >= float(rules["post_quote_chidae_nodia_mm"]) - 1e-12
+    return f"{desc}(구경 모름)", always or v >= float(rules["post_quote_chidae_nodia_mm"]) - 1e-12
 
 
 def stock_note(old: str, new: str, desc: str) -> str:
     """재견적 AI 프롬프트에 넣을 연마량 변경 한 줄: '연마량 -0.5 추가됨(구경 대비 1.0%), 치대 반영'."""
     old, new = (old or "").strip(), (new or "").strip()
+    if _blank_stock(new):
+        return f"연마량 {old} 삭제됨, 치대 없이 반영"
     head = f"연마량 {new} 추가됨" if _blank_stock(old) else f"연마량 {old}→{new} 변경됨"
     m = re.search(r"\([^()]*\)$", desc)
     return f"{head}{m.group(0) if m else ''}, 치대 반영"
@@ -1359,7 +1365,7 @@ class Watcher:
                     if e["pq"]["requote"]:  # pricer가 확정 때 읽어 AI 프롬프트·산출근거에 씀
                         self.con.execute("UPDATE rows SET requote=? WHERE row_id=?",
                                          (json.dumps(e["pq"]["requote"], ensure_ascii=False), e["row_id"]))
-            # 파일 담기 유예 중(명세표발행대기, 파일 전) 단가 칸(D·E·F·H)이 바뀜 → 유예를 처음부터 다시 셈
+            # 파일 담기 유예 중(명세표발행대기, 파일 전) 단가 칸(D·E·F·H·Q)이 바뀜 → 유예를 처음부터 다시 셈
             if not filed and any(e["status"] == ST_PENDING and not e["protect"] and e["watch_diff"]
                                  and any(f in e["watch_diff"] for f in price_fields) for e in entries):
                 self.con.execute("UPDATE rows SET pending_at=? WHERE block_id=? AND status=?",
@@ -1408,8 +1414,8 @@ class Watcher:
                     # 파일에 담긴 명세표발행대기·발행완료·발행후수정-확인: 재견적 없음 (변경은 post_edit_step이 표시)
                     row_changed = False
                 elif e["final"]:  # 견적완료(·파일 전 명세표발행대기): 다른 행이 바뀌어도, 자기 칸이 바뀌어도 그대로
-                    # 자동 견적 행의 큰 변경(requote)만 입력중 → 확정 → 재견적
-                    row_changed = e["changed"] and (not e["pq"] or bool(e["pq"]["requote"]))
+                    # 자동 견적 행의 큰 변경(requote)만 입력중 → 확정 → 재견적 (Q만 바뀌면 지문은 그대로여도)
+                    row_changed = bool(e["pq"]["requote"]) if e["pq"] else e["changed"]
                 row_changed = row_changed and not client_fix
                 new_status = self.decide_status(
                     label, e["rownum"], e["client_log"], e["author"], status, row_changed,
@@ -1746,6 +1752,11 @@ class Watcher:
                 f: (watch_prev[f], v) for f, v in watch_now.items() if f in watch_prev and watch_prev[f] != v}
             # 재시작 첫 바퀴 + 지문 그대로 → 보호 (상태·쓰기 없음). 감시 칸 기억도 다음 바퀴까지 그대로 둠
             protect = first and rec is not None and not changed
+            if watch_diff and not changed and not protect and any(f in watch_diff for f in WATCH_NOTES):
+                # Q(지문 밖) 변경도 '방금 바뀜' — 재견적으로 갈 때 안정화 대기를 지금부터 셈
+                last_change = now
+                self.con.execute("UPDATE rows SET last_change=? WHERE row_id=?",
+                                 (last_change.isoformat(timespec="seconds"), row_id))
             watch_store = (db_watch if protect and db_watch else
                            json.dumps(watch_now, ensure_ascii=False) if diff_fields else None)
             self.con.execute(
@@ -2024,13 +2035,14 @@ class Watcher:
         """견적완료 이후 행(post_quote_final)의 D·E·F·H·Q 변경 → 산출근거 끝에 '[변경 11/27 14:05: H -0.3 추가]'.
         None = 해당 없음 (변경 없음, 또는 지문 변경이 이 칸들이 아님 — 거래처 칸 등 → 예전 규칙).
         dict: changes(바뀐 칸 설명), recheck(견적확인필요로), reasons(재확인 사유), body(산출근거 본문 → 새 본문).
-        post_quote_recheck(기본 켜짐)이면 '큰 변경' = D·E·F 변경, 또는 H 변경이 |치대|÷구경 ≥ ratio 또는 ≥ mm
-        (구경 모르면 nodia_mm). 큰 변경이 생기면:
+        post_quote_recheck(기본 켜짐)이면 '큰 변경' = D·E·F·Q 변경, 또는 H 변경(post_quote_chidae_ratio 0(기본)이면
+        크기와 상관없이, 0보다 크면 |치대|÷구경 ≥ ratio 또는 ≥ mm, 구경 모르면 nodia_mm). Q는 지문(hash_columns)
+        밖이라 지문이 그대로여도 watch_vals 비교로 잡는다. 큰 변경이 생기면:
         - 자동 견적 행(견적완료, 사람 라벨 없음) → requote: 입력중→확정을 거쳐 pricer가 재견적
           (AI 프롬프트에 '연마량 -0.5 추가됨, 치대 반영', high면 새 단가로 견적완료, 아니면 견적확인필요)
         - 사람 단가 행 → '[사양 변경 — 단가 재확인] 사람 단가 N 유지' / '[연마량 -0.5 추가(구경 대비 0.8%) — 단가 재확인]'
           + 견적확인필요. 예전 DB(watch_vals 없음)라 어느 칸인지 모름 → '[내용 변경 — 단가 재확인]'
-        Q 변경, 기준 미만 H 변경, 파일에 담긴 명세표발행대기·발행완료 행은 표시만 (발행후수정-확인은 post_edit_step).
+        (ratio > 0일 때) 기준 미만 H 변경, 파일에 담긴 명세표발행대기·발행완료 행은 표시만 (발행후수정-확인은 post_edit_step).
         파일에 아직 안 담긴 명세표발행대기(담기 유예 중)는 e['pq_status'](명세표발행대기 전 상태)로 판정."""
         diff = e["watch_diff"]
         basis = e["row"][cols["basis"] - 1] if "basis" in cols else ""
@@ -2046,7 +2058,7 @@ class Watcher:
             if human:
                 reasons.append("내용 변경")
         else:
-            spec = [f for f in WATCH_SPEC if f in diff]
+            spec = [f for f in REQUOTE_SPEC if f in diff]   # D·E·F·Q
             stock = WATCH_STOCK in diff
             other = e["changed"] and not (spec or stock)  # 지문은 바뀌었는데 사양·연마량 칸이 아님 (거래처 칸 등)
             if not human and (not diff or other):
@@ -2100,7 +2112,7 @@ class Watcher:
           마감됐으면 명세표발행완료(AI), 아니면 명세표발행대기)로 돌아가고 변경 설명을 지움.
         - 파일에 담긴 명세표발행대기·명세표발행완료(AI)·발행후수정-확인 행의 단가 칸(D·E·F·H, 파이프는 품목 칸)·거래처 칸이
           바뀌었거나, 파일에 담긴 묶음에 줄이 새로 붙음 → 재견적 없이 발행후수정-확인 + 변경 설명(rows.post_edit_note)
-          누적. Q 등 단가와 무관한 칸은 여기서 보지 않음 (산출근거 끝 '[변경 …]' 표시만)."""
+          누적. 단가 칸은 D·E·F·H·Q (PRICE_FIELDS)."""
         rid = e["row_id"]
         if e["db_status"] == ST_POST_EDIT and status == "":
             back = e["pre_edit"] or (ST_ISSUED if filed and filed[2] else ST_PENDING)

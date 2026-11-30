@@ -63,10 +63,10 @@ common:
 #   발행 조건(묶음 단위): 모든 품목 행 견적완료(또는 견적확인필요 + 사람 단가) + 작성자 빈칸 + 기존건 아님
 #   + 모든 행 발행 트리거 칸(시트 설정 issue_trigger) TRUE + 그중 하나 이상 FALSE→TRUE를 에이전트가 봄
 #   → 묶음 전체 '명세표발행대기'. 처음 봤을 때 이미 TRUE인 행은 전환이 아님(기존건).
-#   담기 유예 bundle_grace_min: 명세표발행대기가 된 뒤 이 시간 안에 H·D·E·F가 바뀌면 견적완료 이후 변경 규칙
-#   (연마량 ≥0.4% 재견적 등)을 적용하고 유예를 다시 셈. 유예가 지난 묶음만 bundle_interval_min마다(또는 agent.py issue)
+#   담기 유예 bundle_grace_min: 명세표발행대기가 된 뒤 이 시간 안에 D·E·F·H·Q가 바뀌면 견적완료 이후 변경 규칙
+#   (자동 행 재견적 등)을 적용하고 유예를 다시 셈. 유예가 지난 묶음만 bundle_interval_min마다(또는 agent.py issue)
 #   outbox_dir/YYYYMMDD_HHMM.xls로. 업로드 후 작성자를 AI로 → 묶음 전체 명세표발행완료(AI).
-#   파일에 담긴 뒤·발행완료 뒤 단가 칸 변경 → 발행후수정-확인 (WARNING, Q(세부정보) 등 단가와 무관한 칸은 표시만).
+#   파일에 담긴 뒤·발행완료 뒤 단가 칸 변경 → 발행후수정-확인 (WARNING, 단가 칸 = D·E·F·H·Q).
 issue:
   # file: outbox 파일만 만듦(1단계 — 사람이 업로드 후 작성자 AI) / web: 파일을 만들면 바로 경리나라 웹에 자동 업로드
   #   (issuer/web_mode.py — 성공: 명세표발행완료(AI)·명세표번호·작성자 AI·색 web_color, 실패·불명: 파일·상태 그대로 + 산출근거
@@ -130,16 +130,17 @@ pricing:
   # directive_ai_high: true면 자유 지시 AI 결과도 high(견적완료) 허용
   directive_ai_high: false
   # 견적완료 이후 변경 (watcher): 산출근거 끝에 '[변경 11/27 14:05: H -0.3 추가]'(최근 3개)는 항상 붙음.
-  # post_quote_recheck: true(기본)면 '큰 변경' = D·E·F 변경, 또는 H 치대가 아래 기준 이상일 때:
+  # post_quote_recheck: true(기본)면 '큰 변경' = D·E·F·Q 변경, 또는 H 변경(post_quote_chidae_ratio 0이면 크기 무관):
   #   자동 견적 행(견적완료) → 재견적 (AI 프롬프트에 '연마량 -0.5 추가됨, 치대 반영'). high → 새 단가로 견적완료
   #     + 산출근거 '연마량 반영 재견적 25,000→32,000', 아니면 견적확인필요
   #   사람 단가 행(견적완료(사람확인/사람수정)) → 단가 유지 + 견적확인필요 '[연마량 -0.5 추가(구경 대비 0.8%) — 단가 재확인]'
   #     / '[사양 변경 — 단가 재확인]'
-  #   Q 변경·기준 미만 H·명세표발행대기 이후 행은 표시만. false면 모든 행 표시만.
+  #   파일에 담긴 명세표발행대기·발행완료 행은 발행후수정-확인. false면 모든 행 표시만.
   post_quote_recheck: true
-  post_quote_chidae_ratio: 0.004    # |치대| ÷ 구경 ≥ 0.4%
-  post_quote_chidae_mm: 1.0         # 또는 |치대| ≥ 1mm
-  post_quote_chidae_nodia_mm: 0.2   # 구경을 모르면 |치대| ≥ 0.2mm
+  post_quote_chidae_ratio: 0        # 0 = H 변경은 크기와 상관없이 재견적/재확인 (삭제 포함).
+  #   0보다 크면(예 0.004) |치대| ÷ 구경 ≥ 그 값 또는 아래 mm 기준일 때만, 미만은 '[변경 …]' 표시만
+  post_quote_chidae_mm: 1.0         # (ratio > 0일 때) 또는 |치대| ≥ 1mm
+  post_quote_chidae_nodia_mm: 0.2   # (ratio > 0일 때) 구경을 모르면 |치대| ≥ 0.2mm
 
 # 묶음(block) 규칙 — 두 시트 공통 (watcher.py)
 #   날짜 칸이 있는 행 = 묶음 첫 행. 거래처는 이 행의 거래처 칸에서만 해석(별칭표 config/client_aliases.yaml
@@ -187,7 +188,7 @@ sheets:
       client_sms: 14              # N 거래처 문자 알림
       shipped: 15                 # O 출고완료
       sms_status: 16              # P 전송결과
-      pre_note: 17                # Q 물품 세부 정보 (지시문·AI 입력·변경 표시 — 단가 무관)
+      pre_note: 17                # Q 물품 세부 정보 (지시문·AI 입력 — 견적 후 변경 시 D·E·F처럼 재견적)
       work_start_time: 18         # R 작업시작시간
       work_duration: 19           # S 총작업시간
       status: 20                  # T 상태
@@ -199,7 +200,7 @@ sheets:
     #   그 탭은 처리 중단 + ERROR + 오류 문자 (열을 옮겼는데 이 파일을 안 고친 경우 엉뚱한 칸에 쓰지 않게)
     header_check: {status: 상태, row_id: 행ID, author: 거래명세표, inspection: 검수완료, unit_price: 단가,
                    shipped: 출고완료}
-    # 지문 = B·D·E·F·H (거래처·사양·연마량). 감시(watch_vals) = D·E·F·H + Q(세부정보 — 표시만)
+    # 지문 = B·D·E·F·H (거래처·사양·연마량). 감시(watch_vals) = D·E·F·H·Q (Q는 지문 밖이지만 바뀌면 재견적 조건)
     hash_columns: [client, main_msg, spec_qty, difficulty, stock_removal]
     item_columns: [spec_qty, main_msg]   # 하나라도 있으면 품목 행, 없으면 메모 행
     # 발행 트리거 = K 검수완료 후 거래명세표 출력 (관리자 — 대표·고문이 '다 확정됐다, 명세표 뽑아라'로 누름).
