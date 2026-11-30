@@ -574,9 +574,11 @@ class Issuer:
 MANUAL_STATUS = "사람 업로드"
 
 
-def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: str | None = None) -> str:
+def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: str | None = None,
+                   no_file: bool = False) -> str:
     """사람이 1단계로 이미 업로드한 outbox 파일 정리: data/outbox/<파일> → data/outbox/uploaded/manual_<파일>,
-    issue_files.auto_status='사람 업로드'. 시트·상태는 건드리지 않음. → 결과 한 줄."""
+    issue_files.auto_status='사람 업로드'. 시트·상태는 건드리지 않음. → 결과 한 줄.
+    no_file: 파일이 이미 없어도(사람이 옮기거나 지움) issue_files 만 '사람 업로드'로 표시 (경리나라 확인 없음)."""
     from gyeongri import record
     name = Path(file_name).name
     src = outbox / name
@@ -584,10 +586,19 @@ def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: s
     dest = dest_dir / f"manual_{name}"
     if dest.exists():
         return f"{name}: 이미 정리됨 ({dest})"
-    if not src.exists():
-        return f"{name}: outbox에 파일 없음 — 건너뜀"
     record.require_upload_columns(con)
-    known = con.execute("SELECT 1 FROM issue_files WHERE file_name=?", (name,)).fetchone()
+    known = con.execute("SELECT auto_status FROM issue_files WHERE file_name=?", (name,)).fetchone()
+    if not src.exists():
+        if not no_file:
+            return f"{name}: outbox에 파일 없음 — 건너뜀 (파일 없이 '사람 업로드'로 표시하려면 --no-file)"
+        if not known:
+            return f"{name}: issue_files 기록 없음 — 표시할 것 없음"
+        if known[0] == MANUAL_STATUS:
+            return f"{name}: 이미 '사람 업로드'"
+        con.execute("UPDATE issue_files SET auto_status=?, auto_step=?, auto_at=? WHERE file_name=?",
+                    (MANUAL_STATUS, "파일 없음", now or now_iso(), name))
+        con.commit()
+        return f"{name}: 파일 없음 — issue_files '{known[0] or '-'}' → '{MANUAL_STATUS}' 표시"
     dest_dir.mkdir(parents=True, exist_ok=True)
     src.replace(dest)
     if known:
@@ -597,10 +608,13 @@ def archive_manual(con: sqlite3.Connection, outbox: Path, file_name: str, now: s
     return f"{name} → {dest}" + ("" if known else "  (issue_files 기록 없음 — 파일만 옮김)")
 
 
-def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web) -> tuple[int, list[str]]:
+def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web,
+                    write_numbers=None) -> tuple[int, list[str]]:
     """outbox archive 안전장치: 파일 안 각 명세표(묶음: 명세표 일자·사업자번호·합계)를 경리나라 목록에서 찾아 본다.
     찾은 것은 issue_file_blocks.statement_no 기록, 파일의 명세표가 모두 있으면 그때만 '사람 업로드'로 옮김(archive_manual).
     하나라도 없으면 파일은 outbox에 그대로 + '경리나라에 없음 — gyeongri upload 필요'. web = 로그인된 GyeongriWeb(또는 가짜).
+    write_numbers(blocks) — 번호를 찾은(또는 이미 기록된) 묶음을 시트 명세표번호 칸(W)에 쓰는 함수 → {시트/탭: [(셀, 값)]}
+    (record.write_sheets numbers_only). 시트 쓰기 실패는 경고 줄만 (DB 기록·파일 정리는 그대로).
     → (종료 코드 0 = 모두 정리, 1 = 남은 것·실패, 출력 줄들)."""
     from gyeongri import record
     from gyeongri.web import StepResult
@@ -618,6 +632,7 @@ def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web
             rc = 1
             continue
         missing = 0
+        numbered = []
         out.append(f"{name}: 명세표 {len(blocks)}장 경리나라 목록 확인")
         for b in blocks:
             total = int(b.get("supply") or 0) + int(b.get("tax") or 0)
@@ -625,6 +640,7 @@ def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web
             have = con.execute("SELECT statement_no FROM issue_file_blocks WHERE block_id=?", (b["block_id"],)).fetchone()
             if have and have[0]:
                 out.append(f"  ✓ {label} → 이미 기록된 명세표번호 {have[0]}")
+                numbered.append({**b, "no": str(have[0])})
                 continue
             found = web.find_statements(b["block_date"], b.get("reg_no") or b["client"], total)
             if isinstance(found, StepResult):
@@ -640,6 +656,15 @@ def archive_checked(con: sqlite3.Connection, outbox: Path, names: list[str], web
             con.execute("UPDATE issue_file_blocks SET statement_no=? WHERE block_id=?", (str(hit["no"]), b["block_id"]))
             con.commit()
             out.append(f"  ✓ {label} → 명세표번호 {hit['no']} 기록")
+            numbered.append({**b, "no": str(hit["no"])})
+        if numbered and write_numbers is not None:
+            try:
+                cells = write_numbers(numbered)
+                out.append("  시트 명세표번호: " + (", ".join(f"{k} {a}={v}" for k, cs in cells.items() for a, v in cs)
+                                                  or "쓴 셀 없음 (행 이동·삭제 또는 같은 값)"))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("outbox archive: 시트 명세표번호 쓰기 실패 {}: {}", name, e)
+                out.append(f"  ! 시트 명세표번호 쓰기 실패: {type(e).__name__}: {e} (DB엔 기록됨)")
         if missing:
             rc = 1
             out.append(f"  → {missing}장 경리나라에 없음 — 파일은 outbox에 그대로 (python agent.py gyeongri upload "
@@ -664,7 +689,7 @@ def old_pending(con: sqlite3.Connection, hours: float = 24, now: datetime | None
         rows = con.execute(
             "SELECT b.block_id, b.client FROM issue_file_blocks b JOIN issue_files f ON f.file_name=b.file_name"
             " WHERE b.statement_no IS NULL AND b.issued_at IS NULL AND b.removed_at IS NULL AND f.created_at < ?"
-            " ORDER BY f.created_at", (cut,)).fetchall()
+            " AND COALESCE(f.auto_status, '') != ? ORDER BY f.created_at", (cut, MANUAL_STATUS)).fetchall()
     except sqlite3.OperationalError:   # statement_no 열 없는 예전 DB
         rows = []
     for bid, client in rows:

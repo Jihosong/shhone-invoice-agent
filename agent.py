@@ -7,7 +7,8 @@
     python agent.py issue       # 한 바퀴 돌고 명세표발행대기 묶음을 data/outbox/YYYYMMDD_HHMM.xls 한 파일로
     python agent.py issue --dry-run  # 파일만 임시 폴더에 (시트·DB 안 건드림)
     python agent.py outbox      # outbox 파일별 포함 묶음·상태
-    python agent.py outbox archive <파일…>  # 경리나라 목록에 실제로 있으면(명세표마다 확인·번호 기록) → uploaded/manual_<파일>, '사람 업로드'
+    python agent.py outbox archive <파일…>  # 경리나라 목록에 실제로 있으면(명세표마다 확인·번호 기록·시트 W열) → uploaded/manual_<파일>, '사람 업로드'
+    python agent.py outbox archive --no-file <파일…>  # 파일이 이미 없으면 issue_files 만 '사람 업로드' (경리나라 확인 없음)
     python agent.py aliases check     # config/client_aliases.yaml 검사 (틀린 줄 표시)
     python agent.py aliases suggest   # 시트의 미해석 거래처 → 마스터 후보 (yaml 주석 형식)
     python agent.py clients find <검색어>  # 마스터 이름 부분일치: 정식명/사업자번호/최근거래/올해 건수
@@ -265,18 +266,32 @@ def cmd_outbox(args: argparse.Namespace) -> None:
     if args.action == "archive":
         # 안전장치: 파일 안 명세표가 경리나라 목록에 실제로 있는 것만 '사람 업로드'로 (화면 필요 — SSH면 desktop_run)
         import sys
+        from pathlib import Path
 
         import desktop_run
         from gyeongri.web import GyeongriWeb, headless_session
         from issuer.outbox import archive_checked
         if not args.files:
-            raise SystemExit("사용: agent.py outbox archive <파일…>")
+            raise SystemExit("사용: agent.py outbox archive [--no-file] <파일…>")
+        outbox = Issuer(watcher.load_config(), con).outbox_dir()
+        if getattr(args, "no_file", False):
+            # 파일이 이미 없는 것(사람이 옮기거나 지움): 경리나라 확인 없이 issue_files 만 '사람 업로드'로 — 화면·잠금 불필요
+            from issuer.outbox import archive_manual
+            rc = 0
+            for f in args.files:
+                if (outbox / Path(f).name).exists():
+                    print(f"{Path(f).name}: outbox에 파일이 있음 — --no-file 없이 실행 (경리나라 목록 확인 후 정리)")
+                    rc = 1
+                    continue
+                print(archive_manual(con, outbox, f, no_file=True))
+            sys.exit(rc)
         if headless_session():
             print("화면 없음(SSH·세션 0) — 경리나라 목록 확인이 필요해 거부. "
                   + desktop_run.hint("outbox archive " + " ".join(args.files)))
             sys.exit(1)
-        outbox = Issuer(watcher.load_config(), con).outbox_dir()
         web = GyeongriWeb()
+        cfg = watcher.load_config()
+        from gyeongri import record
         try:
             res = web.open()
             if res.ok:
@@ -284,7 +299,8 @@ def cmd_outbox(args: argparse.Namespace) -> None:
             if not res.ok:
                 print(f"경리나라 로그인 실패 [{res.data.get('step', '')}] {res.note} — 아무것도 옮기지 않음")
                 sys.exit(1)
-            rc, lines = archive_checked(con, outbox, args.files, web)
+            rc, lines = archive_checked(con, outbox, args.files, web,
+                                        write_numbers=lambda bs: record.write_sheets(con, cfg, bs, numbers_only=True))
         finally:
             web.detach()
         for line in lines:
@@ -648,6 +664,8 @@ def main() -> None:
     p_ob = sub.add_parser("outbox", help="outbox 파일별 포함 묶음·상태 / archive <파일…>: 사람이 올린 파일 정리")
     p_ob.add_argument("action", nargs="?", help="archive: data/outbox/uploaded/manual_<파일>로 옮기고 '사람 업로드' 표시")
     p_ob.add_argument("files", nargs="*")
+    p_ob.add_argument("--no-file", action="store_true",
+                      help="archive: 파일이 이미 없어도 issue_files 를 '사람 업로드'로 표시 (경리나라 확인 없음)")
     p_ob.set_defaults(func=cmd_outbox)
     p_al = sub.add_parser("aliases", help="거래처 별칭표").add_subparsers(dest="aliases_cmd", required=True)
     p_chk = p_al.add_parser("check", help="client_aliases.yaml 검사")
@@ -758,7 +776,8 @@ def gyeongri_lock_owner(args: argparse.Namespace) -> str | None:
     """이 명령이 경리나라를 쓰면 잠금 owner 이름('cli gyeongri upload'), 아니면 None."""
     if args.command == "gyeongri" and getattr(args, "gyeongri_cmd", None) in GY_LOCK_CMDS:
         return f"cli gyeongri {args.gyeongri_cmd}"
-    if args.command == "outbox" and getattr(args, "action", None) == "archive" and getattr(args, "files", None):
+    if (args.command == "outbox" and getattr(args, "action", None) == "archive" and getattr(args, "files", None)
+            and not getattr(args, "no_file", False)):
         return "cli outbox archive"
     return None
 

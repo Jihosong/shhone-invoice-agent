@@ -74,3 +74,72 @@ def test_old_pending_and_summary(tmp_path):
     st = {"quotes": {"자동": 0, "확인": 0, "수정": 0}, "files": 0, "sheets": 0, "pending": {}, "ai_calls": 0,
           "ai_cost": 0.0, "errors": 0, "old_pending": old_pending(con)}
     assert "오래된 발행대기 2건(가사, 다사)" in notifier.summary_text(datetime.now().date(), st)
+
+
+# ---------------------------------------------------------------- --no-file · 시트 W열
+from issuer.outbox import archive_manual  # noqa: E402
+
+
+def test_no_file_marks_manual_without_file(tmp_path):
+    con = setup_db(tmp_path, [("b1", "가사", "111-11-11111", 1000)])
+    con.execute("UPDATE issue_files SET auto_status='실패', auto_step='로그인'")
+    (tmp_path / "f.xls").unlink()
+    assert "파일 없음 — 건너뜀" in archive_manual(con, tmp_path, "f.xls")       # 옵션 없으면 그대로
+    assert con.execute("SELECT auto_status FROM issue_files").fetchone() == ("실패",)
+    msg = archive_manual(con, tmp_path, "f.xls", no_file=True)
+    assert msg == "f.xls: 파일 없음 — issue_files '실패' → '사람 업로드' 표시"
+    assert con.execute("SELECT auto_status, auto_step FROM issue_files").fetchone() == ("사람 업로드", "파일 없음")
+    assert archive_manual(con, tmp_path, "f.xls", no_file=True) == "f.xls: 이미 '사람 업로드'"
+    assert "기록 없음" in archive_manual(con, tmp_path, "zz.xls", no_file=True)
+
+
+def test_no_file_excluded_from_old_pending(tmp_path):
+    con = setup_db(tmp_path, [("b9", "다사", "333-33-33333", 500)], created="2026-11-28T09:00:00")
+    assert old_pending(con) == ["다사"]
+    (tmp_path / "f.xls").unlink()
+    archive_manual(con, tmp_path, "f.xls", no_file=True)
+    assert old_pending(con) == []   # 사람이 올렸다고 표시한 파일은 미업로드로 안 셈
+
+
+def test_archive_writes_numbers_to_sheet(tmp_path):
+    con = setup_db(tmp_path, [("b1", "가사", "111-11-11111", 1000), ("b2", "나사", "222-22-22222", 2000)])
+    con.execute("UPDATE issue_file_blocks SET statement_no='N0' WHERE block_id='b2'")   # 아침에 번호만 기록됨
+    got = []
+
+    def write(blocks):
+        got.extend((b["block_id"], b["no"], b["row_ids"]) for b in blocks)
+        return {"imgagong/당월": [("W12", b["no"]) for b in blocks]}
+
+    rc, out = archive_checked(con, tmp_path, ["f.xls"], FakeWeb([{"no": "N1", "total": 1000}]), write_numbers=write)
+    assert rc == 0 and got == [("b1", "N1", ["b1"]), ("b2", "N0", ["b2"])]
+    assert "  시트 명세표번호: imgagong/당월 W12=N1, imgagong/당월 W12=N0" in out
+
+
+def test_archive_sheet_write_failure_is_warning_only(tmp_path):
+    con = setup_db(tmp_path, [("b1", "가사", "111-11-11111", 1000)])
+
+    def boom(blocks):
+        raise RuntimeError("시트 안 열림")
+
+    rc, out = archive_checked(con, tmp_path, ["f.xls"], FakeWeb([{"no": "N1", "total": 1000}]), write_numbers=boom)
+    assert rc == 0 and (tmp_path / "uploaded" / "manual_f.xls").exists()
+    assert any("시트 명세표번호 쓰기 실패" in line for line in out)
+
+
+def test_write_sheets_numbers_only():
+    """numbers_only: 명세표번호 칸만 (상태·작성자 안 씀)."""
+    con = sqlite3.connect(":memory:")
+    schema.migrate(con)
+    con.execute("INSERT INTO rows(row_id, row_number, status) VALUES('abcd1234', 5, '견적완료')")
+    cols = {"client": 2, "author": 12, "status": 20, "statement_no": 23, "row_id": 24}
+    cfg = {"sheets": {"imgagong": {"columns": cols, "data_start_row": 3, "hash_columns": ["client"]}}}
+
+    from tests.test_status_rename_cycle import RecWS
+    rows = [[""] * 24 for _ in range(4)]   # 2~5행
+    rows[3][23] = "abcd1234"
+    ws = RecWS(rows, [""] * 24)
+    ws.title = "당월"
+    out = record.write_sheets(con, cfg, [{"sheet": "imgagong", "tab": "당월", "no": "N1", "row_ids": ["abcd1234"]}],
+                              wss={"imgagong": ws}, numbers_only=True)
+    assert [(u["range"], u["values"][0][0]) for b in ws.batches for u in b] == [("W5", "N1")]
+    assert out == {"imgagong/당월": [("W5", "N1")]}

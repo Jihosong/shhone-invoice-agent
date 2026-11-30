@@ -308,7 +308,12 @@ python agent.py outbox            # 파일별 포함 묶음·상태
   (명세표 일자·사업자번호·합계) 경리나라 목록에서 찾아, 있으면 `issue_file_blocks.statement_no` 기록(다른 묶음에 이미 쓴 번호는 안 씀).
   파일의 명세표가 **모두** 있을 때만 `data/outbox/uploaded/manual_<파일>` + `issue_files.auto_status='사람 업로드'`, 하나라도 없으면
   파일은 outbox에 그대로 + `경리나라에 없음 — gyeongri upload 필요`. 화면 없는 세션이면 거부(`scripts\desktop_run.bat outbox archive …`).
-  시트·상태는 안 건드림. outbox 실패 파일은 자동 재시도하지 않는다(사람이 print-pending / gyeongri upload / archive로 처리).
+  찾은(또는 이미 기록된) 명세표번호는 시트 명세표번호 칸(임가공 W·파이프 U)에도 쓴다(`write_sheets(numbers_only=True)` — 행ID로
+  찾아 쓰고, 쓰기 실패는 경고 줄만). 상태·작성자는 안 건드림. outbox 실패 파일은 자동 재시도하지 않는다(사람이 print-pending /
+  gyeongri upload / archive로 처리).
+- `agent.py outbox archive --no-file <파일…>`: 파일이 이미 없는(사람이 옮기거나 지운) 기록만 `issue_files.auto_status='사람 업로드'`
+  (auto_step `파일 없음`)로 표시. 경리나라 확인·화면·잠금 없음(SSH에서 바로). 파일이 아직 outbox에 있으면 거부(옵션 없이 실행).
+  `사람 업로드`로 표시한 파일의 묶음은 일일 요약 '오래된 발행대기'(미업로드)로 세지 않는다.
 - 일일 요약 `오래된 발행대기 N건(거래처…)`: 명세표발행대기가 된 지 24시간 넘은 묶음 + 파일은 있는데 명세표번호 기록 없는(미업로드)
   묶음 중 파일 만든 지 24시간 넘은 것.
 

@@ -118,11 +118,13 @@ def set_auto_status(con: sqlite3.Connection, file_name: str, status: str, step: 
 
 
 def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: str = "AI", gc=None,
-                 wss: dict | None = None, status: str | None = None, only_states=None) -> dict[str, list]:
+                 wss: dict | None = None, status: str | None = None, only_states=None,
+                 numbers_only: bool = False) -> dict[str, list]:
     """시트 쓰기: 묶음 행 상태·명세표번호, 첫 행 작성자 — SheetWriter(flush: 쓰기 직전 다시 읽고 row_id로 옮겨 씀).
     wss={시트키: 워크시트} 를 주면 그걸 쓰고(에이전트 바퀴의 스냅숏), 없으면 서비스 계정으로 연다.
     → {'시트/탭': [(셀 A1, 값), …]} (실제 쓴 셀). 읽은 뒤 행이 삭제·이동·수정돼 못 쓴 것은 빠짐(로그).
-    status 를 주면(인쇄 완료) 상태 칸만 그 값으로 — 명세표번호·작성자는 안 씀. only_states 면 DB 상태가 그중인 행만."""
+    status 를 주면(인쇄 완료) 상태 칸만 그 값으로 — 명세표번호·작성자는 안 씀. only_states 면 DB 상태가 그중인 행만.
+    numbers_only 면 명세표번호 칸만 (outbox archive — 사람이 올린 파일, 상태·작성자는 사람 몫)."""
     from watcher import ST_ISSUED, SheetWriter
     issue = status is None
     status = status or ST_ISSUED
@@ -148,10 +150,11 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
                 rownum, cur, gid = r[0], r[1], r[2] or gid
                 if only_states is not None and cur not in only_states:
                     continue
-                writer.add(rownum, "status", status, [], row_id=rid)
-                if issue and "statement_no" in cols:
+                if not numbers_only:
+                    writer.add(rownum, "status", status, [], row_id=rid)
+                if (issue or numbers_only) and "statement_no" in cols:
                     writer.add(rownum, "statement_no", b["no"], [], row_id=rid)
-                if issue and i == 0:
+                if issue and i == 0 and not numbers_only:
                     writer.add(rownum, "author", ai, [], row_id=rid)
         if not writer.items:
             continue
