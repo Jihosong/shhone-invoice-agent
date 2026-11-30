@@ -33,9 +33,10 @@ ALERT_MSG = "에이전트 4분 무응답 — 재시작"
 BACKSTOP_ALERT = "직전 실행이 {}분 무응답으로 강제 종료됨(C 수준) — {}"
 
 
-def dump_stacks(log_dir: Path = LOG_DIR, now: datetime | None = None, reason: str = "") -> Path:
+def dump_stacks(log_dir: Path | None = None, now: datetime | None = None, reason: str = "") -> Path:
     """모든 스레드 스택 → logs/hang_<시각>.txt (파이썬 스택 + faulthandler 원본). → 파일 경로."""
     now = now or datetime.now()
+    log_dir = Path(log_dir or LOG_DIR)   # 기본값은 부를 때 읽음 (테스트가 LOG_DIR 를 임시로 바꿀 수 있게)
     log_dir.mkdir(parents=True, exist_ok=True)
     path = log_dir / f"hang_{now:%Y%m%d_%H%M%S}.txt"
     frames = sys._current_frames()
@@ -82,12 +83,12 @@ def send_alert(msg: str) -> None:
 
 
 class Watchdog:
-    def __init__(self, limit: float = LIMIT_SEC, poll: float = POLL_SEC, log_dir: Path = LOG_DIR,
+    def __init__(self, limit: float = LIMIT_SEC, poll: float = POLL_SEC, log_dir: Path | None = None,
                  alert=send_alert, exit_fn=os._exit, clock=time.monotonic, backstop: bool = True,
                  heartbeat=None):
         self.limit = limit
         self.poll = poll
-        self.log_dir = Path(log_dir)
+        self.log_dir = Path(log_dir or LOG_DIR)
         self.alert = alert            # None이면 문자 없음 (dry-run·테스트)
         self.exit_fn = exit_fn
         self.clock = clock
@@ -184,10 +185,10 @@ class Watchdog:
         return path
 
 
-def check_backstop(log_dir: Path = LOG_DIR, alert=send_alert, now: datetime | None = None) -> Path | None:
+def check_backstop(log_dir: Path | None = None, alert=send_alert, now: datetime | None = None) -> Path | None:
     """시작 시: 직전 실행의 C 수준 비상 정지 기록(hang_backstop.txt, 비어 있지 않음) → hang_<시각>_backstop.txt 로
     옮기고 ERROR + 오류 문자. → 옮긴 경로 (없으면 None)."""
-    src = Path(log_dir) / BACKSTOP_NAME
+    src = Path(log_dir or LOG_DIR) / BACKSTOP_NAME
     try:
         if not src.exists() or src.stat().st_size == 0:
             return None

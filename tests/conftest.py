@@ -1,7 +1,76 @@
-"""테스트 공통: 미업로드 인계 폴더를 임시 폴더로 — 테스트가 실제 드롭박스(config issue.handoff_dir)에 쓰지 않게."""
+"""테스트 공통: 운영 파일·폴더를 임시로 — 테스트가 실제 드롭박스(config issue.handoff_dir)·data/·logs/ 에 쓰지 않게.
+
+- 미업로드 인계 폴더, 크롬 크래시 기록, 경리나라 잠금, 실행 잠금·중지·재시작·heartbeat(ops), 감시견 로그(hangwatch),
+  desktop_run 작업 폴더를 테스트마다 tmp_path 아래로.
+- 안전망: 테스트 중 저장소 data/·logs/ 아래에 파일을 쓰거나(열기 w/a/x/+)·지우거나·옮기면 그 테스트를 실패시킨다.
+"""
+import os
+import sys
 from pathlib import Path
 
 import pytest
+
+_ROOT = Path(__file__).resolve().parent.parent
+_GUARDED = tuple(str(_ROOT / d).lower() + os.sep for d in ("data", "logs"))
+_WRITE_EVENTS = {"os.remove", "os.rename", "os.replace", "os.rmdir", "shutil.rmtree", "shutil.move"}
+_hits: list[str] = []
+
+
+def _audit(event, args):
+    try:
+        if event == "open":
+            path, mode = args[0], args[1]
+            if isinstance(mode, str):
+                if not any(c in mode for c in "wax+"):
+                    return
+            elif isinstance(mode, int):
+                if not mode & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND):
+                    return
+            else:
+                return
+        elif event in _WRITE_EVENTS:
+            path = args[0]
+        else:
+            return
+        if isinstance(path, int):
+            return
+        ap = os.path.abspath(os.fsdecode(path)).lower()
+        if ap.startswith(_GUARDED):
+            _hits.append(f"{event} {ap}")
+    except Exception:  # noqa: BLE001 — 감사 훅은 절대 예외를 내지 않음
+        pass
+
+
+sys.addaudithook(_audit)
+
+
+@pytest.fixture(autouse=True)
+def _no_ops_file_writes():
+    _hits.clear()
+    yield
+    if _hits:
+        found = sorted(set(_hits))
+        _hits.clear()
+        pytest.fail("테스트가 운영 파일(data/·logs/)을 건드림 — conftest 에서 임시 경로로: " + "; ".join(found[:5]))
+
+
+@pytest.fixture
+def ops_tmp(tmp_path_factory):
+    """운영 파일용 임시 폴더 — 테스트의 tmp_path 와 따로 (tmp_path 안 파일 목록을 보는 테스트가 있어서)."""
+    return tmp_path_factory.mktemp("ops")
+
+
+@pytest.fixture(autouse=True)
+def _ops_paths_tmp(ops_tmp, monkeypatch):
+    """ops(실행 잠금·중지·재시작·heartbeat)·hangwatch(무응답 스택·비상 정지)·desktop_run 작업 폴더를 임시로."""
+    import desktop_run
+    import hangwatch
+    import ops
+    run = ops_tmp
+    for name in ("LOCK_PATH", "STOP_PATH", "RESTARTS_PATH", "HEARTBEAT_PATH"):
+        monkeypatch.setattr(ops, name, run / getattr(ops, name).name)
+    monkeypatch.setattr(hangwatch, "LOG_DIR", ops_tmp / "logs")
+    monkeypatch.setattr(desktop_run, "JOBS", ops_tmp / "desktop_run")
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +99,7 @@ def _crash_log_tmp(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _gyeongri_lock_tmp(tmp_path, monkeypatch):
+def _gyeongri_lock_tmp(ops_tmp, monkeypatch):
     """경리나라 사용 잠금 파일을 임시로 — 테스트가 실제 data/gyeongri.lock 을 잡거나 지우지 않게."""
     from gyeongri import lock
-    monkeypatch.setattr(lock, "LOCK_PATH", tmp_path / "gyeongri.lock")
+    monkeypatch.setattr(lock, "LOCK_PATH", ops_tmp / "gyeongri.lock")
