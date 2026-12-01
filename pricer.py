@@ -369,6 +369,7 @@ class Pricer:
                     or r.get("protected")):  # protected: 재시작 첫 바퀴 보호 행
                 continue
             row, rownum = r["row"], r["rownum"]
+            rowref = f"{rownum} id={r['row_id']}"  # 로그 'row=59 id=1cce60ff' (정체는 id)
 
             def set_cell(rownum, name, value, row=row, r=r):
                 writer.add(rownum, name, value, row, row_id=r["row_id"], expect_fp=r.get("fp"))
@@ -395,7 +396,7 @@ class Pricer:
                 set_basis(basis)
                 self.job_quote_put(r["row_id"], price, r.get("fp"), method, "", basis)
                 counts["미등록가견적"] += 1
-                logger.info("pricer sheet={} row={} client={} {} : 가견적 {} ({})", label, rownum,
+                logger.info("pricer sheet={} row={} client={} {} : 가견적 {} ({})", label, rowref,
                             cell(row, "client"), ST_UNREG, f"{price:,}" if price else "-", basis)
                 continue
             human_price = norm_price_cell(price_cell)
@@ -440,7 +441,7 @@ class Pricer:
                 set_cell(rownum, "status", new_status)
             counts[new_status] += 1
             r["status"] = new_status
-            logger.info("pricer sheet={} row={} client={} {} : {}", label, rownum, cell(row, "client"), new_status, msg)
+            logger.info("pricer sheet={} row={} client={} {} : {}", label, rowref, cell(row, "client"), new_status, msg)
             if not self.dry_run:
                 self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, r["row_id"]))
 
@@ -491,13 +492,14 @@ class Pricer:
             return False
         fails = self.__dict__.setdefault("_ai_fails", {})
         n = fails[r["row_id"]] = fails.get(r["row_id"], 0) + 1
+        rowref = f"{rownum} id={r['row_id']}"
         if n == AI_FAIL_MARK:
             logger.warning("pricer sheet={} row={} client={} AI 응답 없음 {}회 연속 ({}) → 견적확인필요 '{}' 표시,"
-                           " 다음 바퀴에도 계속 시도", label, rownum, client, n, e, AI_RETRY_TAG)
+                           " 다음 바퀴에도 계속 시도", label, rowref, client, n, e, AI_RETRY_TAG)
             return True
         if n < AI_FAIL_MARK or n % 20 == 0:
             logger.warning("pricer sheet={} row={} client={} AI 응답 없음 ({}회 연속): {} → 이번 바퀴 건너뜀 (상태 그대로)",
-                           label, rownum, client, n, e)
+                           label, rowref, client, n, e)
         return False
 
     def ai_ok(self, row_id) -> None:
@@ -816,6 +818,7 @@ class Pricer:
             status = r["status"]
             hcheck = status == ST_HCHECK and r.get("needs_quote")
             row, rownum = r["row"], r["rownum"]
+            rowref = f"{rownum} id={r['row_id']}"  # 로그 'row=59 id=1cce60ff' (정체는 id)
             price_cell, body = cell(row, "unit_price"), strip_block_tag(cell(row, "basis"))
             tag = r.get("block_tag") or ""
 
@@ -828,7 +831,7 @@ class Pricer:
                 set_cell(rownum, "status", new_status)
                 counts[new_status] += 1
                 r["status"] = new_status
-                logger.info("pricer sheet={} row={} client={} {} → {} (산출근거 '{}')", label, rownum,
+                logger.info("pricer sheet={} row={} client={} {} → {} (산출근거 '{}')", label, rowref,
                             cell(row, "client"), status, new_status, body[:5])
                 if not self.dry_run:
                     self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, r["row_id"]))
@@ -862,7 +865,7 @@ class Pricer:
                         self.learn_sheet_row(r, row, cols, getattr(snap.get("ws"), "title", ""), unreg=True)
                         counts["미등록학습"] += 1
                         logger.info("pricer sheet={} row={} 거래처={!r} {} : {} → 미등록 거래처 학습 (사업자번호 없음)",
-                                    label, rownum, r.get("client_text") or cell(row, "client"), ST_UNREG, who)
+                                    label, rowref, r.get("client_text") or cell(row, "client"), ST_UNREG, who)
                     continue
                 if (same_fp and body.startswith(UNREG_TAG)) or (price_cell and not body):
                     continue  # 이미 가견적함 / 사람이 적은 가격
@@ -883,7 +886,7 @@ class Pricer:
                 set_basis(basis)
                 self.job_quote_put(r["row_id"], price, r.get("fp"), method, conf, basis)
                 counts["미등록가견적"] += 1
-                logger.info("임가공 가견적(미등록) sheet={} row={} 거래처={!r} | 단가 {} | {} | {} | {}", label, rownum,
+                logger.info("임가공 가견적(미등록) sheet={} row={} 거래처={!r} | 단가 {} | {} | {} | {}", label, rowref,
                             cell(row, "client"), price or "-", method, conf or "-", ST_UNREG)
                 continue
             human_price = norm_price_cell(price_cell)
@@ -1017,7 +1020,7 @@ class Pricer:
                 set_basis(basis)
                 self.job_quote_put(r["row_id"], price, r.get("fp"), method, conf, basis)
                 raw = " ".join(f"{k}={v!r}" for k, v in inp.raw.items() if v)
-                logger.info("임가공 견적 sheet={} row={} 거래처={} | 입력 {} | 단가 {} | {} | {} | {}", label, rownum,
+                logger.info("임가공 견적 sheet={} row={} 거래처={} | 입력 {} | 단가 {} | {} | {} | {}", label, rowref,
                             inp.client or cell(row, "client"), raw, price or "-", method, conf or "-", new_status)
                 msg = f"{price} ({basis})"
             if hcheck:
@@ -1029,7 +1032,7 @@ class Pricer:
                     self.learn_sheet_row(r, row, cols, getattr(snap.get("ws"), "title", ""))
             counts[new_status] += 1
             r["status"] = new_status
-            logger.info("pricer sheet={} row={} client={} {} : {}", label, rownum, cell(row, "client"),
+            logger.info("pricer sheet={} row={} client={} {} : {}", label, rowref, cell(row, "client"),
                         new_status, msg)
             if not self.dry_run:
                 self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, r["row_id"]))

@@ -304,12 +304,17 @@ def test_ok_before_upload_returns_to_pending(tmp_path):
     assert rig.col("status") == [ST_ISSUED]
 
 
-def test_row_added_to_pending_block_marks_new_row(tmp_path):
+def test_row_added_to_pending_block_is_new_job(tmp_path):
+    """파일에 담긴 묶음 아래 새 줄(파일에 없는 row_id) = 새 일감: 묶음은 그대로, 새 줄은 따로 묶음으로 입력중 → 견적
+    (2026-12-01 이전엔 '줄 추가(파일에 없음)' 발행후수정-확인 — 새 줄이 발행된 행으로 오인됨)."""
     rig, _ = ready(A_ROWS, tmp_path)
     rig.values.append(r("", "", "50x60", "500", "1개"))
     rig.cycle()
-    assert rig.col("status") == [ST_PENDING, ST_POST_EDIT]
-    assert rig.col("basis")[1].startswith("[발행 후 변경: 줄 추가(파일에 없음) → ")
+    assert rig.col("status") == [ST_PENDING, ST_TYPING]
+    assert "발행 후 변경" not in rig.col("basis")[1]
+    ids = rig.col("row_id")
+    blk = dict(rig.w.con.execute("SELECT row_id, block_id FROM rows"))
+    assert blk[ids[0]] == ids[0] and blk[ids[1]] == ids[1]   # 새 줄은 자기 묶음
 
 
 def test_edit_before_file_requotes(tmp_path):

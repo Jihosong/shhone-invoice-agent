@@ -96,6 +96,7 @@ ST_PENDING = "명세표발행대기"  # 발행 조건 충족 → data/outbox 파
 # 산출근거 맨 앞 '[발행 후 변경: H -0.5 추가 → 경리나라 수정 여부 확인]'. 사람이 상태 칸에 '확인'(또는 비움)
 # → 원래 상태(명세표발행대기 / 명세표발행완료(AI))로. 옛 '명세표발행대기-수정됨'은 이 상태로 통합
 ST_POST_EDIT = "발행후수정-확인"
+NEW_LINE_NOTE = "줄 추가(파일에 없음)"  # 발행후수정-확인 설명 — 파일 row_id 집합에 없는 줄 (post_edit_step)
 POST_EDIT_NOTE_KEEP = 3  # 확인 전까지 쌓이는 변경 설명 (최근 N개)
 # 파일에 담긴 뒤 사람 작성자가 붙음 → 사람처리지만 경리나라 중복 발행 확인 필요. 사람이 상태 칸을 비우면 보통 사람처리
 ST_HUMAN_CHECK = "사람처리-명세표중복확인"
@@ -421,6 +422,11 @@ def now_iso() -> str:
 
 def fingerprint(values: list[str]) -> str:
     return hashlib.sha1("|".join(values).encode("utf-8")).hexdigest()
+
+
+def rref(rownum, row_id) -> str:
+    """로그용 행 표시 'row=59 id=1cce60ff' — 행 번호는 지금 자리일 뿐, 행의 정체는 id(row_id)."""
+    return f"row={rownum} id={row_id or '-'}"
 
 
 def col_letter(col: int) -> str:
@@ -1082,17 +1088,17 @@ class SheetWriter:
                 target = None
             if target is None:
                 dropped += 1
-                logger.info("sheet={} row={} row_id={} {} 쓰기 보류 — 읽은 뒤 행이 삭제·이동·수정됨 (다음 바퀴에 재판정)",
+                logger.info("sheet={} row={} id={} {} 쓰기 보류 — 읽은 뒤 행이 삭제·이동·수정됨 (다음 바퀴에 재판정)",
                             self.label, rownum, row_id or "-", name)
                 continue
             if target != rownum:
-                logger.info("sheet={} row_id={} 행 이동 {}→{} ({} 쓰기를 새 위치로)",
+                logger.info("sheet={} id={} 행 이동 {}→{} ({} 쓰기를 새 위치로)",
                             self.label, row_id, rownum, target, name)
             if name == "status" and (target, name) in updates:
                 # 같은 바퀴 앞선 쓰기(감시기·pricer — 사람 확인·수정 처리)가 이김: 견적완료 계열을 뒤에서 견적확인필요로 못 내림
                 prev = split_status(str(updates[(target, name)]["values"][0][0]))[0]
                 if prev in QUOTED_STATES and split_status(str(value))[0] == ST_CHECK:
-                    logger.warning("sheet={} row={} row_id={} 상태 {} → {} 쓰기 무시 (같은 바퀴 앞선 {} 유지)",
+                    logger.warning("sheet={} row={} id={} 상태 {} → {} 쓰기 무시 (같은 바퀴 앞선 {} 유지)",
                                    self.label, target, row_id or "-", prev, value, prev)
                     dropped += 1
                     continue
@@ -1437,11 +1443,22 @@ class Watcher:
         now = datetime.now()
         # 발행 파일에 담긴 묶음: block_id → (파일명, removed_at, issued_at) — 산출근거 '[→ 파일]' 표시·발행후수정-확인 판정
         filed_map, human_map = {}, {}
-        for bid, fn, rm, hf, ha, iss in self.con.execute(
-                "SELECT block_id, file_name, removed_at, human_flag_at, human_ack_at, issued_at FROM issue_file_blocks"
-                " WHERE sheet=?", (key,)):
+        # 파일 묶음의 줄 구성은 파일에 담긴 row_id 집합뿐 (행 번호·시트 자리로 정하지 않음 — 2026-12-01 태영ENG)
+        file_rows: dict[str, frozenset] = {}   # 파일 묶음 id → 담긴 row_id들
+        file_home: dict[str, str] = {}         # row_id → 그 줄이 담긴 파일 묶음 id
+        for bid, fn, rm, hf, ha, iss, rids in self.con.execute(
+                "SELECT block_id, file_name, removed_at, human_flag_at, human_ack_at, issued_at, row_ids"
+                " FROM issue_file_blocks WHERE sheet=?", (key,)):
             filed_map[bid] = (fn, rm, iss)
             human_map[bid] = (hf, ha)  # 사람처리-명세표중복확인 표시한 때 / 사람이 확인(상태 칸 비움)한 때
+            try:
+                ids = frozenset(str(r) for r in json.loads(rids or "[]"))
+            except (ValueError, TypeError):
+                ids = frozenset()
+            if ids:   # 예전 기록(row_ids 없음)은 모름 → 그 묶음만 예전처럼 시트 자리로
+                file_rows[bid] = ids
+                for r in ids:
+                    file_home.setdefault(r, bid)
 
         writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg)
         writer.quote = quote
@@ -1465,7 +1482,7 @@ class Watcher:
                 if row_id:
                     why = ("중복" if row_id in seen_ids else "견적 탭 행ID (복사된 행)" if row_id in reserved_ids
                            else "형식 아님")
-                    logger.warning("sheet={} row={} row_id={!r} {} → 새로 부여", label, rownum, row_id, why)
+                    logger.warning("sheet={} row={} 시트 id={!r} {} → 새로 부여", label, rownum, row_id, why)
                 row_id = self.reuse_unwritten_id(key, ws.title, row, cols, scfg["hash_columns"],
                                                  seen_ids | set(reserved_ids)) or uuid.uuid4().hex[:8]
                 writer.mark_new_id(row_id)
@@ -1491,7 +1508,7 @@ class Watcher:
             if not blk or not blk["entries"]:
                 return
             entries = blk["entries"]
-            where = f"sheet={label} row={blk['rownum']}"
+            where = f"sheet={label} {rref(blk['rownum'], blk['id'])}"
             all_protected = all(e["protect"] for e in entries)  # 재시작 첫 바퀴 + 묶음 전체 지문 그대로
             if blk["client_log"]:
                 self._log_on_change((key, blk["id"], "client"), blk.get("client_log_level", "INFO"),
@@ -1529,7 +1546,8 @@ class Watcher:
                     e["pq"] = self.post_quote_change(e, cols, cell(e["row"], "unit_price") if "unit_price" in cols
                                                      else "", pq_rules, stamp)
                 if e["pq"]:
-                    logger.info("sheet={} row={} client={} 견적 이후 변경 ({}) {} → {}", label, e["rownum"],
+                    logger.info("sheet={} {} client={} 견적 이후 변경 ({}) {} → {}", label,
+                                rref(e["rownum"], e["row_id"]),
                                 e["client_log"], e["status"], ", ".join(e["pq"]["changes"]),
                                 "견적확인필요 (사람 단가 유지: " + ", ".join(e["pq"]["reasons"]) + ")"
                                 if e["pq"]["recheck"] else
@@ -1553,8 +1571,7 @@ class Watcher:
             # 보류-화면이상이던 행의 상태 칸을 사람이 비웠으면 → 묶음 안 보류-화면이상 모두 풀고 재평가
             screen_cleared = any(e["db_status"] == ST_SCREEN and not e["status"] for e in entries)
             if screen_cleared:
-                logger.info("sheet={} row={} client={} 보류-화면이상 해제 → 묶음 재평가",
-                            label, blk["rownum"], entries[0]["client_log"])
+                logger.info("{} client={} 보류-화면이상 해제 → 묶음 재평가", where, entries[0]["client_log"])
             # 출고후-명세표확인을 사람이 '확인'(또는 비움) → 묶음 확인됨 (다시 표시 안 함), 그 전 상태로
             ship_acked_now = any(e["db_status"] == ST_SHIP and not e["status"] and not e["protect"] for e in entries)
             if ship_acked_now:
@@ -1571,8 +1588,8 @@ class Watcher:
                           and any(e["db_status"] == ST_HCHECK for e in entries)
                           and not any(e["items_changed"] for e in entries))
             if client_fix:
-                logger.info("sheet={} row={} 거래처 수정 {!r} → {} {} (동명확인 해제)",
-                            label, blk["rownum"], blk["client_text"], blk["client"], blk["reg_no"])
+                logger.info("{} 거래처 수정 {!r} → {} {} (동명확인 해제)",
+                            where, blk["client_text"], blk["client"], blk["reg_no"])
             for e in entries:
                 if blk["manual"]:
                     e["new_status"] = None  # 사람처리
@@ -1582,7 +1599,8 @@ class Watcher:
                     status = e["pre_ship"] or ""   # 출고후-명세표확인 → 그 전 상태로 판정 (표시는 아래에서 다시)
                 active = not e["protect"] and not e["unknown_status"] and not blk.get("frozen")
                 if active and not human:
-                    status = self.post_edit_step(e, status, filed, price_fields, cols, label)
+                    status = self.post_edit_step(e, status, filed, price_fields, cols, label,
+                                                 file_rows.get(blk["id"]))
                 post_file = status in (ST_POST_EDIT, *ISSUED_STATES) or (status == ST_PENDING and filed)
                 row_changed = block_changed
                 if post_file:
@@ -1593,7 +1611,7 @@ class Watcher:
                     row_changed = bool(e["pq"]["requote"]) if e["pq"] else e["changed"]
                 row_changed = row_changed and not client_fix
                 new_status = self.decide_status(
-                    label, e["rownum"], e["client_log"], e["author"], status, row_changed,
+                    label, rref(e["rownum"], e["row_id"]), e["client_log"], e["author"], status, row_changed,
                     settle if client_fix else now - block_last, settle, ai, skip_clients, legacy=e["legacy"],
                     unregistered=blk["client"] is None or blk["hold"] == ST_UNREG, homonym=homonym,
                     filed=filed is not None)
@@ -1750,6 +1768,9 @@ class Watcher:
                     writer.add(rownum, "status", value, row, row_id=row_id, expect_fp=e["fp"])
                 if not e["unknown_status"]:
                     self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, row_id))
+                    if new_status not in (ST_POST_EDIT, ST_HUMAN_CHECK, ST_SHIP) and (e["pre_edit"] or e["post_edit_note"]):
+                        # 발행후수정-확인이 아닌데 남은 '원래 상태·변경 설명' (사람이 상태 칸을 되돌린 경우 등) → 지움
+                        self.con.execute("UPDATE rows SET pre_edit=NULL, post_edit_note=NULL WHERE row_id=?", (row_id,))
                     if new_status not in (ST_TYPING, ST_CONFIRMED) and not (e["pq"] and e["pq"]["requote"]):
                         # 재견적 전에 다른 길로 빠짐(사람처리·보류 등) → 묵은 재견적 메모 지움
                         self.con.execute("UPDATE rows SET requote=NULL WHERE row_id=? AND requote IS NOT NULL",
@@ -1774,49 +1795,101 @@ class Watcher:
                                   "client_text": blk.get("client_text") or "",  # 묶음 거래처 칸 원문
                                   "block_tag": tag})
 
-        block: dict | None = None
+        def open_block(rownum: int, row: list[str], client_text: str, date_text: str,
+                       parent: dict | None = None) -> dict:
+            """새 묶음. parent: 발행 파일 묶음 자리에 들어온 새 줄 — 거래처 칸이 비었으면 그 자리 묶음의 거래처 해석만
+            빌림(별개 묶음: 따로 견적·나중에 따로 발행), 날짜는 자리 묶음 날짜."""
+            if parent is not None and not client_text:
+                b = {k: parent.get(k) for k in ("client", "reg_no", "hold", "basis", "notice", "manual",
+                                                "client_text", "client_note")}
+                b.update(rownum=rownum, row=row, authors=[], id=None, client_log=None, date=date_text, entries=[])
+                return b
+            res = master.resolve_full(client_text) if client_text else Resolution(None, "", hold=ST_UNREG)
+            raydex = bool(rx_key) and not res.manual and (
+                master.norm.key(res.name)[0] == rx_key if res.name and res.hold != ST_UNREG
+                else master.norm.key(client_text)[0].startswith(rx_key))
+            if raydex:  # 레이덱스 본인 → 거래 단절: 묶음 전체 사람처리 (manual_clients와 같은 길)
+                res = Resolution(client_text.strip(), "", how="레이덱스", manual=RAYDEX_CUT_REASON)
+            resolved = None if res.hold == ST_UNREG or res.manual else res.name
+            b = {"rownum": rownum, "row": row, "client": resolved, "authors": [],
+                 "id": None, "client_log": None, "date": date_text, "client_text": client_text,
+                 "client_note": res.note, "entries": [], "reg_no": res.reg_no, "hold": res.hold,
+                 "basis": res.basis, "notice": res.notice, "manual": res.manual}
+            cands = " | ".join(f"{c.name} {c.reg_no or '-'} 최근{c.last_date or '-'}" for c in res.candidates)
+            # 거래처 판정 로그는 finish_block에서 판정이 바뀔 때만 (매 폴링 반복 금지)
+            if raydex:
+                b["client_log"] = ("거래처 {!r} {} → 묶음 사람처리", client_text, RAYDEX_CUT_REASON)
+                b["client_log_level"] = "WARNING"
+            elif res.manual:
+                b["client_log"] = ("거래처 {!r} 수동처리 ({}) → 묶음 사람처리", client_text, res.manual)
+            elif res.hold == ST_HCHECK:
+                b["client_log"] = ("거래처 {!r} {}", client_text, res.notice)
+            elif client_text and res.hold == ST_UNREG:
+                if res.candidates:
+                    b["client_log"] = ("거래처 후보 여럿 {!r} → 보류-미등록 (후보: {})", client_text, cands)
+                else:
+                    b["client_log"] = ("거래처 미등록 {!r}", client_text)
+            elif res.basis:
+                b["client_log"] = ("거래처 {!r} → {} {} (후보: {})", client_text, res.name, res.basis, cands)
+            return b
+
+        def assign_block_id(b: dict) -> None:
+            if b["id"] is None:
+                b["id"] = ensure_row_id(b["rownum"], b["row"])
+                b["frozen"] = quote and self.quote_frozen(b["date"], b["id"], today)
+
+        # 묶음은 시트 자리(날짜 칸 있는 행 ~ 다음 날짜 행 전)로 정하되, 발행 파일에 담긴 묶음만은 row_id로:
+        # 파일에 담긴 줄은 어디 있든 제 묶음, 그 묶음 자리에 들어온 파일 밖 줄은 새 일감(따로 묶음 — 보통 견적).
+        # 판정(finish_block)은 탭을 다 읽은 뒤 묶음마다 — 파일 묶음 사이에 새 줄이 끼어도 묶음이 끊기지 않게.
+        blocks: list[dict] = []
+        by_id: dict[str, dict] = {}   # 묶음 id → 묶음 (id가 정해진 것만)
+        block: dict | None = None     # 자리 묶음
+        split: dict | None = None     # 파일 묶음 자리의 새 줄 묶음 (바로 이어지는 새 줄도 여기로)
         for idx in range(scfg["data_start_row"] - 1, len(values)):
             rownum = idx + 1
             row = values[idx] + [""] * (width - len(values[idx]))
             client_text = cell(row, "client")
+            memo = bool(item_cols) and not any(cell(row, c) for c in item_cols)
+            row_id = None
             if cell(row, "date"):  # 묶음 첫 행
-                finish_block(block)
-                res = master.resolve_full(client_text) if client_text else Resolution(None, "", hold=ST_UNREG)
-                raydex = bool(rx_key) and not res.manual and (
-                    master.norm.key(res.name)[0] == rx_key if res.name and res.hold != ST_UNREG
-                    else master.norm.key(client_text)[0].startswith(rx_key))
-                if raydex:  # 레이덱스 본인 → 거래 단절: 묶음 전체 사람처리 (manual_clients와 같은 길)
-                    res = Resolution(client_text.strip(), "", how="레이덱스", manual=RAYDEX_CUT_REASON)
-                client_note = res.note
-                resolved = None if res.hold == ST_UNREG or res.manual else res.name
-                block = {"rownum": rownum, "row": row, "client": resolved, "authors": [],
-                         "id": None, "client_log": None, "date": cell(row, "date"), "client_text": client_text,
-                         "client_note": client_note, "entries": [], "reg_no": res.reg_no, "hold": res.hold,
-                         "basis": res.basis, "notice": res.notice, "manual": res.manual}
+                block = owner = open_block(rownum, row, client_text, cell(row, "date"))
+                client_note = block["client_note"]
+                split = None
+                blocks.append(block)
                 counts["묶음"] += 1
-                cands = " | ".join(f"{c.name} {c.reg_no or '-'} 최근{c.last_date or '-'}" for c in res.candidates)
-                # 거래처 판정 로그는 finish_block에서 판정이 바뀔 때만 (매 폴링 반복 금지)
-                if raydex:
-                    block["client_log"] = ("거래처 {!r} {} → 묶음 사람처리", client_text, RAYDEX_CUT_REASON)
-                    block["client_log_level"] = "WARNING"
-                elif res.manual:
-                    block["client_log"] = ("거래처 {!r} 수동처리 ({}) → 묶음 사람처리", client_text, res.manual)
-                elif res.hold == ST_HCHECK:
-                    block["client_log"] = ("거래처 {!r} {}", client_text, res.notice)
-                elif client_text and res.hold == ST_UNREG:
-                    if res.candidates:
-                        block["client_log"] = ("거래처 후보 여럿 {!r} → 보류-미등록 (후보: {})", client_text, cands)
-                    else:
-                        block["client_log"] = ("거래처 미등록 {!r}", client_text)
-                elif res.basis:
-                    block["client_log"] = ("거래처 {!r} → {} {} (후보: {})", client_text, res.name, res.basis, cands)
             elif block is None:
                 continue  # 첫 묶음보다 위의 날짜 없는 행
             else:  # 이어지는 줄: 거래처 칸은 해석하지 않고 통째로 메모
                 client_note = client_text
-            block["authors"].append((rownum, cell(row, "author")))  # 메모 행 포함 — 작성자 잠금은 묶음 단위
+                owner = block
+                if not memo:
+                    assign_block_id(block)
+                    row_id = ensure_row_id(rownum, row)
+                    by_id.setdefault(block["id"], block)
+                rid = row_id or cell(row, "row_id")
+                bid = block["id"] or cell(block["row"], "row_id")
+                home = by_id.get(file_home.get(rid, ""))
+                if home is not None:
+                    owner, split = home, None   # 파일에 담긴 줄 → 자리와 상관없이 제 파일 묶음
+                elif bid in file_rows:
+                    # 발행 파일 묶음 자리에 들어온, 파일에 없는 줄 → 그 묶음에 붙이지 않음 (새 일감)
+                    if not memo and split is None:
+                        split = open_block(rownum, row, client_text, block["date"], parent=block)
+                        split["id"], split["frozen"] = row_id, bool(block.get("frozen"))
+                        by_id[row_id] = split
+                        blocks.append(split)
+                        counts["묶음"] += 1
+                        if client_text:
+                            client_note = split["client_note"]
+                        self._log_on_change((key, row_id, "split"), "INFO",
+                                            "sheet={} {} 파일 {}에 담긴 묶음 {} 자리에 들어온 새 줄 (파일에 없음) → 새 묶음 "
+                                            "(보통 견적, 나중에 따로 발행)", label, rref(rownum, row_id),
+                                            filed_map[bid][0], bid)
+                    owner = split   # 메모 줄은 새 줄 묶음이 없으면 어느 묶음에도 안 셈 (파일 묶음 작성자 잠금 밖)
+            if owner is not None:
+                owner["authors"].append((rownum, cell(row, "author")))  # 메모 행 포함 — 작성자 잠금은 묶음 단위
 
-            if item_cols and not any(cell(row, c) for c in item_cols):
+            if memo:
                 # 메모 행: 건너뜀, 상태 비움
                 if client_text:
                     counts["메모"] += 1
@@ -1825,11 +1898,11 @@ class Watcher:
                     writer.add(rownum, "status", "", row, row_id=rid if ROW_ID_RE.match(rid) else None)
                 continue
 
-            if block["id"] is None:
-                block["id"] = ensure_row_id(block["rownum"], block["row"])
-                block["frozen"] = quote and self.quote_frozen(block["date"], block["id"], today)
-            row_id = block["id"] if block["rownum"] == rownum else ensure_row_id(rownum, row)
-            client = block["client"]
+            assign_block_id(owner)
+            by_id.setdefault(owner["id"], owner)
+            if row_id is None:
+                row_id = owner["id"] if owner["rownum"] == rownum else ensure_row_id(rownum, row)
+            client = owner["client"]
             client_log = client or client_text
 
             counts["rows"] += 1
@@ -1841,17 +1914,19 @@ class Watcher:
             unknown_status = False
             if status in LEGACY_STATUS_NAMES:  # 옛 이름 → 새 이름으로 판정, 칸은 이번 쓰기에 새 이름으로 바뀜
                 status = LEGACY_STATUS_NAMES[status]
-                self._log_on_change(("legacy_name", key, row_id), "INFO", "sheet={} row={} 상태 옛 이름 {!r} → {!r}",
-                                    label, rownum, status_raw, status)
+                self._log_on_change(("legacy_name", key, row_id), "INFO", "sheet={} {} 상태 옛 이름 {!r} → {!r}",
+                                    label, rref(rownum, row_id), status_raw, status)
             if status.casefold() in HUMAN_OK_WORDS:
                 status = ""  # 사람이 '확인'/'ok'라고 씀 = 상태 칸 비움
-                self._log_on_change(("human_ok", key, row_id), "INFO", "sheet={} row={} client={} 상태 칸 {!r} → "
-                                    "상태 칸 비움과 같이 처리 (사람 확인)", label, rownum, client_log, status_raw)
+                self._log_on_change(("human_ok", key, row_id), "INFO", "sheet={} {} client={} 상태 칸 {!r} → "
+                                    "상태 칸 비움과 같이 처리 (사람 확인)", label, rref(rownum, row_id), client_log,
+                                    status_raw)
             elif status and status not in known:
                 unknown_status = True  # 모르는 글자 → 상태 칸 그대로 두고 처리 보류
                 self._log_on_change(("unknown_status", key, row_id), "WARNING",
-                                    "sheet={} row={} client={} 상태 칸에 모르는 값 {!r} → 건드리지 않음 "
-                                    "(확인은 '확인' 입력 또는 비우기)", label, rownum, client_log, status_raw)
+                                    "sheet={} {} client={} 상태 칸에 모르는 값 {!r} → 건드리지 않음 "
+                                    "(확인은 '확인' 입력 또는 비우기)", label, rref(rownum, row_id), client_log,
+                                    status_raw)
             else:
                 self._log_on_change(("human_ok", key, row_id), None)
             if not unknown_status:
@@ -1888,8 +1963,8 @@ class Watcher:
                 changed = db_fp != fp
                 items_changed = db_item_fp != item_fp  # 예전 DB(값 없음)면 변경으로 봄
                 if db_status == ST_DELETED:
-                    logger.info("sheet={} row={} row_id={} client={} 삭제됨 → 다시 나타남 (복원)",
-                                label, rownum, row_id, client_log)
+                    logger.info("sheet={} {} client={} 삭제됨 → 다시 나타남 (복원)",
+                                label, rref(rownum, row_id), client_log)
                     db_status = None
                     self.con.execute("UPDATE rows SET deleted_at=NULL WHERE row_id=?", (row_id,))
                 last_change = now if changed else datetime.fromisoformat(db_last)
@@ -1906,7 +1981,8 @@ class Watcher:
                         # 트리거 칸이 바뀜(작업시작→검수완료 K): 지난 값은 다른 칸 것. 새 칸이 이미 TRUE면 전환으로 봄
                         # (2026-11-30 — 이미 K를 누른 묶음도 같은 규칙으로 발행). FALSE면 그 값을 새 기준으로
                         self._log_on_change(("trigger_col", key, row_id), "INFO",
-                                            "sheet={} row={} 발행 트리거 칸 {}→{} — 지금 {} {}", label, rownum,
+                                            "sheet={} {} 발행 트리거 칸 {}→{} — 지금 {} {}", label,
+                                            rref(rownum, row_id),
                                             db_trig or "work_end", trig_name, trig,
                                             "→ 전환으로 봄 (발행 후보)" if trig == "TRUE" else "을 기준으로")
                         prev_work_end = "FALSE"
@@ -1942,11 +2018,26 @@ class Watcher:
                 "UPDATE rows SET work_end_state=?, shipped_state=?, work_end_flipped_at=?, legacy=?,"
                 " block_id=?, client_resolved=?, client_reg_no=?, client_note=?, item_fp=?, watch_vals=?,"
                 " tab_gid=?, trigger_col=? WHERE row_id=?",
-                (trig, shipped, flipped_at, int(legacy), block["id"], client, block["reg_no"], client_note,
+                (trig, shipped, flipped_at, int(legacy), owner["id"], client, owner["reg_no"], client_note,
                  item_fp, watch_store, gid, trig_name, row_id))
 
+            if (rec is not None and not protect and row_id not in file_home
+                    and NEW_LINE_NOTE in (post_edit_note or "")):
+                # '줄 추가(파일에 없음)'이 붙었는데 어느 발행 파일에도 없는 줄 = 발행된 묶음 판정이 옮겨붙은 새 줄
+                # (2026-12-01 이전: 행 자리로 묶음을 정해 새 줄이 발행 묶음에 붙음) → 표시를 지우고 새 줄로 다시 판정
+                old_bid = self.con.execute("SELECT block_id FROM rows WHERE row_id=?", (row_id,)).fetchone()
+                if not (old_bid and old_bid[0] in filed_map and old_bid[0] not in file_rows):  # 예전 기록(row_ids 없음) 제외
+                    logger.warning("sheet={} {} client={} 발행 파일에 없는 새 줄에 붙은 발행 표시 (DB {} / 원래 {} / {}) → "
+                                   "표시 지우고 새 줄로 판정", label, rref(rownum, row_id), client_log, db_status,
+                                   pre_edit or "-", post_edit_note or "-")
+                    self.con.execute("UPDATE rows SET status=NULL, pre_edit=NULL, post_edit_note=NULL WHERE row_id=?",
+                                     (row_id,))
+                    db_status = pre_edit = post_edit_note = None
+                    if status in (ST_POST_EDIT, *ISSUED_STATES):
+                        status = ""
+
             # 상태는 묶음이 끝날 때 함께 결정 (finish_block)
-            block["entries"].append({
+            owner["entries"].append({
                 "rownum": rownum, "row_id": row_id, "row": row, "author": author, "status": status,
                 "status_raw": status_raw, "unknown_status": unknown_status, "status_note": status_note,
                 "trigger": trig, "just_flipped": just_flipped, "pre_pending": pre_pending, "pre_edit": pre_edit,
@@ -1955,7 +2046,9 @@ class Watcher:
                 "fp": fp, "changed": changed, "items_changed": items_changed, "is_new": rec is None, "db_status": db_status if rec else None, "last_change": last_change, "legacy": legacy,
                 "flipped_at": flipped_at, "client_log": client_log, "client_note": client_note,
                 "watch_diff": watch_diff, "protect": protect})
-        finish_block(block)
+        for blk in blocks:
+            finish_block(blk)
+        snap_rows.sort(key=lambda r: r["rownum"])   # 파일 묶음 사이에 새 줄이 끼면 묶음 순서 ≠ 행 순서
         if first:
             self.restart_check(key, label, guard_rows)
         self.mark_deleted(key, label, ws.title, values, cols, scfg["data_start_row"], seen_ids, gid)
@@ -2287,17 +2380,20 @@ class Watcher:
         return {"recheck": recheck, "reasons": reasons, "changes": changes, "body": body, "requote": requote}
 
     def post_edit_step(self, e: dict, status: str, filed: tuple | None, price_fields: list[str], cols: dict,
-                       label: str) -> str:
+                       label: str, file_ids: frozenset | None = None) -> str:
         """발행후수정-확인 판정 → 이번 바퀴에 판정할 상태.
         - 발행후수정-확인인데 사람이 상태 칸에 '확인'(또는 비움) → 원래 상태(rows.pre_edit; 없으면 파일 묶음이
           마감됐으면 명세표발행완료(AI), 아니면 명세표발행대기)로 돌아가고 변경 설명을 지움.
         - 파일에 담긴 명세표발행대기·명세표발행완료(AI)·발행후수정-확인 행의 단가 칸(D·E·F·H, 파이프는 품목 칸)·거래처 칸이
           바뀌었거나, 파일에 담긴 묶음에 줄이 새로 붙음 → 재견적 없이 발행후수정-확인 + 변경 설명(rows.post_edit_note)
-          누적. 단가 칸은 D·E·F·H·Q (PRICE_FIELDS)."""
+          누적. 단가 칸은 D·E·F·H·Q (PRICE_FIELDS).
+        - '줄 추가(파일에 없음)'은 파일에 담긴 row_id 집합(file_ids)에 없는 줄일 때만 — 행 번호·처음 본 줄인지로 정하지 않음.
+          (process_tab은 파일 밖 줄을 파일 묶음에 넣지 않으므로 보통은 안 생김. file_ids 없음 = 예전 기록 → 처음 본 줄)"""
         rid = e["row_id"]
         if e["db_status"] == ST_POST_EDIT and status == "":
             back = e["pre_edit"] or (ST_ISSUED if filed and filed[2] else ST_PENDING)
-            logger.info("sheet={} row={} client={} 발행후수정-확인 → 사람 확인 → {}", label, e["rownum"], e["client_log"], back)
+            logger.info("sheet={} {} client={} 발행후수정-확인 → 사람 확인 (상태 칸 {!r}) → {}", label,
+                        rref(e["rownum"], rid), e["client_log"], e["status_raw"], back)
             self.con.execute("UPDATE rows SET pre_edit=NULL, post_edit_note=NULL WHERE row_id=?", (rid,))
             e["pre_edit"] = e["post_edit_note"] = None
             status = back
@@ -2309,8 +2405,8 @@ class Watcher:
                          for f in price_fields if f in diff]
             if e["changed"] and not descs:
                 descs = ["내용 변경" if diff is None else "거래처 칸 변경"]
-        elif filed and e["is_new"]:
-            descs = ["줄 추가(파일에 없음)"]
+        elif filed and (rid not in file_ids if file_ids else e["is_new"]):
+            descs = [NEW_LINE_NOTE]
             status = ST_ISSUED if filed[2] else ST_PENDING
         else:
             return status
@@ -2321,7 +2417,7 @@ class Watcher:
             return status
         if status != ST_POST_EDIT:
             logger.warning("sheet={} row={} client={} {} 뒤 변경({}) → 발행후수정-확인 (재견적 안 함, 경리나라 명세표 수정 여부 "
-                           "확인 후 상태 칸에 '확인')", label, e["rownum"], e["client_log"],
+                           "확인 후 상태 칸에 '확인')", label, rref(e["rownum"], rid), e["client_log"],
                            "파일 " + filed[0] + "에 담긴" if filed and status == ST_PENDING else status, ", ".join(descs))
             e["pre_edit"] = e["pre_edit"] or status
         notes = [x for x in (e["post_edit_note"] or "").split(", ") if x] + descs
@@ -2367,7 +2463,7 @@ class Watcher:
             return ST_LEGACY
         if status in ISSUED_STATES:
             if changed:
-                logger.warning("sheet={} row={} client={} 발행후수정", label, rownum, client)
+                logger.warning("sheet={} {} client={} 발행후수정", label, rownum, client)
             return status
         if status in self.post_quote and not changed:
             return status
