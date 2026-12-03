@@ -140,7 +140,7 @@ def write_sheets(con: sqlite3.Connection, cfg: dict, assigned: list[dict], ai: s
         cols = scfg["columns"]
         if "statement_no" not in cols:
             logger.warning("sheet={} statement_no 열 설정 없음 — 명세표번호 안 씀", key)
-        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label=key, check=scfg)
+        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label=key, check=scfg, ai_value=ai)
         gid = None
         for b in blocks:
             for i, rid in enumerate(b["row_ids"]):

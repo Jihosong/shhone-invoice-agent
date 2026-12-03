@@ -243,7 +243,7 @@ class Issuer:
     def process_sheet(self, key: str, scfg: dict, snap: dict) -> None:
         cols = scfg["columns"]
         label = snap.get("label", key)
-        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg)
+        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg, ai_value=self.ai)
         filed = self.filed(key)
         counts = Counter()
         for block_id, rows in group_blocks(snap["rows"]):

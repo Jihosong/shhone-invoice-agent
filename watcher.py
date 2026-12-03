@@ -58,6 +58,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import gspread
@@ -1020,6 +1021,32 @@ def sheet_write_failed(label: str, exc: BaseException) -> None:
         notifier.error(PROTECTED_ALERT, plain=True)
 
 
+AI_FILL = {"red": 0x42 / 255, "green": 0x85 / 255, "blue": 0xF4 / 255}   # #4285f4 — 작성자 'AI' 칸 배경
+PAINT = object()   # SheetWriter.paint: 값은 그대로, 배경만 칠하는 항목 (첫 바퀴 기존 'AI' 칸)
+
+
+def cell_value(value) -> dict:
+    """values API RAW 쓰기와 같은 뜻의 updateCells userEnteredValue (글자는 해석 없이 글자 그대로, 빈 값은 지움)."""
+    if value is None or value == "":
+        return {}
+    if isinstance(value, bool):
+        return {"boolValue": value}
+    if isinstance(value, (int, float, Decimal)):
+        return {"numberValue": float(value) if isinstance(value, Decimal) else value}
+    return {"stringValue": str(value)}
+
+
+def has_fill(fmt: dict | None) -> bool:
+    """userEnteredFormat에 배경색이 있나 (흰색·없음 = 없음). 검정은 JSON에서 {}로 오므로 '있음'."""
+    if not fmt:
+        return False
+    style = (fmt.get("backgroundColorStyle") or {})
+    color = style.get("rgbColor") if "rgbColor" in style else fmt.get("backgroundColor")
+    if color is None:
+        return bool(style.get("themeColor"))
+    return not all(color.get(k, 0) == 1 for k in ("red", "green", "blue"))
+
+
 class SheetWriter:
     """시트 쓰기 모음 — 행 번호가 아니라 row_id로 묶어 두었다가, 쓰기 직전 시트를 다시 읽어
     현재 행 번호로 옮겨 쓴다.
@@ -1033,11 +1060,15 @@ class SheetWriter:
       (읽은 뒤 내용이 바뀌었으면 낡은 판단을 쓰지 않음 — 다음 바퀴가 다시 판단).
     - 같은 칸을 여러 번 add하면 마지막 값만 씀 — watcher·pricer가 한 writer를 같이 쓰면(agent.py run)
       watcher의 중간 상태('확정')는 pricer의 최종 상태(견적완료(사람확인) 등)에 덮여 시트에 안 써짐.
+    - 작성자 칸에 ai_value('AI')를 쓰면 그 칸 배경을 #4285f4로 같이 칠함 (Apps Script onEdit는 API 쓰기에 안 돌아서).
+      그런 칸이 있는 묶음은 values API 대신 spreadsheets.batchUpdate(updateCells) 한 번으로 값+배경을 함께 씀 —
+      호출 수는 그대로 1회. 칠하기만 하고 색을 지우거나 되돌리는 쓰기는 없음 (사람 이름 칸·출고완료 검정 안 건드림).
     """
 
     def __init__(self, cols: dict, data_start_row: int, hash_columns: list[str], label: str = "",
-                 check: dict | None = None):
+                 check: dict | None = None, ai_value: str | None = "AI"):
         self.cols = cols
+        self.ai_value = ai_value   # 작성자 칸에 이 값을 쓰면 배경 칠함 (None = 칠하지 않음)
         self.check = check   # 시트 설정 (header_check 등) — 주면 쓰기 직전 열 밀림(column_shift)이면 아무것도 안 씀
         self.data_start_row = data_start_row
         self.hash_columns = hash_columns
@@ -1063,6 +1094,11 @@ class SheetWriter:
             expect_fp: str | None = None) -> None:
         self.items.append((row_id, rownum, self._pad(row), name, value, expect_fp))
 
+    def paint(self, rownum: int, row: list[str], row_id: str | None = None, expect_fp: str | None = None) -> None:
+        """작성자 칸 배경만 칠함 (값은 안 씀) — 쓰기 직전 다시 읽은 그 칸이 여전히 ai_value일 때만."""
+        if "author" in self.cols and self.ai_value:
+            self.items.append((row_id, rownum, self._pad(row), "author", PAINT, expect_fp))
+
     def mark_new_id(self, row_id: str) -> None:
         self.new_ids.add(row_id)
 
@@ -1078,6 +1114,7 @@ class SheetWriter:
         self.landed_status: dict[int, tuple[str, str, list[str]]] = {}  # 행 → (row_id, 상태, 읽을 때 행) — 알림용
         dropped = 0
         self.landed_ids: set[str] = set()   # 이번 쓰기에 들어간 새 row_id
+        paint_only: set[int] = set()   # PAINT 항목이 떨어진 행
         for row_id, rownum, snap_row, name, value, expect_fp in self.items:
             if row_id and row_id not in self.new_ids:
                 target = where.get(row_id)
@@ -1094,6 +1131,10 @@ class SheetWriter:
             if target != rownum:
                 logger.info("sheet={} id={} 행 이동 {}→{} ({} 쓰기를 새 위치로)",
                             self.label, row_id, rownum, target, name)
+            if value is PAINT:   # 지금 그 칸이 여전히 AI일 때만 (사람이 이름으로 바꿨으면 안 칠함)
+                if self._pad(fresh[target - 1])[self.cols[name] - 1].strip() == self.ai_value:
+                    paint_only.add(target)
+                continue
             if name == "status" and (target, name) in updates:
                 # 같은 바퀴 앞선 쓰기(감시기·pricer — 사람 확인·수정 처리)가 이김: 견적완료 계열을 뒤에서 견적확인필요로 못 내림
                 prev = split_status(str(updates[(target, name)]["values"][0][0]))[0]
@@ -1108,7 +1149,40 @@ class SheetWriter:
                 self.landed_status[target] = (row_id, str(value), snap_row)
             if name == "row_id":
                 self.landed_ids.add(str(value))
+        # 배경 칠할 작성자 칸: 이번에 ai_value를 쓰는 칸 + 칠하기만 할 칸 (같은 칸에 다른 값을 쓰면 안 칠함)
+        self.paint_rows: list[int] = []
+        if self.ai_value and "author" in self.cols:
+            for (target, name), u in updates.items():
+                if name == "author" and u["values"][0][0] == self.ai_value:
+                    self.paint_rows.append(target)
+            self.paint_rows += [t for t in sorted(paint_only)
+                                if (t, "author") not in updates and t not in self.paint_rows]
+        self.cell_writes = [(t, n, u["values"][0][0]) for (t, n), u in updates.items()]
         return list(updates.values()), dropped
+
+    def paint_body(self, sheet_id: int) -> dict:
+        """resolve 결과(값 쓰기 + 칠할 작성자 칸) → spreadsheets.batchUpdate 본문 하나."""
+        paint = set(self.paint_rows)
+        author_col = self.cols.get("author")
+        reqs = []
+
+        def update_cells(row: int, col: int, cell: dict, fields: str) -> dict:
+            return {"updateCells": {"rows": [{"values": [cell]}], "fields": fields,
+                                    "start": {"sheetId": sheet_id, "rowIndex": row - 1, "columnIndex": col - 1}}}
+
+        for target, name, value in self.cell_writes:
+            col = self.cols[name]
+            if name == "author" and target in paint:
+                reqs.append(update_cells(target, col, {"userEnteredValue": cell_value(value),
+                                                       "userEnteredFormat": {"backgroundColor": AI_FILL}},
+                                         "userEnteredValue,userEnteredFormat.backgroundColor"))
+                paint.discard(target)
+            else:
+                reqs.append(update_cells(target, col, {"userEnteredValue": cell_value(value)}, "userEnteredValue"))
+        for target in sorted(paint):   # 값은 그대로, 배경만
+            reqs.append(update_cells(target, author_col, {"userEnteredFormat": {"backgroundColor": AI_FILL}},
+                                     "userEnteredFormat.backgroundColor"))
+        return {"requests": reqs}
 
     def flush(self, ws, dry_run: bool = False) -> int:
         """쓰기 직전 다시 읽고 row_id 기준으로 옮겨 batch_update. 실제 쓴 건수 반환."""
@@ -1124,11 +1198,14 @@ class SheetWriter:
             return 0
         updates, _ = self.resolve(fresh)
         self.last_updates = updates   # 실제 쓴 셀 [{range, values}] — 보고용 (gyeongri 업로드 기록)
-        if updates:
+        if updates or self.paint_rows:
             # 잠금·트랜잭션 없음: 실패하면 예외만 위로 (호출한 쪽이 이 묶음을 버리고 다음 바퀴에 다시 판단·쓰기)
             label = self.label or getattr(ws, "title", "")
             try:
-                ws.batch_update(updates, value_input_option="RAW")
+                if self.paint_rows:   # 작성자 AI 칸 배경까지 → 값+배경을 batchUpdate 한 번으로
+                    ws.spreadsheet.batch_update(self.paint_body(ws.id))
+                else:
+                    ws.batch_update(updates, value_input_option="RAW")
             except Exception as e:
                 self.last_updates = []
                 sheet_write_failed(label, e)
@@ -1141,7 +1218,10 @@ class SheetWriter:
                                         check=not self.quote)
         else:
             self.unwritten_ids = set(self.new_ids)   # 전부 보류됨
-        return len(updates)
+        return len(updates) + sum(1 for t in self.paint_rows if t not in self.written_ai_rows())
+
+    def written_ai_rows(self) -> set[int]:
+        return {t for t, n, _ in self.cell_writes if n == "author"}
 
 
 def load_client_master(con: sqlite3.Connection, extra_names=(), aliases: dict[str, str] | None = None,
@@ -1375,6 +1455,51 @@ class Watcher:
             logger.info("sheet={} 시작 정리: 중복 표시 없음", label)
         return n_basis, n_status
 
+    @staticmethod
+    def paint_existing_ai(writer: "SheetWriter", ws, values: list[list[str]], scfg: dict, label: str) -> int:
+        """시작 첫 바퀴 1회: 작성자 칸이 이미 'AI'인데 배경이 없는 줄 → 같은 writer에 배경 칠하기만 더함
+        (출고완료 TRUE 줄 제외 — 스크립트가 검정으로 칠한 줄). 해당 줄이 있을 때만 서식 읽기 1회. → 칠할 줄 수."""
+        cols = scfg["columns"]
+        ai = writer.ai_value
+        if "author" not in cols or not ai:
+            return 0
+        width = max(cols.values())
+        cands: dict[int, list[str]] = {}
+        for idx in range(scfg["data_start_row"] - 1, len(values)):
+            row = list(values[idx]) + [""] * (width - len(values[idx]))
+            if row[cols["author"] - 1].strip() != ai:
+                continue
+            if "shipped" in cols and row[cols["shipped"] - 1].strip().upper() == "TRUE":
+                continue
+            cands[idx + 1] = row
+        if not cands:
+            return 0
+        lo, hi = min(cands), max(cands)
+        col = col_letter(cols["author"])
+        title = str(ws.title).replace("'", "''")
+        try:
+            meta = ws.spreadsheet.fetch_sheet_metadata(params={
+                "ranges": f"'{title}'!{col}{lo}:{col}{hi}",
+                "fields": "sheets(data(startRow,rowData(values(userEnteredFormat(backgroundColor,backgroundColorStyle)))))"})
+            data = (meta.get("sheets") or [{}])[0].get("data") or [{}]
+        except Exception as e:   # 서식을 못 읽으면 이번엔 안 칠함 (값 쓰기와 상관없음)
+            logger.warning("sheet={} 작성자 AI 칸 배경 확인 실패 — 기존 칸은 안 칠함: {}", label, str(e)[:160])
+            return 0
+        rows_fmt = data[0].get("rowData") or []
+        start = data[0].get("startRow", lo - 1) + 1
+        n = 0
+        for rownum, row in sorted(cands.items()):
+            i = rownum - start
+            vals = (rows_fmt[i].get("values") or [{}]) if 0 <= i < len(rows_fmt) else [{}]
+            if has_fill(vals[0].get("userEnteredFormat")):
+                continue
+            rid = row[cols["row_id"] - 1].strip() if "row_id" in cols else ""
+            fp = fingerprint([row[cols[c] - 1].strip() for c in scfg["hash_columns"]])
+            writer.paint(rownum, row, rid if ROW_ID_RE.match(rid) else None, expect_fp=fp)
+            n += 1
+        logger.info("sheet={} 시작 정리: 작성자 AI 칸 배경 칠함 {}줄 (이미 색 있음 {}줄)", label, n, len(cands) - n)
+        return n
+
     def process_tab(self, key: str, scfg: dict, ws, label: str, today: date, quote: bool = False,
                     reserved_ids: set[str] = frozenset()) -> set[str]:
         """탭 하나 처리 → 이 탭의 행ID 집합. quote=True면 '견적' 탭 (견적만):
@@ -1460,7 +1585,8 @@ class Watcher:
                 for r in ids:
                     file_home.setdefault(r, bid)
 
-        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg)
+        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label, check=scfg,
+                             ai_value=self.common.get("author_ai_value", "AI"))
         writer.quote = quote
         stamp = f"{now.month}/{now.day} {now:%H:%M}"  # 변경 표시 '[변경 11/27 14:05: …]'
         known = known_states(self.common["status_values"])
@@ -1492,6 +1618,8 @@ class Watcher:
 
         if first:
             self.cleanup_marks(writer, values, scfg, label)
+            if not quote:
+                self.paint_existing_ai(writer, ws, values, scfg, label)
 
         if not len(master):
             logger.warning("sheet={} 거래처 마스터 비어 있음 → 모든 묶음 보류-미등록 (agent.py import 필요)", label)

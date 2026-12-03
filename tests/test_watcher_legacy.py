@@ -4,6 +4,7 @@ import sqlite3
 from datetime import date
 
 import pytest
+from gspread.utils import a1_to_rowcol, rowcol_to_a1
 
 from watcher import ST_CONFIRMED, ST_LEGACY, ST_SKIP, ST_TYPING, Watcher, ensure_columns, post_quote_states
 
@@ -15,12 +16,56 @@ STATUS_VALUES = [ST_TYPING, ST_CONFIRMED, "견적완료", "견적확인필요", 
                  ST_SKIP, ST_LEGACY]
 
 
+class FakeSpreadsheet:
+    """gspread Spreadsheet 흉내: batch_update(updateCells — 값은 ws.batch_update로, 배경은 ws.fills에),
+    fetch_sheet_metadata(작성자 열 배경 읽기 — ws.fills에서)."""
+
+    def __init__(self, ws):
+        self.ws = ws
+
+    def batch_update(self, body):
+        self.ws.sheet_batches.append(body)
+        values = []
+        for req in body["requests"]:
+            uc = req["updateCells"]
+            r, c = uc["start"]["rowIndex"] + 1, uc["start"]["columnIndex"] + 1
+            cell = uc["rows"][0]["values"][0]
+            fields = uc["fields"].split(",")
+            if "userEnteredValue" in fields:
+                v = cell.get("userEnteredValue") or {}
+                values.append({"range": rowcol_to_a1(r, c),
+                               "values": [[next(iter(v.values())) if v else ""]]})
+            if "userEnteredFormat.backgroundColor" in fields:
+                self.ws.fills[(r, c)] = cell["userEnteredFormat"]["backgroundColor"]
+        if values:
+            self.ws.batch_update(values, value_input_option="RAW")
+        return {}
+
+    def fetch_sheet_metadata(self, params=None):
+        self.ws.meta_calls.append(params)
+        rng = params["ranges"].split("!")[1]
+        (r1, c), (r2, _) = (a1_to_rowcol(x) for x in rng.split(":"))
+        rows = []
+        for r in range(r1, r2 + 1):
+            fill = self.ws.fills.get((r, c))
+            rows.append({"values": [{"userEnteredFormat": {"backgroundColor": fill}} if fill is not None else {}]})
+        return {"sheets": [{"data": [{"startRow": r1 - 1, "rowData": rows}]}]}
+
+
 class FakeWS:
     title = "11월"
     index = 0
+    id = 0
 
     def __init__(self, rows, header=None):
         self.values = [header or ["날짜", "거래처", "작업완료", "출고완료", "작성자", "상태", "행ID"]] + rows
+        self.fills: dict[tuple[int, int], dict] = {}   # (행, 열) → 배경색 (spreadsheet.batch_update로 칠한 것)
+        self.sheet_batches: list[dict] = []            # spreadsheet.batch_update 본문들
+        self.meta_calls: list[dict] = []               # fetch_sheet_metadata 호출
+
+    @property
+    def spreadsheet(self):
+        return FakeSpreadsheet(self)
 
     def get_all_values(self):
         return [list(r) for r in self.values]
