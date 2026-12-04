@@ -850,11 +850,22 @@ class Pricer:
         logger.info("pricer row={} id={} Y열 품목명 {!r} ({})", r["rownum"], r["row_id"], comp.text, comp.method)
         return False
 
+    def y_stale_agent(self, row_id: str, y: str) -> bool:
+        """Y가 에이전트가 쓴 글 그대로(item_text_agent)인데 옛 품목명 규칙(item_text.RULES_VERSION 다름)으로 쓴 것."""
+        from item_text import RULES_VERSION
+        try:
+            got = self.con.execute("SELECT item_text_agent, item_text_src FROM rows WHERE row_id=?",
+                                   (row_id,)).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return bool(got and got[0] and got[0] == y and not str(got[1] or "").startswith(f"{RULES_VERSION}:"))
+
     Y_BACKFILL_STATES = frozenset({*QUOTED_STATES, ST_CHECK, ST_HCHECK})   # 견적 계열 (견적완료·사람수정·사람확인·견적확인필요·동명확인)
 
     def y_backfill(self, key: str, snap: dict, cols: dict, writer, cell, index, cutoff) -> int:
         """에이전트 시작 후 첫 바퀴에 탭마다 한 번: Y열이 있는 탭의 견적 계열 행 중 명세표번호 없고 Y가 빈 행 → Y를 채움
-        (Y 기능 도입 전에 견적된 행). 이미 글이 있는 Y·이번 바퀴에 견적하며 Y를 다룬 행은 안 건드림. 같은 writer(batch)로."""
+        (Y 기능 도입 전에 견적된 행). Y가 에이전트 글 그대로인데 옛 규칙(RULES_VERSION)으로 쓴 것도 새 규칙으로 다시 씀.
+        사람이 고친 Y·이번 바퀴에 견적하며 Y를 다룬 행은 안 건드림. 같은 writer(batch)로."""
         tab = (key, bool(snap.get("quote")))
         if tab in self._y_backfilled or not snap.get("item_col") or "item_text" not in cols:
             return 0
@@ -866,8 +877,11 @@ class Pricer:
             if r["status"] not in self.Y_BACKFILL_STATES:
                 continue
             row = r["row"]
-            if cell(row, "item_text") or ("statement_no" in cols and cell(row, "statement_no")):
+            if "statement_no" in cols and cell(row, "statement_no"):
                 continue
+            y = cell(row, "item_text")
+            if y and not self.y_stale_agent(r["row_id"], y):
+                continue   # 사람 글 또는 지금 규칙으로 에이전트가 쓴 글
 
             def set_cell(rownum, name, value, row=row, r=r):
                 writer.add(rownum, name, value, row, row_id=r["row_id"], expect_fp=r.get("fp"))
@@ -876,7 +890,7 @@ class Pricer:
             self.item_text_step(r, row, cols, snap, set_cell, cell(row, "unit_price"), index, cutoff)
             n += 1
         if n:
-            logger.info("pricer sheet={} 첫 바퀴 Y열 품목명 채움 {}행 (견적 계열·명세표번호 없음·Y 빈 행)",
+            logger.info("pricer sheet={} 첫 바퀴 Y열 품목명 채움 {}행 (견적 계열·명세표번호 없음·Y 빈 행 또는 옛 규칙 에이전트 글)",
                         snap.get("label", key), n)
         return n
 

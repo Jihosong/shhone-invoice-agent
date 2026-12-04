@@ -29,7 +29,7 @@ def idx(*lines):
 
 
 def row(e="", d="", q="", u="45000", client="가사", reg=REG, h=""):
-    return it.RowText(client, reg, d, e, "", h, q, u)
+    return it.RowText(client, reg, d, e, h, q, u)
 
 
 class FakeAI:
@@ -573,3 +573,85 @@ def test_first_pass_backfills_empty_y_once():
     p3._name_writer, p3.job_index, p3._y_touched = False, (lambda: idx()), {"A", "B", "C"}
     writes.clear()
     assert p3.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 1 and writes[0][0] == 6
+
+
+# ---------------------------------------------------------------- 난이도(F) 제외·치수 중복 제거
+CASE_AI = "씸레스파이프 면작업 (Ø36 / 660 기준, 작업 난이도 중급) 작업어려움"
+
+
+def test_difficulty_f_not_in_writer_input(tmp_path):
+    rt = it.RowText.from_get(lambda n: {"main_msg": "씸레스파이프 면작업", "spec_qty": "Ø36 / 660 / 1개",
+                                        "difficulty": "중급", "pre_note": "작업어려움"}.get(n, ""), "가사", REG)
+    assert "중급" not in json.dumps(rt.raw, ensure_ascii=False) and not hasattr(rt, "f")
+    fake = FakeAI("씸레스파이프 면작업")
+    it.compose(rt, idx(), CUT, writer(tmp_path, fake))
+    msg = user_msg(fake)
+    assert "난이도" not in msg and "중급" not in msg and "F " not in msg
+
+
+@pytest.mark.parametrize("answer", [CASE_AI, "시린더호닝 (난이도 상급)", "시린더호닝 하급", "작업난이도:중 시린더호닝"])
+def test_difficulty_words_never_in_name(tmp_path, answer):
+    got = it.compose(row(d="씸레스파이프 면작업", e="Ø36 / 660 / 1개", q="작업어려움 난이도 중급"), idx(), CUT,
+                     writer(tmp_path, FakeAI(answer)))
+    for bad in ("난이도", "중급", "상급", "하급"):
+        assert bad not in got.text
+
+
+def test_case_dims_and_difficulty_removed(tmp_path):
+    get_row = row(d="씸레스파이프 면작업", e="Ø36 / 660 / 1개", q="작업어려움")
+    got = it.compose(get_row, idx(), CUT, writer(tmp_path, FakeAI(CASE_AI)))
+    assert got.text in ("씸레스파이프 면작업 작업어려움", "씸레스파이프 면작업 (작업어려움)")
+    assert job_items(get_row.getter())[0].spec == "Ø36 / 660"
+
+
+@pytest.mark.parametrize("answer", ["시린더호닝 Ø50 +0~0.05 / 300", "시린더호닝 (Ø50 기준)", "시린더호닝 300L",
+                                    "시린더호닝 L300", "시린더호닝 +0~+0.05"])
+def test_dims_removed_without_client_style(tmp_path, answer):
+    got = it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, writer(tmp_path, FakeAI(answer)))
+    assert got.text == "시린더호닝"
+
+
+def test_dims_kept_when_client_history_uses_them(tmp_path):
+    hist = idx(ln(1, "2026-10-02", "NO44 Ø74(Ø74.5+0.0~Ø75+0.0)", "Ø74 / 200", 74.0, 200, client="모베이스"))
+    fake = FakeAI("NO45 Ø80(Ø80.5+0.0~Ø81+0.0)")
+    got = it.compose(row(e="NO45 Ø80 / 200 / 1개", client="모베이스"), hist, CUT, writer(tmp_path, fake))
+    assert got.text == "NO45 Ø80(Ø80.5+0.0~Ø81+0.0)"
+    assert "품목명 안에 치수를 쓰는 양식" in user_msg(fake)
+
+
+def test_dims_not_restored_by_word_check(tmp_path):
+    got = it.compose(row(e="기장 660 기준 Ø36 / 1개"), idx(), CUT, writer(tmp_path, FakeAI("면작업 Ø36 / 660 기준")))
+    assert "660" not in got.text and "기준" not in got.text and "Ø" not in got.text
+
+
+def test_model_tokens_survive_dim_strip():
+    assert it.strip_dims("케이스 TG125N QL120 A84400213-005") == "케이스 TG125N QL120 A84400213-005"
+
+
+def test_first_pass_rewrites_old_rule_agent_y_only():
+    import pricer
+    con = con_db()
+    rows = [bf_row("A", 3, "견적완료", y=CASE_AI), bf_row("B", 4, "견적완료", y="사람이 고친 글"),
+            bf_row("C", 5, "견적완료", y="막힘 시린더호닝"), bf_row("D", 6, "견적완료", y=CASE_AI, stmt="20261201-1")]
+    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('A', ?, 'abcdef0123456789')", (CASE_AI,))
+    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('B', ?, 'abcdef0123456789')", (CASE_AI,))
+    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('C', '막힘 시린더호닝', ?)",
+                (f"{it.RULES_VERSION}:0123456789abcdef",))
+    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('D', ?, 'abcdef0123456789')", (CASE_AI,))
+    p = pricer.Pricer({}, con)
+    p._name_writer = False
+    p.job_index = lambda: idx()
+    writes = []
+
+    class W:
+        def add(self, rownum, name, value, *a, **k):
+            writes.append((rownum, name, value))
+
+    def cell(r, name):
+        i = COLS.get(name)
+        return r[i - 1].strip() if i and i - 1 < len(r) else ""
+
+    assert p.y_backfill("imgagong", {"rows": rows, "item_col": True, "label": "임가공"}, COLS, W(), cell, None, CUT) == 1
+    assert writes == [(3, "item_text", "막힘 시린더호닝")]
+    agent, src = con.execute("SELECT item_text_agent, item_text_src FROM rows WHERE row_id='A'").fetchone()
+    assert agent == "막힘 시린더호닝" and src.startswith(f"{it.RULES_VERSION}:")

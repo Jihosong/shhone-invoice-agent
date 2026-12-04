@@ -11,6 +11,10 @@ Y 내용 = 품목명만. 다품목은 E의 품목 순서대로 SEP(' + ')로 잇
 - 단가 산정 이유(동결·할인·유사품 등)는 명세표에 안 씀 (strip_reasons).
 - D·E·H·Q 어디든 '명세표에 쓰지 말 것' 또는 '//' 뒤의 글은 명세표(품목·규격·적요)에 안 나감 (strip_private).
 - 인도네시아어 원문은 명세표에 안 나감 (strip_indonesian, 사전 config/id_glossary.yaml).
+- F열(난이도)은 사내 작업자 배정용 — 작성기 입력(AI 프롬프트·이력 비교·낱말 검사·특이사항) 어디에도 안 씀.
+  품목에 쓰는 출처는 D·E·H(연마량)·Q와 조도뿐. 'F 유래 표현'(난이도·중급/상급/하급)은 품목명에서 뺌 (strip_difficulty).
+- Ø·공차·기장은 규격 칸에 들어가므로 품목명에 반복하지 않음 (strip_dims). 예외: 그 거래처 이력 품목명이 치수를
+  품목명 안에 쓰는 양식일 때 (모베이스 'NO44 Ø74(Ø74.5+0.0~Ø75+0.0)').
 
 작성 (compose):
   1) 품목마다 같은 거래처 완전 동일품(Ø·공차·기장 일치) 이력이 있으면 그 품목명 (시트 품번·키워드로 고침) — AI 없음.
@@ -34,6 +38,7 @@ ROOT = Path(__file__).parent
 GLOSSARY_PATH = ROOT / "config" / "id_glossary.yaml"
 CALL_LOG = ROOT / "logs" / "ai_calls.jsonl"
 
+RULES_VERSION = "v2"                        # 품목명 규칙 판 — item_text_src 앞머리. 다르면 에이전트 글 Y를 새 규칙으로 다시 씀
 SEP = " + "
 NAME_MAX = 80
 SPEC_MAX = 58
@@ -223,6 +228,47 @@ def id_prompt_lines(raw: dict, path: Path | None = None) -> list[str]:
         f"  · {h.orig} → {h.ko} ({label.get(h.kind, h.kind)})" for h in hits]
 
 
+# ---------------------------------------------------------------- 난이도(F)·치수 — 품목명에 안 씀
+_DIFF_RE = re.compile(r"(?:작업\s*)?난이도\s*[:：]?\s*(?:초급|중급|상급|하급|고급|[상중하])?(?![가-힣])"
+                      r"|(?<![가-힣])(?:초급|중급|상급|하급)(?![가-힣])")
+_N = r"\d+(?:\.\d+)?"
+_TOL = r"[+-]?\s*" + _N + r"\s*~\s*(?:[ØΦφ⌀]\s*)?[+-]?\s*" + _N
+_DIA = r"[ØΦφ⌀]\s*" + _N + r"(?:\s*\(?\s*(?:" + _TOL + r"|[ØΦφ⌀]\s*" + _N + r"[^()]*)\s*\)?|\s*" + _TOL + r")?"
+_LEN = r"(?:기장\s*)?(?<![A-Za-z0-9])L\s*" + _N + r"(?![\d.])|(?:기장\s*)" + _N + r"\s*(?:mm|L)?|(?<![A-Za-z0-9.])" + _N + r"\s*L(?![A-Za-z])"
+_DIM_RE = re.compile(
+    r"(?:" + _DIA + r")(?:\s*[/x×*]\s*(?:L\s*)?" + _N + r"\s*(?:mm|L)?(?![\d.]))*(?:\s*기준)?"
+    r"|(?<![A-Za-z0-9])" + _TOL + r"(?:\s*기준)?"
+    r"|(?:" + _LEN + r")(?:\s*기준)?")
+_DIM_HINT_RE = re.compile(r"[ØΦφ⌀]\s*\d")
+
+
+def strip_difficulty(name: str) -> str:
+    """F열 유래 표현(작업 난이도 중급·상급·하급 …)을 뺌 — 난이도는 사내 작업자 배정용."""
+    return _tidy(_DIFF_RE.sub(" ", name or ""))
+
+
+def strip_dims(name: str) -> str:
+    """품목명에서 Ø·공차·기장과 그 '기준' 꼬리를 뺌 (규격 칸에 따로 나감)."""
+    return _tidy(_DIM_RE.sub(" ", name or ""))
+
+
+def uses_dims(items) -> bool:
+    """거래처 이력 품목명이 품목명 안에 치수(Ø…)를 쓰는 양식인지."""
+    return any(_DIM_HINT_RE.search(str(t or "")) for t in items)
+
+
+def _tidy(s: str) -> str:
+    """빼고 남은 빈 괄호·구분자 정리."""
+    for _ in range(3):
+        s = re.sub(r"\(\s*[,/·\s]*\)", "", s)
+        s = re.sub(r"\(\s*[,/·]\s*", "(", s)
+        s = re.sub(r"\s*[,/·]\s*\)", ")", s)
+        s = re.sub(r"\s*,\s*(?:,\s*)+", ", ", s)
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+\)", ")", s)
+    return re.sub(r"\s{2,}", " ", s).strip(" ,/·")
+
+
 # ---------------------------------------------------------------- 품번·모델명 토큰 / 행 키워드
 _MODEL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,6}-?\d[A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|\d{6,}(?:-\d+)?)"
                              r"(?![A-Za-z0-9])")
@@ -399,7 +445,8 @@ _JOSA_RE = re.compile(r"(?:으로|에서|에게|까지|부터|이랑|하고|이|
 _STOP_WORDS = frozenset({
     "개", "개씩", "수량", "기장", "구경", "내경", "외경", "공차", "규격", "치수", "길이", "총", "각", "및", "등", "약",
     "있음", "없음", "있습니다", "없습니다", "주세요", "바랍니다", "부탁", "부탁드립니다", "해주세요", "합니다", "입니다",
-    "드립니다", "같이", "그대로", "참고", "이상", "이하", "정도", "기준", "에서", "으로", "까지", "부터"})
+    "드립니다", "같이", "그대로", "참고", "이상", "이하", "정도", "기준", "에서", "으로", "까지", "부터",
+    "난이도", "초급", "중급", "상급", "하급", "고급"})   # 난이도는 F열(작업자 배정용) — 품목명에 안 씀
 
 
 def sheet_words(text: str, path: Path | None = None) -> list[str]:
@@ -554,29 +601,28 @@ def history_refs(index, client: str, reg_no: str, parts: list, cutoff: date, n: 
 # ---------------------------------------------------------------- 입력
 @dataclass
 class RowText:
-    """작성기 입력 — 시트 원문 (제외 규칙은 작성기가 적용)."""
+    """작성기 입력 — 시트 원문 (제외 규칙은 작성기가 적용). F(난이도)는 일부러 없음 — 사내 작업자 배정용."""
     client: str = ""
     reg_no: str = ""
     d: str = ""
     e: str = ""
-    f: str = ""
     h: str = ""
     q: str = ""
     u: str = ""
 
     @classmethod
     def from_get(cls, get, client: str = "", reg_no: str = "") -> "RowText":
-        return cls(client or "", reg_no or "", get("main_msg"), get("spec_qty"), get("difficulty"),
+        return cls(client or "", reg_no or "", get("main_msg"), get("spec_qty"),
                    get("stock_removal"), get("pre_note"), get("unit_price"))
 
     def getter(self):
-        m = {"main_msg": self.d, "spec_qty": self.e, "difficulty": self.f, "stock_removal": self.h,
+        m = {"main_msg": self.d, "spec_qty": self.e, "stock_removal": self.h,
              "pre_note": self.q, "unit_price": self.u, "item_text": ""}
         return lambda name: str(m.get(name, "") or "").strip()
 
     @property
     def raw(self) -> dict:
-        return {"main_msg": self.d, "spec_qty": self.e, "difficulty": self.f, "pre_size": self.h,
+        return {"main_msg": self.d, "spec_qty": self.e, "pre_size": self.h,
                 "pre_note": self.q}
 
 
@@ -592,14 +638,16 @@ class Composed:
 
 def src_fingerprint(row: RowText, ref_ids) -> str:
     payload = json.dumps([row.d, row.e, row.q, row.u, sorted(int(i) for i in ref_ids)], ensure_ascii=False)
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+    return f"{RULES_VERSION}:" + hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------- AI
 SYSTEM = """너는 호닝(실린더 내경 연마) 임가공 업체 거래명세표의 '품목명' 칸을 쓰는 사람이다.
 규칙:
 1. 답은 품목명 한 줄만. 품목이 N개면 품목 순서대로 ' + '(앞뒤 공백)로 이어 정확히 N개. 설명·이유·따옴표·번호 금지.
-2. 규격(구경·공차·기장)·수량·단가는 쓰지 않는다. 규격 칸이 따로 있다.
+2. 규격(Ø구경·공차·기장)·수량·단가는 쓰지 않는다. 규격 칸이 따로 있다. '기준' 같은 치수 꼬리도 쓰지 않는다.
+   예외: 같은 거래처 과거 품목명이 품목명 안에 치수를 쓰는 양식이면 그 양식대로 (예: 'NO44 Ø74(Ø74.5+0.0~Ø75+0.0)').
+   난이도(초급·중급·상급·하급)는 사내용이므로 쓰지 않는다.
 3. 같은 거래처 과거 품목명이 있으면 그 거래처 표기 양식(낱말 순서·띄어쓰기·괄호·품번 위치)을 따른다.
    예) '케이스 TG125 QL125', '구스넥(…)NO44', 'A84400044-003 (칼라토크)', 'RETAINER(8832126)', '시린더호닝(막힘)호닝전-0.3'.
 4. 과거 품목명이 없으면 '재질·형태 키워드 + 공정명' (예: 시트에 SUS·막힘이 있으면 'SUS 막힘 시린더호닝').
@@ -613,13 +661,14 @@ SYSTEM = """너는 호닝(실린더 내경 연마) 임가공 업체 거래명세
 9. 품목 하나는 80자 이내."""
 
 
-def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path | None = None) -> str:
+def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path | None = None,
+                  dims_ok: bool = False) -> str:
     def clean(t):
         return strip_indonesian(strip_private(t), path)
 
     n = len(parts)
     lines = [f"거래처: {row.client or '(미등록)'}", f"품목 수: {n}"]
-    for label, v in (("D 주요 메시지", row.d), ("E 공차x갯수", row.e), ("F 난이도", row.f), ("H 연마량", row.h),
+    for label, v in (("D 주요 메시지", row.d), ("E 공차x갯수", row.e), ("H 연마량", row.h),
                      ("Q 물품 세부 정보", row.q), ("U 단가", row.u)):
         v = clean(v) if label[0] != "U" else v
         if v:
@@ -638,6 +687,8 @@ def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path
         lines.append(line)
     lines.append("같은 거래처 과거 품목명 (최근순):" if refs else "같은 거래처 과거 품목명: 없음")
     lines += [f"- {ln.date.isoformat()} | {ln.item} | {ln.spec}".rstrip(" |") for ln in refs]
+    lines.append("치수: 이 거래처는 품목명 안에 치수를 쓰는 양식 — 과거 품목명대로" if dims_ok
+                 else "치수: 품목명에 Ø·공차·기장을 쓰지 않음 (규격 칸에 따로)")
     lines.append(f"\n품목명 {n}개를 ' + '로 이은 한 줄만 답하라.")
     return "\n".join(lines)
 
@@ -755,18 +806,21 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
     parts = job_items(row.getter())
     sheet = strip_private(" ".join((row.d, row.e, row.q)))
     fixed: dict[int, str] = {}
+    exact_items: list[str] = []
     for i, p in enumerate(parts):
         ln = exact_history(index, row.client, row.reg_no, p, cutoff)
         if ln is not None:   # 이력 품목명 그대로 — 단, 이번 행에 근거 없는 행별 특이사항은 뺌
+            exact_items.append(ln.item)
             fixed[i] = clean_history(ln.item, sheet, ai, tag=row.client) or ln.item
     refs = history_refs(index, row.client, row.reg_no, parts, cutoff)
+    dims_ok = uses_dims(exact_items + [ln.item for ln in refs])   # 거래처 양식이 품목명에 치수를 씀
     src = src_fingerprint(row, [ln.id for ln in refs])
     names: list[str] | None = None
     method, error = "기본", ""
     if len(fixed) == len(parts):
         names, method = [fixed[i] for i in range(len(parts))], "이력"
     elif ai is not None:
-        msg = build_message(row, parts, fixed, refs, path)
+        msg = build_message(row, parts, fixed, refs, path, dims_ok)
         got, error = ai.write(msg, len(parts), tag=row.client, client_name=row.client)
         if got:
             names, method = got, "AI"
@@ -780,6 +834,9 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
     for i, (p, nm) in enumerate(zip(parts, names)):
         if method != "기본" or i in fixed:
             nm = ground(nm, sheet)
+        nm = strip_difficulty(nm)
+        if not dims_ok:
+            nm = strip_dims(nm)
         nm = enforce(clean_name(nm), p.tokens, p.keywords)
         out.append(clean_name(nm) or clean_name(p.default_name) or "시린더호닝")
     # 검사: 시트 D·E·Q의 한국어 낱말이 (제외 규칙에 안 걸리면) 품목명에서 빠지지 않게 — 빠졌으면 끝에 다시 붙임
