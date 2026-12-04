@@ -1,0 +1,50 @@
+# 인도네시아어 → 한국어 작업 메모 사전 (사람이 편집하는 파일, item_text.py 가 읽음 — 고치면 다음 바퀴부터 반영)
+#
+# 시트 D·E·H·Q 칸에 작업자용 인도네시아어 메모가 섞여 들어온다. 에이전트는:
+#   - 견적: 이 사전을 참고 자료로 AI 견적 프롬프트에 넣고, price(단가 영향) 표현이 있으면 동일품 단가를 그대로 쓰지 않고
+#     AI가 해석해 반영. 산출근거 끝에 '[ID: 원문 → 해석]' 한 줄.
+#   - 명세표(품목·규격·적요): 인도네시아어 원문은 절대 안 나감. price 표현만 한국어 해석을 짧게 괄호로 넣을 수 있음.
+#     work(작업 지시·주의)·word(연결어)·signal 은 명세표·견적 어디에도 안 씀.
+#
+# 형식: - {id: 원문, ko: 해석, kind: price|work|word|signal}
+#   id 안의 {n} = 숫자 (0.1, 0.05, 2 …), ko 의 {n} 에 그대로 들어감. 여러 단어 표현은 긴 것부터 맞춤.
+#   대소문자 무시. 맞춤법이 흔히 틀리는 말은 따로 한 줄 (selasai).
+terms:
+  # --- price: 단가에 영향 (연마량·추가 공정·수량·기장)
+  - {id: "makan {n} dari sekarang", ko: "현재 치수에서 {n} 더 연마", kind: price}
+  - {id: "makan {n}", ko: "{n} 추가 연마", kind: price}
+  - {id: "makan", ko: "연마(먹임)", kind: price}
+  - {id: "potong", ko: "절단", kind: price}
+  - {id: "panjang beda angka sama", ko: "기장 다름·치수 같음", kind: signal}   # 다품목 신호 — 견적 AI 참고만
+  # --- work: 작업 지시·주의 (견적·명세표 어디에도 안 씀)
+  - {id: "dari sekarang", ko: "현재 치수 기준", kind: work}
+  - {id: "kulit luar", ko: "외피·표면", kind: work}
+  - {id: "hati-hati", ko: "주의", kind: work}
+  - {id: "kiri", ko: "좌", kind: work}
+  - {id: "kanan", ko: "우", kind: work}
+  - {id: "dulu", ko: "먼저", kind: work}
+  - {id: "selesai", ko: "완료", kind: work}
+  - {id: "selasai", ko: "완료", kind: work}
+  - {id: "mendekati", ko: "~에 가깝게", kind: work}
+  - {id: "tengah", ko: "중간", kind: work}
+  - {id: "tunggu", ko: "대기", kind: work}
+  - {id: "ambil", ko: "가져감", kind: work}
+  - {id: "presisi", ko: "정밀", kind: work}
+  - {id: "besok", ko: "내일", kind: work}
+  - {id: "halus", ko: "매끄럽게", kind: work}
+  # --- word: 연결어·수식어 (해석 보조용)
+  - {id: "dan", ko: "그리고", kind: word}
+  - {id: "dengan", ko: "~로", kind: word}
+  - {id: "angka", ko: "수치", kind: word}
+  - {id: "sampai", ko: "까지", kind: word}
+  - {id: "sudah", ko: "이미", kind: word}
+  - {id: "tidak", ko: "아님", kind: word}
+  - {id: "banyak", ko: "많이", kind: word}
+  - {id: "kalau", ko: "만약", kind: word}
+  - {id: "besar", ko: "큼", kind: word}
+  - {id: "sekali", ko: "매우", kind: word}
+  - {id: "saja", ko: "만", kind: word}
+
+# 해석은 없지만 인도네시아어로 알아볼 단어 (명세표에서 지울 때 앞뒤 말까지 함께 지우려고). 필요하면 추가
+words: [ini, itu, yang, ke, di, untuk, lagi, harus, jangan, pakai, bisa, ukuran, sama, beda, panjang, semua,
+        nanti, mau, ada, atau, juga, sesuai, lubang, pas, kasih, buat, sedikit, lebih, kurang, baru, lama]

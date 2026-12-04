@@ -63,8 +63,8 @@ def test_human_fix_then_same_month_reorder_is_high_with_new_price(env):
     p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=E, status="견적확인필요", price="45,000",
                                                                 basis=w[(5, "basis")]), "견적확인필요")))
     assert FakeWriter.last.writes[(5, "status")] == pricer.ST_QUOTED_EDIT
-    assert sheet_rows(con) == [("R1", TODAY.isoformat(), "가사", REG, "시린더호닝", "Ø50 +0~+0.05 / 300", 2.0, 45000,
-                                "job", 50.0, 300.0, "시트 확정")]   # 규격 표기는 직전 명세표 그대로 (발행 줄과 같음)
+    assert sheet_rows(con) == [("R1", TODAY.isoformat(), "가사", REG, "시린더호닝", "Ø50+0.0~+0.05 / 300", 2.0, 45000,
+                                "job", 50.0, 300.0, "시트 확정")]   # 규격은 시트 E 그대로 (발행 줄과 같음 — 이력이 덮지 않음)
     # job_quotes: 에이전트 단가 vs 사람 단가 둘 다 남음
     assert con.execute("SELECT price, agent_price, agent_method, agent_conf, human_price FROM job_quotes"
                        " WHERE row_id='R1'").fetchone() == ("45000", "40000", M_SAME, "mid", "45000")

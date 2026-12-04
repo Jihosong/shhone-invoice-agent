@@ -57,6 +57,8 @@ CRED_KEYS = ("NCP_ACCESS_KEY", "NCP_SECRET_KEY", "NCP_SERVICE_ID", "SMS_FROM", "
 # 2번 '확인 필요' 대상 상태 (메시지에도 이 순서로)
 CHECK_STATUSES = ("견적확인필요", "보류-미등록", "동명확인", "보류-동명", "발행후수정-확인", "기존건-확인필요",
                   "사람처리-명세표중복확인", "출고후-명세표확인")
+# 상태가 확인 필요가 아니어도 이 안내가 붙으면 확인 필요 문자(즉시) — Y열 품목명 조각 수 ≠ 품목 수 (발행 보류)
+CHECK_NOTES = ("품목 수 불일치 — Y열 확인",)
 # 상태 칸 끝 에이전트 안내 '[…]' (watcher.split_status와 같은 모양) — 안내가 붙은 확인 필요는 10분 묶음 없이 즉시
 _NOTE_RE = re.compile(r"^(.*?\S)\s*\[([^\[\]]*)\]\s*$")
 
@@ -606,7 +608,7 @@ class Notifier:
         self.con.execute("INSERT INTO status_events(at, row_id, status) VALUES(?,?,?)", (at, row_id, base))
         if not check:
             return
-        if base not in CHECK_STATUSES:
+        if base not in CHECK_STATUSES and note not in CHECK_NOTES:
             self.con.execute("DELETE FROM notified WHERE row_id=?", (row_id,))
             return
         got = self.con.execute("SELECT status FROM notified WHERE row_id=?", (row_id,)).fetchone()

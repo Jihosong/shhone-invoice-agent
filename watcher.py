@@ -122,7 +122,8 @@ HOLD_PREFIX = "보류-"
 # 거래처 이름에 괄호가 든 경우('주]한영산업', '[주]한영산업', '○○산업[주]')도 표시 하나로 봄: 이름 안의 짝 맞는 [..],
 # 또는 바로 뒤가 글자인 외짝 '['·']'까지 허용 (이걸 못 떼면 매 바퀴 표시가 하나씩 앞에 쌓임 — 2026-11-30 한영산업)
 _TAG_INNER = r"(?:[^\[\]]|\[[^\[\]\s]*\]|[\[\]](?=[^\s\[\]]))*"
-_BLOCK_MARK = (rf"\[(?:{_TAG_INNER} \d+/\d+|(?:동명확인|수동처리|주의|발행 후 변경):{_TAG_INNER}|→ [^\[\]]*)\]")
+_BLOCK_MARK = (rf"\[(?:{_TAG_INNER} \d+/\d+|(?:동명확인|수동처리|주의|발행 후 변경):{_TAG_INNER}|→ [^\[\]]*"
+               r"|품목 사람글 유지)\]")   # Y열 사람 글 유지 (item_text.KEEP_MARK)
 BLOCK_TAG_RE = re.compile(rf"^(?:{_BLOCK_MARK} ?)+")
 # 산출근거·상태 칸의 에이전트 표시 전부 (멱등 정리용): 묶음 표시·안내·[→ 파일]·[자동업로드 …]·[견적만]·
 # [검수완료 — 단가 확인 필요]·[변경 …]·[… — 단가 재확인]. 같은 표시가 한 칸에 둘 이상이면 첫 것만 남김.
@@ -147,7 +148,9 @@ CREATE TABLE IF NOT EXISTS issue_file_blocks(
 # issue_file_blocks: 파일에 담긴 뒤 사람 작성자 → 사람처리-명세표중복확인 표시한 때 / 사람이 상태 칸을 비워 확인한 때
 FILE_BLOCK_EXTRA = {"human_flag_at": "TEXT", "human_ack_at": "TEXT",
                     # block_date = 명세표 일자(발행일 — issue.statement_date: issue), intake_date = 입고일(블록 A열)
-                    "intake_date": "TEXT"}
+                    "intake_date": "TEXT",
+                    # 발행에 실제로 쓴 Y열 '명세표 품목' 글 {row_id: 글} — 발행 뒤 Y 변경 → 발행후수정-확인, 시트 학습 품목명
+                    "item_texts": "TEXT"}
 # issue_files: issue_date = 발행일(파일 만든 날), intake_dates = 담긴 묶음 입고일들(쉼표)
 ISSUE_FILE_EXTRA = {"issue_date": "TEXT", "intake_dates": "TEXT"}
 # 기존 DB에는 없을 수 있는 열 → 없으면 ALTER
@@ -163,11 +166,19 @@ EXTRA_COLUMNS = {"work_end_state": "TEXT", "shipped_state": "TEXT", "work_end_fl
                  # ID 없는 행이 있으면 그 ID를 다시 씀 → 같은 행이 새 행으로 안 보임. 끝내 안 나타나면 '삭제됨' 대신 DB에서 지움.
                  "id_unwritten": "INTEGER",
                  # 출고후-명세표확인 전 상태 / 사람이 확인한 때 (묶음 안 한 줄이라도 있으면 묶음 확인됨)
-                 "pre_ship": "TEXT", "ship_ack": "TEXT"}
+                 "pre_ship": "TEXT", "ship_ack": "TEXT",
+                 # Y열 '명세표 품목' (item_text.py): 에이전트가 마지막으로 쓴 글·때·입력 지문(D·E·Q·U + 참고 이력 id) /
+                 # 지난 바퀴에 본 Y 글 (발행 뒤 변경 감지) / 1 = 재견적 때 사람 글이라 안 건드림 ('[품목 사람글 유지]')
+                 "item_text_agent": "TEXT", "item_text_at": "TEXT", "item_text_src": "TEXT",
+                 "item_text_seen": "TEXT", "item_text_kept": "INTEGER"}
 TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료", "inspection": "검수완료(K)"}
 # 상태 칸 끝 에이전트 안내 '[…]' — '견적확인필요 [검수완료 — 단가 확인 필요]'. 판정은 앞부분(상태)으로, 안내는 매 바퀴 다시 정함.
 STATUS_NOTE_RE = re.compile(r"^(.*?\S)\s*\[([^\[\]]*)\]\s*$")
 INSPECTION_NOTE = "검수완료 — 단가 확인 필요"
+# Y열 '명세표 품목' (item_text.py와 같은 글)
+ITEM_MISMATCH_NOTE = "품목 수 불일치 — Y열 확인"   # 상태 칸 안내 — Y 조각 수 ≠ 품목 수
+KEEP_MARK = "[품목 사람글 유지]"                    # 산출근거 묶음 표시 — 재견적 때 사람이 쓴 Y 그대로 둠
+Y_CHANGE_DESC = "Y 품목 변경"                        # 발행후수정-확인 설명
 
 
 def split_status(text: str, known: set[str] | frozenset = frozenset()) -> tuple[str, str]:
@@ -449,9 +460,27 @@ def header_changes(values: list[list[str]], scfg: dict) -> list[tuple[str, str, 
             out.append(("?", name, str(want), ""))
             continue
         got = header[col - 1] if col - 1 < len(header) else ""
+        if name in OPTIONAL_COLUMNS and not (got or "").strip():
+            continue   # 이 탭에 없는 선택 열 (Y 명세표 품목) — 비교 안 함
         if re.sub(r"\s+", "", str(want)) not in re.sub(r"\s+", "", got or ""):
             out.append((col_letter(col), name, str(want), (got or "").strip()))
     return out
+
+
+OPTIONAL_COLUMNS = frozenset({"item_text"})   # 없는 탭도 있는 열 — 머리글 비교·쓰기를 그 탭에서만 건너뜀
+
+
+def item_text_available(ws, values: list[list[str]], scfg: dict) -> bool:
+    """이 탭에 Y열 '명세표 품목'이 있는지: 시트 설정에 item_text 열이 있고, 탭 열 수(ws.col_count)가 그 열 이상.
+    열 수를 모르면(테스트 가짜 등) 머리글 행들 중 그 칸에 글이 있는지로."""
+    col = (scfg.get("columns") or {}).get("item_text")
+    if not col or scfg.get("kind") != "job":
+        return False
+    n = getattr(ws, "col_count", None)
+    if isinstance(n, int):
+        return n >= col
+    hrows = values[:int(scfg.get("header_rows") or 1)]
+    return any(len(r) >= col and str(r[col - 1]).strip() for r in hrows)
 
 
 def header_problems(values: list[list[str]], scfg: dict) -> list[str]:
@@ -1540,6 +1569,12 @@ class Watcher:
         if not quote:
             self.month_start_check(key, label, ws.title, values, scfg, today)
         width = max(cols.values())
+        # Y열 '명세표 품목' (임가공): 열 수 < 25인 탭은 Y 기능 전체를 건너뜀 (지금 방식으로 발행) — 로그 1줄 (바뀔 때만)
+        item_col = item_text_available(ws, values, scfg)
+        if scfg.get("kind") == "job" and "item_text" in cols:
+            self._log_on_change((snap_key, "item_col"), None if item_col else "INFO",
+                                "sheet={} '{}' 탭에 Y열(명세표 품목) 없음 (열 {}개) → 명세표 품목 기능 건너뜀, 지금 방식으로 발행",
+                                label, ws.title, getattr(ws, "col_count", "?"))
         master = load_client_master(self.con, self.common.get("skip_clients") or [],
                                     rules=load_client_rules(getattr(self, "alias_path", None)))
         item_hash_cols = [c for c in scfg["hash_columns"] if c != "client"]
@@ -1571,9 +1606,14 @@ class Watcher:
         # 파일 묶음의 줄 구성은 파일에 담긴 row_id 집합뿐 (행 번호·시트 자리로 정하지 않음 — 2026-12-01 태영ENG)
         file_rows: dict[str, frozenset] = {}   # 파일 묶음 id → 담긴 row_id들
         file_home: dict[str, str] = {}         # row_id → 그 줄이 담긴 파일 묶음 id
-        for bid, fn, rm, hf, ha, iss, rids in self.con.execute(
-                "SELECT block_id, file_name, removed_at, human_flag_at, human_ack_at, issued_at, row_ids"
+        issued_y: dict[str, str] = {}          # row_id → 발행에 쓴 Y열 글 (발행 뒤 Y 변경 감지)
+        for bid, fn, rm, hf, ha, iss, rids, ytexts in self.con.execute(
+                "SELECT block_id, file_name, removed_at, human_flag_at, human_ack_at, issued_at, row_ids, item_texts"
                 " FROM issue_file_blocks WHERE sheet=?", (key,)):
+            try:
+                issued_y.update({str(k): str(v) for k, v in (json.loads(ytexts) if ytexts else {}).items()})
+            except (ValueError, TypeError, AttributeError):
+                pass
             filed_map[bid] = (fn, rm, iss)
             human_map[bid] = (hf, ha)  # 사람처리-명세표중복확인 표시한 때 / 사람이 확인(상태 칸 비움)한 때
             try:
@@ -1594,7 +1634,8 @@ class Watcher:
         seen_ids: set[str] = set()
         snap_rows: list[dict] = []
         guard_rows: list[dict] = []  # 재시작 첫 바퀴: 판정이 끝난 행 (대량 재견적 판정)
-        self.snapshots[snap_key] = {"ws": ws, "values": values, "rows": snap_rows, "label": label, "quote": quote}
+        self.snapshots[snap_key] = {"ws": ws, "values": values, "rows": snap_rows, "label": label, "quote": quote,
+                                    "item_col": item_col}
         if getattr(self, "defer_flush", False):
             self.snapshots[snap_key]["writer"] = writer  # pricer가 같은 writer에 더함 → flush_writes()
 
@@ -1801,6 +1842,14 @@ class Watcher:
                                 "{} client={} 검수완료(K) 체크됐지만 단가 확인 필요 {}줄 ({}) → 발행 보류, 상태 끝에 '[{}]'",
                                 where, entries[0]["client_log"], len(need),
                                 ", ".join(f"{e['rownum']}행 {e['new_status']}" for e in need), INSPECTION_NOTE)
+            # Y열 품목명 조각 수 ≠ 품목 수 (K 켜진 발행 직전 묶음) → 발행 안 됨 (issuer ItemCountError), 그 줄 상태 끝 안내 + 문자
+            mism = self.item_text_mismatch(scfg, blk, entries, human, filed, quote, item_col)
+            for e in mism:
+                e["new_note"] = ITEM_MISMATCH_NOTE
+            self._log_on_change((key, blk["id"], "item_mismatch"), "WARNING" if mism else None,
+                                "{} client={} Y열 품목명 조각 수 ≠ 품목 수 {}줄 ({}) → 발행 보류, 상태 끝에 '[{}]'",
+                                where, entries[0]["client_log"], len(mism),
+                                ", ".join(f"{e['rownum']}행 {e['item_text']!r}" for e in mism), ITEM_MISMATCH_NOTE)
             if self.ship_first(scfg, blk, entries, human, filed, quote):
                 for e in entries:
                     if e["new_status"] is None:
@@ -1862,6 +1911,9 @@ class Watcher:
                     if hcheck:
                         tag += f" [{blk['notice']}]"
                     tag += file_mark + caution
+                    if (e.get("y_kept") and e.get("item_text")
+                            and e["item_text"] != (e.get("y_agent") or "")):   # 재견적 때 사람이 쓴 Y를 그대로 둠
+                        tag += f" {KEEP_MARK}"
                     if e["new_status"] == ST_POST_EDIT:  # 산출근거 맨 앞 — 사람이 '확인'하면 다음 바퀴에 빠짐
                         tag = f"[발행 후 변경: {e['post_edit_note'] or '내용 변경'} → 경리나라 수정 여부 확인] {tag}"
                 # 묶음 표시는 에이전트가 처리하는 행에만 — 사람처리·제외-월말일괄 행의 산출근거는 안 건드림
@@ -2071,8 +2123,11 @@ class Watcher:
             # --- DB 갱신 ---
             rec = self.con.execute(
                 "SELECT fingerprint, last_change, status, work_end_state, work_end_flipped_at, legacy, item_fp,"
-                " watch_vals, trigger_col, pre_pending, pre_edit, post_edit_note, pre_ship, ship_ack FROM rows WHERE row_id=?",
+                " watch_vals, trigger_col, pre_pending, pre_edit, post_edit_note, pre_ship, ship_ack,"
+                " item_text_agent, item_text_seen, item_text_kept FROM rows WHERE row_id=?",
                 (row_id,)).fetchone()
+            y_agent = y_seen = None
+            y_kept = 0
             if rec is None:
                 changed = False  # 최초 발견은 '변경'으로 보지 않음
                 items_changed = True
@@ -2086,7 +2141,7 @@ class Watcher:
                     (row_id, key, ws.title, rownum, fp, now_iso(), now_iso(), status, author))
             else:
                 (db_fp, db_last, db_status, prev_work_end, flipped_at, db_legacy, db_item_fp, db_watch, db_trig,
-                 pre_pending, pre_edit, post_edit_note, pre_ship, ship_ack) = rec
+                 pre_pending, pre_edit, post_edit_note, pre_ship, ship_ack, y_agent, y_seen, y_kept) = rec
                 # 정체성은 row_id, 변경 여부는 hash_columns 지문으로만 — 행 번호·묶음 위치·n/m은 보지 않음
                 changed = db_fp != fp
                 items_changed = db_item_fp != item_fp  # 예전 DB(값 없음)면 변경으로 봄
@@ -2148,6 +2203,9 @@ class Watcher:
                 " tab_gid=?, trigger_col=? WHERE row_id=?",
                 (trig, shipped, flipped_at, int(legacy), owner["id"], client, owner["reg_no"], client_note,
                  item_fp, watch_store, gid, trig_name, row_id))
+            y_now = cell(row, "item_text") if item_col else None
+            if item_col and not protect:   # 지난 바퀴에 본 Y 글 (발행 뒤 변경 감지 — 같은 변경을 한 번만)
+                self.con.execute("UPDATE rows SET item_text_seen=? WHERE row_id=?", (y_now, row_id))
 
             if (rec is not None and not protect and row_id not in file_home
                     and NEW_LINE_NOTE in (post_edit_note or "")):
@@ -2173,7 +2231,9 @@ class Watcher:
                 "statement_no": cell(row, "statement_no") if "statement_no" in cols else "",
                 "fp": fp, "changed": changed, "items_changed": items_changed, "is_new": rec is None, "db_status": db_status if rec else None, "last_change": last_change, "legacy": legacy,
                 "flipped_at": flipped_at, "client_log": client_log, "client_note": client_note,
-                "watch_diff": watch_diff, "protect": protect})
+                "watch_diff": watch_diff, "protect": protect,
+                "item_text": y_now, "y_agent": y_agent, "y_seen": y_seen, "y_kept": y_kept,
+                "y_issued": issued_y.get(row_id), "cols": cols})
         for blk in blocks:
             finish_block(blk)
         snap_rows.sort(key=lambda r: r["rownum"])   # 파일 묶음 사이에 새 줄이 끼면 묶음 순서 ≠ 행 순서
@@ -2507,6 +2567,43 @@ class Watcher:
 
         return {"recheck": recheck, "reasons": reasons, "changes": changes, "body": body, "requote": requote}
 
+    @staticmethod
+    def item_text_changed(e: dict) -> bool:
+        """발행(파일에 담긴) 뒤 Y열 글이 바뀜: 발행에 쓴 글과 다르고, 지난 바퀴에 본 글과도 다름 (같은 변경은 한 번만)."""
+        now, issued, seen = e.get("item_text"), e.get("y_issued"), e.get("y_seen")
+        return now is not None and issued is not None and seen is not None and now != issued and now != seen
+
+    @staticmethod
+    def item_text_mismatch(scfg: dict, blk: dict, entries: list[dict], human, filed, quote: bool,
+                           item_col: bool) -> list[dict]:
+        """K(발행 트리거) 켜진 견적 끝난 묶음(파일 전) 중 Y 글의 ' + ' 조각 수가 그 행 품목 수와 다른 줄."""
+        from issuer.excel_upload import job_line_count
+        from item_text import split_y
+
+        if not item_col or quote or human or filed or blk["manual"]:
+            return []
+        if any(e["legacy"] or e["unknown_status"] or e["trigger"] != "TRUE" for e in entries):
+            return []
+        if not any(e["flipped_at"] for e in entries):
+            return []
+        if any(e["new_status"] not in (*QUOTED_STATES, ST_PENDING) for e in entries):
+            return []
+        out = []
+        for e in entries:
+            if not e.get("item_text"):
+                continue
+            cols = e["cols"]
+            row = e["row"]
+            get = (lambda name, row=row: row[cols[name] - 1].strip() if name in cols and cols[name] - 1 < len(row)
+                   else "")
+            try:
+                n = job_line_count(get)
+            except Exception:  # noqa: BLE001 — 줄 수를 모르면 판정 안 함 (발행기가 따로 막음)
+                continue
+            if len(split_y(e["item_text"])) != n:
+                out.append(e)
+        return out
+
     def post_edit_step(self, e: dict, status: str, filed: tuple | None, price_fields: list[str], cols: dict,
                        label: str, file_ids: frozenset | None = None) -> str:
         """발행후수정-확인 판정 → 이번 바퀴에 판정할 상태.
@@ -2533,6 +2630,8 @@ class Watcher:
                          for f in price_fields if f in diff]
             if e["changed"] and not descs:
                 descs = ["내용 변경" if diff is None else "거래처 칸 변경"]
+            if self.item_text_changed(e):
+                descs.append(Y_CHANGE_DESC)
         elif filed and (rid not in file_ids if file_ids else e["is_new"]):
             descs = [NEW_LINE_NOTE]
             status = ST_ISSUED if filed[2] else ST_PENDING

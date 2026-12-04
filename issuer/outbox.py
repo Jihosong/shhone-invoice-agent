@@ -237,6 +237,8 @@ class Issuer:
     def _cell(self, scfg, r, name) -> str:
         cols = scfg["columns"]
         row = r["row"]
+        if name not in cols:
+            return ""
         i = cols[name] - 1
         return str(row[i] if row[i] is not None else "").strip() if i < len(row) else ""
 
@@ -270,7 +272,7 @@ class Issuer:
             if reason:
                 continue
             try:
-                self.statement(key, scfg, snap, block_id, rows)
+                self.statement(key, scfg, snap, block_id, rows, writer)
             except LineError as e:
                 warn_once(f"issuer sheet={label} row={rows[0]['rownum']} 묶음 {block_id} 발행 조건은 맞지만 줄을 못 만듦: {e}")
                 continue
@@ -328,7 +330,50 @@ class Issuer:
             return f"{trig} 전환을 에이전트가 보지 못함"
         return None
 
-    def statement(self, key: str, scfg: dict, snap: dict, block_id: str, rows: list[dict]) -> Statement:
+    @staticmethod
+    def uses_item_text(scfg: dict, snap: dict) -> bool:
+        """Y열 '명세표 품목'을 쓰는 탭: 임가공 + 시트 설정 item_text + 이 탭에 Y열이 있음 (watcher snap['item_col'])."""
+        return scfg.get("kind") == "job" and "item_text" in scfg["columns"] and bool(snap.get("item_col"))
+
+    def name_writer(self):
+        """Y가 빈 채 발행할 때 품목명 AI (item_text.NameWriter). dry-run·준비 실패면 None (기본 방식)."""
+        if self.dry_run:
+            return None
+        if getattr(self, "_name_writer", None) is None:
+            try:
+                from item_text import NameWriter
+                self._name_writer = NameWriter()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("품목명 AI 준비 실패 → 기본 방식: {}", e)
+                self._name_writer = False
+        return self._name_writer or None
+
+    def make_item_text(self, scfg: dict, r: dict, ctx: LineCtx, writer: SheetWriter | None) -> str:
+        """발행 직전 Y가 비어 있음 → 그때 만들어 Y에도 기록 (writer), DB item_text_agent. 같은 바퀴 두 번째부터는 기억한 글."""
+        import item_text
+
+        cache = self.__dict__.setdefault("_gen_y", {})
+        text = cache.get(r["row_id"])
+        if text is None:
+            rt = item_text.RowText.from_get(lambda n: self._cell(scfg, r, n), ctx.client, ctx.reg_no)
+            comp = item_text.compose(rt, ctx.index, (ctx.day or date.today()) + timedelta(days=1), self.name_writer())
+            text = cache[r["row_id"]] = comp.text
+            logger.info("issuer row={} id={} 발행 직전 Y 비어 있음 → 품목명 {!r} ({})", r["rownum"], r["row_id"], text,
+                        comp.method)
+            if not self.dry_run:
+                self.con.execute("UPDATE rows SET item_text_agent=?, item_text_at=?, item_text_src=?, item_text_kept=0"
+                                 " WHERE row_id=?", (text, now_iso(), comp.src, r["row_id"]))
+        if writer is not None:
+            writer.add(r["rownum"], "item_text", text, r["row"], row_id=r["row_id"], expect_fp=r.get("fp"))
+        i = scfg["columns"]["item_text"] - 1   # 이 바퀴 안에서 다시 읽을 때 (파일 묶기) 같은 글
+        if i < len(r["row"]):
+            r["row"][i] = text
+        else:
+            r["row"] = list(r["row"]) + [""] * (i - len(r["row"])) + [text]
+        return text
+
+    def statement(self, key: str, scfg: dict, snap: dict, block_id: str, rows: list[dict],
+                  writer: SheetWriter | None = None) -> Statement:
         first = rows[0]
         client, reg_no = first.get("client_resolved"), first.get("client_reg_no") or ""
         if not client:
@@ -338,14 +383,20 @@ class Issuer:
         intake = block_date(first.get("block_date") or "", getattr(snap.get("ws"), "title", ""), self.today)
         day = self.statement_day(intake)   # 명세표 일자 = 품목월일 (여러 입고일 묶음이어도 하나)
         builder = LINE_BUILDERS[scfg["kind"]]
-        ctx = LineCtx(client, reg_no, day, self.job_index() if scfg["kind"] == "job" else None)
-        lines = []
+        use_y = self.uses_item_text(scfg, snap)
+        ctx = LineCtx(client, reg_no, day, self.job_index() if scfg["kind"] == "job" else None, use_item_text=use_y)
+        lines, item_texts = [], {}
         for r in rows:
+            get = (lambda name, r=r: self._cell(scfg, r, name))
+            if use_y:   # Y열 글을 품목명으로 — 비어 있으면 그때 만들어 Y에도 씀
+                y = get("item_text") or self.make_item_text(scfg, r, ctx, writer)
+                item_texts[r["row_id"]] = y
+                get = (lambda name, r=r, y=y: y if name == "item_text" else self._cell(scfg, r, name))
             try:
-                lines.extend(builder(lambda name, r=r: self._cell(scfg, r, name), ctx))
+                lines.extend(builder(get, ctx))
             except LineError as e:
-                raise LineError(f"row={r['rownum']} {e}") from None
-        return Statement(block_id, client, reg_no, day, lines, sheet=key, intake=intake)
+                raise type(e)(f"row={r['rownum']} {e}") from None
+        return Statement(block_id, client, reg_no, day, lines, sheet=key, intake=intake, item_texts=item_texts)
 
     def job_index(self):
         """임가공 이력 표기용 DB lines(kind=job) 색인. 줄 수·마지막 id가 바뀌면 다시 만든다."""
@@ -405,13 +456,22 @@ class Issuer:
             except LineError as e:
                 logger.warning("명세표발행완료(AI) 줄 학습 건너뜀 묶음 {}: {}", first.get("block_id"), e)
                 return
-        ctx = LineCtx(client, reg_no, day, self.job_index())
+        index = self.job_index()
+        got = self.con.execute("SELECT item_texts FROM issue_file_blocks WHERE block_id=?",
+                               (first.get("block_id") or "",)).fetchone()
+        try:
+            issued_y = json.loads(got[0]) if got and got[0] else {}   # 발행에 쓴 Y 글 → 학습 품목명
+        except ValueError:
+            issued_y = {}
         n = 0
         for r in rows:
             if r["status"] != ST_ISSUED:
                 continue
+            y = issued_y.get(r["row_id"])
+            ctx = LineCtx(client, reg_no, day, index, use_item_text=y is not None)
             try:
-                lines = LINE_BUILDERS["job"](lambda name, r=r: self._cell(scfg, r, name), ctx)
+                lines = LINE_BUILDERS["job"](lambda name, r=r, y=y: y if name == "item_text" and y is not None
+                                             else self._cell(scfg, r, name), ctx)
             except LineError as e:
                 logger.warning("명세표발행완료(AI) 줄 학습 건너뜀 row={}: {}", r["rownum"], e)
                 continue
@@ -452,17 +512,24 @@ class Issuer:
                 if not blocks:
                     continue
             fresh = None if self.dry_run else self._fresh_rows(scfg, snap)
+            ywriter = SheetWriter(scfg["columns"], scfg["data_start_row"], scfg["hash_columns"], snap.get("label", key),
+                                  check=scfg, ai_value=self.ai)
             for bid, rows in blocks:
                 if fresh is not None and not self._still_pending(scfg, rows, fresh):
                     logger.info("issuer sheet={} 묶음 {} 읽은 뒤 시트가 바뀜 → 이번 파일에서 뺌 (다음 바퀴에 재판정)",
                                 snap.get("label", key), bid)
                     continue
                 try:
-                    st = self.statement(key, scfg, snap, bid, rows)
+                    st = self.statement(key, scfg, snap, bid, rows, ywriter)
                 except LineError as e:
                     warn_once(f"issuer sheet={snap.get('label', key)} 묶음 {bid} 명세표발행대기지만 줄을 못 만듦: {e}")
                     continue
                 out.append(Candidate(key, snap["ws"].title, rows, st))
+            if len(ywriter) and not self.dry_run:   # 발행 직전 만든 Y 품목명 — 실패해도 발행은 계속 (DB에 글은 남음)
+                try:
+                    ywriter.flush(snap["ws"])
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("issuer sheet={} Y열 품목명 쓰기 실패: {}", snap.get("label", key), e)
         return out
 
     def _fresh_rows(self, scfg, snap) -> dict[str, list[str]]:
@@ -520,11 +587,13 @@ class Issuer:
                                   self.issue_day().isoformat(), ",".join(intakes)))
                 self.con.executemany(
                     "INSERT INTO issue_file_blocks(block_id, file_name, sheet, tab, client, reg_no, block_date,"
-                    " n_lines, supply, tax, row_ids, intake_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " n_lines, supply, tax, row_ids, intake_date, item_texts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     [(c.statement.block_id, name, c.sheet, c.tab, c.statement.client, c.statement.reg_no,
                       c.statement.day.isoformat(), len(c.statement.lines), c.statement.supply, c.statement.tax,
                       json.dumps([r["row_id"] for r in c.rows]),
-                      c.statement.intake.isoformat() if c.statement.intake else None) for c in cands])
+                      c.statement.intake.isoformat() if c.statement.intake else None,
+                      json.dumps(c.statement.item_texts, ensure_ascii=False) if c.statement.item_texts else None)
+                     for c in cands])
                 write_xls(statements, path, self.memo_text)
                 self.con.commit()
             except Exception:

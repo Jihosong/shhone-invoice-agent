@@ -674,6 +674,14 @@ def quote_ladder(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_ids
     d = directive_text(inp.raw)
     if d:
         return quote_directive(inp, d, index, cutoff_date, exclude_ids)
-    return (quote_preset(inp, index, cutoff_date, exclude_ids)
-            or quote_same_item(inp, index, cutoff_date, exclude_ids)
+    preset = quote_preset(inp, index, cutoff_date, exclude_ids)
+    if preset:
+        return preset
+    from item_text import id_notes
+    if notes := id_notes(inp.raw):
+        # 인도네시아어 메모에 단가 영향(연마량 makan·절단 potong …) → 동일품 단가를 그대로 쓰지 않고 AI가 사전으로 해석해 반영
+        refs = same_item_refs(inp, index, cutoff_date, exclude_ids)
+        return Quote(M_PENDING, basis="인도네시아어 추가 지시 — AI 해석 (" + ", ".join(h.ko for h in notes) + ")",
+                     hint=refs)
+    return (quote_same_item(inp, index, cutoff_date, exclude_ids)
             or Quote(M_PENDING, basis="사전단가·동일품 없음"))

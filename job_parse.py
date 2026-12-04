@@ -330,8 +330,51 @@ def _head_core(seg: str) -> str:
     return (seg[:m.start()] if m else seg).strip(" /+,")
 
 
+# '+' 누락 추정: '+' 품목 구분이 없는데 'N개'가 2번 이상 → 각 'N개' 뒤에서 끊음. 뒤 조각은 치수·기장·수량으로만
+# 된 글이어야 함 ('250 / 4개', '/ 250L 4개', 'Ø45 / 300 / 2개') — 그 밖의 말('급함 3개 추가')이 섞이면 안 나눔
+_PIECE_DIM_RE = re.compile(r"^[\sØ\d.,+\-~/LlxX×*()]*\d+\s*" + _QTY_UNIT + r"(?![a-z])\s*$", re.I)
+
+
+def _outside_parens(s: str, pos: int) -> bool:
+    return s.count("(", 0, pos) <= s.count(")", 0, pos)
+
+
+def infer_missing_plus(s: str) -> tuple[str, int]:
+    """정규화된 글 → ('+'를 넣은 글, 추정 품목 수). 해당 없으면 (원문, 0).
+    'Ø130 +0.1~+0.12 / 190 / 4개 250 / 4개' → ('Ø130 +0.1~+0.12 / 190 / 4개 + 250 / 4개', 2).
+    '190/250 4개'처럼 'N개'가 1번이면 그대로. 이미 '+'로 나뉜 글(_plus_parts 2조각 이상)도 그대로."""
+    if len(_plus_parts(s)) > 1:
+        return s, 0
+    qs = [m for m in _QTY_RE.finditer(s) if _outside_parens(s, m.start())]
+    if len(qs) < 2:
+        return s, 0
+    cuts = [m.end() for m in qs[:-1]]
+    pieces, start = [], 0
+    for c in cuts:
+        pieces.append(s[start:c])
+        start = c
+    pieces.append(s[start:])
+    if not _QTY_RE.search(pieces[-1]) or any(not _PIECE_DIM_RE.match(p) for p in pieces[1:]):
+        return s, 0
+    if any(not re.search(r"\d", _QTY_RE.sub("", p)) for p in pieces[1:]):   # 수량만 있는 조각 → 추가 수량
+        return s, 0
+    return " + ".join(p.strip(" ,") for p in pieces), len(pieces)
+
+
+def plus_inferred(text) -> int:
+    """'+' 누락 추정으로 나눈 품목 수 (해당 없으면 0) — 산출근거 '[+ 누락 추정: N품목]'용."""
+    s = norm(text)
+    if not _dia_spans(s):
+        return 0
+    s2, n = infer_missing_plus(s)
+    if not n or len(_segments(s2)) != n:
+        return 0
+    return n if len(_segments(s)) != n else 0   # 구경(Ø)마다 이미 나뉘는 글은 추정 아님
+
+
 def item_segments(text) -> list[tuple[str, str]]:
     """품목 구간들 [(머리말, 구간)]. 구간은 Ø부터 (명세표 규격용), 머리말은 그 앞 글(재질·조도 등).
+    0) '+' 품목 구분이 없는데 'N개'가 2번 이상이면 '+' 누락으로 보고 'N개' 뒤에서 끊음 (infer_missing_plus)
     1) 수량 뒤 '+'로 나눔  2) 각 부분을 구경마다 나눔  3) 구경 없는 부분은 첫 품목의 공통 머리
     (재질·구경·공차·조도)를 물려받음: 'SUS316 Ø63.5 +0~+0.02 / 432L / 2개 + 534L / 1개'
     → [('SUS316', 'Ø63.5 +0~+0.02 / 432L / 2개'), ('SUS316', 'Ø63.5 +0~+0.02 / 534L / 1개')].
@@ -339,6 +382,10 @@ def item_segments(text) -> list[tuple[str, str]]:
     s = norm(text)
     if not _dia_spans(s):
         return []
+    return _segments(infer_missing_plus(s)[0])
+
+
+def _segments(s: str) -> list[tuple[str, str]]:
     parts = _plus_parts(s)
     if not _dia_spans(parts[0]):  # 첫 부분에 구경이 없으면 나누지 않음 (구경 기준만)
         parts = [s]

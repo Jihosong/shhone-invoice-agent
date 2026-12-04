@@ -27,8 +27,9 @@ from pathlib import Path
 from loguru import logger
 
 from pricer_job import M_PENDING, RAYDEX_MAX_CONF, raydex_client, raydex_hint, raydex_mark, raydex_similar, split_raydex
-from watcher import (QUOTE_SUFFIX, QUOTED_STATES, RECHECK_RE, ST_HCHECK, ST_QUOTED_EDIT, ST_QUOTED_OK, ST_UNREG,
-                     SheetWriter, strip_block_tag, with_block_tag)
+from item_text import id_basis_tag
+from watcher import (KEEP_MARK, QUOTE_SUFFIX, QUOTED_STATES, RECHECK_RE, ST_HCHECK, ST_QUOTED_EDIT, ST_QUOTED_OK,
+                     ST_UNREG, SheetWriter, now_iso, strip_block_tag, with_block_tag)
 
 ROOT = Path(__file__).parent
 PRICE_SHEET = "삼화호닝"
@@ -132,6 +133,15 @@ def requote_result(rq: dict, price: str, basis: str, status: str) -> tuple[str, 
     if g:
         return price, f"{g.group(0)}{head} | {basis[g.end():]}", status
     return price, f"{head} | {basis}", status
+
+
+def plus_tag(inp) -> str:
+    """'+' 누락 추정으로 나눈 다품목 행 → 산출근거 다품목 머리 앞 '[+ 누락 추정: N품목] ' (아니면 '')."""
+    from job_parse import plus_inferred
+    from pricer_job import _item_src_field
+
+    n = plus_inferred(inp.raw.get(_item_src_field(inp.raw), ""))
+    return f"[+ 누락 추정: {n}품목] " if n else ""
 
 
 def gagyeon_tag(conf: str) -> str:
@@ -291,6 +301,8 @@ class Pricer:
         self.con = con
         self.dry_run = dry_run
         self._tables: dict[str, tuple[float, dict[str, PriceEntry]]] = {}
+        self._y_touched: set = set()       # 이번 process_job 바퀴에 Y를 다룬 행
+        self._y_backfilled: set = set()    # 첫 바퀴 Y 채우기를 마친 탭 (key, 견적 탭 여부)
 
     def table_for(self, scfg: dict) -> dict[str, PriceEntry]:
         path = Path(scfg.get("price_table") or "data/price_table.xlsx")
@@ -646,7 +658,7 @@ class Pricer:
         if len(segs) > 1 and (problem := multi_problem(inp.raw)):
             # 품목 4개 이상 / 품목별 수량 모름 → 견적하지 않음 (AI 비용 없음), 사람이 줄을 나누거나 수량을 적게
             src = inp.raw.get("spec_qty") or inp.raw.get("main_msg")
-            return "", f"{problem} | 다품목 {len(segs)}품목: {src}", ST_CHECK, "다품목", ""
+            return "", f"{problem} | {plus_tag(inp)}다품목 {len(segs)}품목: {src}", ST_CHECK, "다품목", ""
         rx_client = raydex_client(self.cfg)
         rx = [raydex_similar(s, index, cutoff, rx_client) for s in segs] if rx_client else [None] * len(segs)
         if any(rx):
@@ -714,7 +726,7 @@ class Pricer:
         def joined(quotes):
             return " ".join(f"{CIRCLED[i]} {q.label()}" for i, q in enumerate(quotes))
 
-        head = f"다품목 {n}품목"
+        head = f"{plus_tag(inp)}다품목 {n}품목"
         failed = [q for q in qs if q.method == M_DIRECTIVE and q.unit_price is None]
         if failed:  # 계산할 수 없는 운영자 지시 품목 → 단가 없이 견적확인필요 (AI 안 부름)
             return "", f"{failed[0].tag} {head}: {joined(qs)}", ST_CHECK, M_DIRECTIVE, ""
@@ -785,6 +797,89 @@ class Pricer:
         conf = prev_conf if prev_conf in ("mid", "low") else UNREG_MAX_CONF
         return f"{gagyeon_tag(conf)} {rest} | 거래처 등록 후", ST_CHECK
 
+    def name_writer(self):
+        """Y열 품목명 AI (item_text.NameWriter, claude-haiku-5-5). dry-run·준비 실패면 None (기본 방식)."""
+        if self.dry_run:
+            return None
+        if getattr(self, "_name_writer", None) is None:
+            try:
+                from item_text import NameWriter
+                self._name_writer = NameWriter()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("품목명 AI 준비 실패 → 기본 방식: {}", e)
+                self._name_writer = False
+        return self._name_writer or None
+
+    def item_text_step(self, r: dict, row: list, cols: dict, snap: dict, set_cell, price, index, cutoff) -> bool:
+        """견적 결과를 쓰는 바퀴에 Y열 '명세표 품목'도 씀. Y가 비었거나 DB item_text_agent와 똑같을 때만
+        (사람이 지운 경우 포함 — 새로 만들어 다시 씀). 한 글자라도 다르면 사람 글 → 안 건드리고 True (산출근거 표시).
+        Y열이 없는 탭·실패는 False (아무것도 안 함, 견적은 그대로)."""
+        if not snap.get("item_col") or "item_text" not in cols:
+            return False
+        import item_text
+
+        self._y_touched.add(r["row_id"])
+
+        def cell(name):
+            i = cols.get(name)
+            return str(row[i - 1]).strip() if i and i - 1 < len(row) else ""
+
+        y_now = cell("item_text")
+        try:
+            got = self.con.execute("SELECT item_text_agent FROM rows WHERE row_id=?", (r["row_id"],)).fetchone()
+        except sqlite3.OperationalError:
+            got = None
+        agent = (got[0] if got else None) or ""
+        if y_now and y_now != agent:
+            if not self.dry_run:
+                self.con.execute("UPDATE rows SET item_text_kept=1 WHERE row_id=?", (r["row_id"],))
+            logger.info("pricer row={} id={} Y열 사람 글 유지 {!r} (재견적해도 안 건드림)", r["rownum"], r["row_id"], y_now)
+            return True
+        rt = item_text.RowText.from_get(lambda n: str(price or "") if n == "unit_price" else cell(n),
+                                        r.get("client_resolved") or "", r.get("client_reg_no") or "")
+        try:
+            comp = item_text.compose(rt, index, cutoff, self.name_writer())
+        except Exception:  # noqa: BLE001 — 품목명 때문에 견적이 막히면 안 됨
+            logger.exception("pricer row={} id={} Y열 품목명 만들기 실패 (견적은 그대로)", r["rownum"], r["row_id"])
+            return False
+        if comp.text != y_now:
+            set_cell(r["rownum"], "item_text", comp.text)
+        if not self.dry_run:
+            self.con.execute("UPDATE rows SET item_text_agent=?, item_text_at=?, item_text_src=?, item_text_kept=0"
+                             " WHERE row_id=?", (comp.text, now_iso(), comp.src, r["row_id"]))
+        logger.info("pricer row={} id={} Y열 품목명 {!r} ({})", r["rownum"], r["row_id"], comp.text, comp.method)
+        return False
+
+    Y_BACKFILL_STATES = frozenset({*QUOTED_STATES, ST_CHECK, ST_HCHECK})   # 견적 계열 (견적완료·사람수정·사람확인·견적확인필요·동명확인)
+
+    def y_backfill(self, key: str, snap: dict, cols: dict, writer, cell, index, cutoff) -> int:
+        """에이전트 시작 후 첫 바퀴에 탭마다 한 번: Y열이 있는 탭의 견적 계열 행 중 명세표번호 없고 Y가 빈 행 → Y를 채움
+        (Y 기능 도입 전에 견적된 행). 이미 글이 있는 Y·이번 바퀴에 견적하며 Y를 다룬 행은 안 건드림. 같은 writer(batch)로."""
+        tab = (key, bool(snap.get("quote")))
+        if tab in self._y_backfilled or not snap.get("item_col") or "item_text" not in cols:
+            return 0
+        self._y_backfilled.add(tab)
+        n = 0
+        for r in snap["rows"]:
+            if r.get("legacy") or r.get("frozen") or r["row_id"] in self._y_touched:
+                continue
+            if r["status"] not in self.Y_BACKFILL_STATES:
+                continue
+            row = r["row"]
+            if cell(row, "item_text") or ("statement_no" in cols and cell(row, "statement_no")):
+                continue
+
+            def set_cell(rownum, name, value, row=row, r=r):
+                writer.add(rownum, name, value, row, row_id=r["row_id"], expect_fp=r.get("fp"))
+
+            index = index or self.job_index()
+            self.item_text_step(r, row, cols, snap, set_cell, cell(row, "unit_price"), index, cutoff)
+            n += 1
+        if n:
+            logger.info("pricer sheet={} 첫 바퀴 Y열 품목명 채움 {}행 (견적 계열·명세표번호 없음·Y 빈 행)",
+                        snap.get("label", key), n)
+        return n
+
     def process_job(self, key: str, scfg: dict, snap: dict) -> None:
         """임가공 시트. 확정 행 → 사다리/Claude 견적. 견적확인필요 행 → 사람이 단가를 고쳤으면 그 값으로 견적완료.
         확정으로 돌아온 가견적 행(사람이 상태 칸을 비움, 내용 지문 그대로) → 적힌 단가로 견적완료.
@@ -812,6 +907,7 @@ class Pricer:
             i = cols.get(name)
             return row[i - 1].strip() if i and i - 1 < len(row) else ""
 
+        self._y_touched: set = set()   # 이번 바퀴에 Y를 다룬 행 (첫 바퀴 Y 채우기에서 뺌)
         for r in snap["rows"]:
             if r["author"] or r.get("legacy") or r.get("protected"):  # protected: 재시작 첫 바퀴 보호 행
                 continue
@@ -1016,8 +1112,14 @@ class Pricer:
                     price, basis, new_status = requote_result(rq, price, basis, new_status)
                     if not self.dry_run:
                         self.con.execute("UPDATE rows SET requote=NULL WHERE row_id=?", (r["row_id"],))
+                if (idtag := id_basis_tag(inp.raw)) and method not in ("사전단가", "지시계산"):
+                    basis = f"{basis} | {idtag}"   # 인도네시아어 해석이 견적에 쓰임 '[ID: 원문 → 해석]'
                 set_cell(rownum, "unit_price", price)
-                set_basis(basis)
+                # Y열 '명세표 품목' — 견적을 T·U·V에 쓰는 같은 쓰기에 (재견적 포함). 사람 글이면 그대로 + 표시
+                if self.item_text_step(r, row, cols, snap, set_cell, price, index, cutoff):
+                    set_basis(basis, tag=tag if KEEP_MARK in tag else f"{tag} {KEEP_MARK}".strip())
+                else:
+                    set_basis(basis)
                 self.job_quote_put(r["row_id"], price, r.get("fp"), method, conf, basis)
                 raw = " ".join(f"{k}={v!r}" for k, v in inp.raw.items() if v)
                 logger.info("임가공 견적 sheet={} row={} 거래처={} | 입력 {} | 단가 {} | {} | {} | {}", label, rowref,
@@ -1037,7 +1139,14 @@ class Pricer:
             if not self.dry_run:
                 self.con.execute("UPDATE rows SET status=? WHERE row_id=?", (new_status, r["row_id"]))
 
+        try:
+            if n := self.y_backfill(key, snap, cols, writer, cell, index, cutoff):
+                counts["Y채움"] += n
+        except Exception:  # noqa: BLE001 — Y 채우기 때문에 견적 쓰기가 막히면 안 됨
+            logger.exception("pricer sheet={} 첫 바퀴 Y열 채우기 실패 (견적은 그대로)", label)
         tail = self.flush_own(writer, shared, base, snap)
+        if counts["Y채움"]:
+            tail = f" Y채움={counts['Y채움']}{tail}"
         if counts["AI건너뜀"]:
             tail = f" AI건너뜀={counts['AI건너뜀']}{tail}"
         if counts["미등록학습"]:

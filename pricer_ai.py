@@ -209,6 +209,9 @@ def build_user_message(inp: JobInput, index: LineIndex, cutoff: date, exclude_id
         parts.append(f"- ※ 견적완료 후 변경: {inp.change_note}. 위 원문은 바뀐 뒤 내용이다 — 변경을 반영해 다시 견적하라.")
     if is_stock_removal(inp.raw.get("main_msg", "")):
         parts.append(f"  (D열 '{inp.raw['main_msg']}'은 부호·mm가 붙은 연마량(치대) 표기다. 단가가 아니다.)")
+    from item_text import id_prompt_lines
+    if id_lines := id_prompt_lines(inp.raw):   # 작업자용 인도네시아어 메모 — 단가 영향만 반영, 작업 지시는 무시
+        parts += id_lines + ["  (단가 영향 표현은 견적에 반영하고 basis에 한국어로 적어라. 작업 지시·주의는 단가에 반영하지 말 것.)"]
     parsed = [f"구경 {', '.join(f'Ø{d:g}' for d in inp.dia_all)}" if inp.dia_all else "구경 없음",
               f"공차 {inp.tol_lo or 0:+g}~{inp.tol_hi:+g}" if inp.tol_hi is not None else "공차 없음",
               f"기장 {inp.length:g}" if inp.length else "기장 없음",
@@ -265,6 +268,9 @@ def build_multi_message(inp: JobInput, segs: list[JobInput], quotes: list[Quote]
         parts.append(f"- ※ 견적완료 후 변경: {inp.change_note}. 위 원문은 바뀐 뒤 내용이다 — 변경을 반영해 다시 견적하라.")
     if is_stock_removal(inp.raw.get("main_msg", "")):
         parts.append(f"  (D열 '{inp.raw['main_msg']}'은 부호·mm가 붙은 연마량(치대) 표기다. 단가가 아니다.)")
+    from item_text import id_prompt_lines
+    if id_lines := id_prompt_lines(inp.raw):   # 작업자용 인도네시아어 메모 — 단가 영향만 반영, 작업 지시는 무시
+        parts += id_lines + ["  (단가 영향 표현은 견적에 반영하고 basis에 한국어로 적어라. 작업 지시·주의는 단가에 반영하지 말 것.)"]
     parts.append(f"\n# 품목 구간 ({len(segs)}개 — 뒤 구간은 앞 구간의 재질·구경·공차·조도를 물려받은 글)")
     for i, (seg, q) in enumerate(zip(segs, quotes)):
         text = seg.raw.get("spec_qty") or seg.raw.get("main_msg", "")

@@ -42,6 +42,7 @@ class Line:
     spec: str           # 규격
     qty: int            # 수량
     unit_price: int     # 단가
+    note: str = ""      # 적요로 보낼 특이사항 (품목명·규격 길이 넘친 몫)
 
     @property
     def supply(self) -> int:
@@ -62,6 +63,13 @@ class Statement:
     lines: list[Line] = field(default_factory=list)
     sheet: str = ""
     intake: date | None = None   # 입고일 (블록 첫 행 A열) — 기록용, 명세표에는 안 씀(issue 모드)
+    item_texts: dict = field(default_factory=dict)   # row_id → 발행에 쓴 Y열 글 (issue_file_blocks.item_texts)
+
+    @property
+    def memo_note(self) -> str:
+        """적요 앞 특이사항 — 줄들의 note (없으면 '')."""
+        from item_text import memo_note
+        return memo_note([ln.note for ln in self.lines if ln.note])
 
     @property
     def supply(self) -> int:
@@ -143,6 +151,7 @@ class LineCtx:
     reg_no: str = ""
     day: date | None = None
     index: object = None   # cases.LineIndex — 임가공일 때만
+    use_item_text: bool = False   # Y열 '명세표 품목'이 있는 탭 — 품목명은 Y 칸 글
 
 
 JOB_BASE = "시린더호닝"
@@ -220,59 +229,149 @@ def _history_by_text(text: str, ctx: LineCtx) -> tuple[str, str] | None:
     return None
 
 
+@dataclass
+class ItemPart:
+    """임가공 행의 명세표 품목 하나 (job_items) — 품목명 작성기(item_text)와 발행 줄(job_lines)이 같이 씀."""
+    prefix: str            # 머리말 (재질·조도 등)
+    seg: str               # 구간 원문 (Ø부터, 구경 없으면 행 글)
+    name_text: str         # 기본 품목명 키워드를 읽을 글
+    spec: str              # 규격 (항상 시트 E, 없으면 D에서 — 이력이 덮지 않음)
+    plain: str             # 수량 뺀 품목 글 (명세표 제외 규칙 적용)
+    dia: float | None = None
+    tol_lo: float | None = None
+    tol_hi: float | None = None
+    length: float | None = None
+    tokens: list = field(default_factory=list)     # 반드시 남길 품번·모델명 (E·D)
+    keywords: list = field(default_factory=list)   # 반드시 남길 행 키워드 (막힘·수리품 …)
+    merged: bool = False   # 한 부품에 구경 여럿 (갯수 불명 + 단가 하나) — 한 줄
+
+    @property
+    def default_name(self) -> str:
+        """지금 방식 품목명: 구경 있으면 공정명 + 재질·형태 키워드, 없으면 수량 뺀 글."""
+        from item_text import clean_name
+        if self.dia is None and not self.merged:
+            return clean_name(self.plain) or clean_name(self.seg) or JOB_BASE
+        return job_name(self.name_text)
+
+
+def job_items(get) -> list[ItemPart]:
+    """행 → 명세표 품목들 (job_lines 줄 순서·개수와 같음). E에 구경이 있으면 E로, 없으면 D로 나눔.
+    '명세표에 쓰지 말 것'·'//' 뒤 글은 품목명·규격에 안 씀 (견적은 원문). 다품목인데 갯수 불명 + 단가 하나면 한 품목."""
+    from item_text import model_tokens, row_keywords, strip_indonesian, strip_private
+    from job_parse import RAW_FIELDS, item_segments, norm, parse_dias
+    from pricer_job import JobInput, merged_qty
+
+    d_raw, e_raw = norm(get("main_msg")), norm(get("spec_qty"))
+    src = e_raw if parse_dias(e_raw) else d_raw
+    d, e, q = strip_private(d_raw), strip_private(e_raw), strip_private(norm(get("pre_note")))
+    items = item_segments(src)
+    other = d if src is e_raw else ""   # 품목을 나누지 않은 칸 (D 메시지 — 모든 품목에 해당)
+
+    def parsed(text):
+        p = JobInput.from_raw({"main_msg": d, "spec_qty": text})
+        return dict(dia=p.dia, tol_lo=p.tol_lo, tol_hi=p.tol_hi, length=p.length)
+
+    def spec_of(seg, prefix=""):
+        return strip_indonesian(job_spec(strip_private(seg), prefix))
+
+    row_kw = row_keywords(f"{d} {q}")
+    if not items:   # 구경 없음 — 모델명·품번만 적는 거래처
+        text = strip_qty(e or d)
+        return [ItemPart("", e or d, f"{d} {e}", "", text, tokens=model_tokens(f"{e} {d}"),
+                         keywords=row_keywords(f"{d} {e} {q}"))]
+    if len(items) == 1:
+        prefix, seg = items[0]
+        return [ItemPart(prefix, src, f"{d} {e}", spec_of(seg, prefix), strip_qty(strip_private(src)),
+                         tokens=model_tokens(f"{e} {d}"), keywords=row_keywords(f"{d} {e} {q}"), **parsed(src))]
+    raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
+    if merged_qty(raw, get("unit_price")):   # 갯수 불명 + 사람 단가 하나 → 한 품목 (구경 여럿)
+        spec = " + ".join(spec_of(seg, prefix) for prefix, seg in items)
+        return [ItemPart("", src, f"{d} {e}", spec, strip_qty(strip_private(src)), tokens=model_tokens(f"{e} {d}"),
+                         keywords=row_keywords(f"{d} {e} {q}"), merged=True, **parsed(src))]
+    out = []
+    d_tokens = model_tokens(other) if other else []
+    for i, (prefix, seg) in enumerate(items):
+        own = strip_private(f"{prefix} {seg}")
+        toks = model_tokens(own) + [t for t in (d_tokens if i == 0 else []) if t not in model_tokens(own)]
+        kws = row_keywords(f"{own} {other}") + [k for k in row_kw if k not in row_keywords(f"{own} {other}")]
+        out.append(ItemPart(prefix, seg, f"{other} {prefix} {seg}", spec_of(seg, prefix), strip_qty(own),
+                            tokens=toks, keywords=kws, **parsed(seg)))
+    return out
+
+
+class ItemCountError(LineError):
+    """Y열 품목명 조각 수 ≠ 품목 수 — 발행 안 함, 상태 '[품목 수 불일치 — Y열 확인]'."""
+
+
+def job_line_count(get) -> int:
+    """행의 명세표 줄 수 (Y와 비교용)."""
+    return len(job_items(get)) or 1
+
+
 def job_lines(get, ctx: LineCtx) -> list[Line]:
-    """임가공 한 행 → 줄들. '+' 다품목은 품목마다 한 줄 (규격은 상속 포함 — 'Ø63.5 +0~+0.02 / 534L',
-    품목명은 그 품목 머리말·글 기준). 단가 '40000/25000'은 품목별, 단가 하나면 모든 줄 같은 단가. 수량은 품목별
-    (pricer_job.item_qtys — D에서 나눈 행은 E 수량 보충). 구경(Ø)이 없으면 한 줄: 이력 표기(품목명 글 일치) 또는
-    품목명 = 원문에서 수량만 뺀 글, 규격 비움. 한 품목 행의 수량이 없으면 1 (경고 로그).
+    """임가공 한 행 → 줄들. '+' 다품목은 품목마다 한 줄 (규격은 상속 포함 — 'Ø63.5 +0~+0.02 / 534L').
+    단가 '40000/25000'은 품목별, 단가 하나면 모든 줄 같은 단가. 수량은 품목별
+    (pricer_job.item_qtys — D에서 나눈 행은 E 수량 보충). 구경(Ø)이 없으면 한 줄, 규격 비움.
+    한 품목 행의 수량이 없으면 1 (경고 로그).
+    품목명: ctx.use_item_text(Y열 있는 탭)면 Y 칸(get('item_text'))의 ' + ' 조각을 품목 순서대로 — 조각 수가 품목 수와
+    다르면 ItemCountError. 아니면 지금 방식 (같은 거래처 동일품 이력 품목명, 없으면 '막힘 시린더호닝' 식).
+    규격은 항상 시트 E(없으면 D)에서 — 이력 규격이 덮지 않는다. 품목명 80자·규격 58자 넘는 몫은 Line.note(적요 특이사항).
     보류(LineError): 단가 개수가 1도 품목 수도 아님 / 다품목 4개 이상·품목 수량 모름 (pricer_job.multi_problem).
     단, 품목 수량 모름 + 단가 숫자 하나 = 한 부품에 구경 여럿인 한 품목 (pricer_job.merged_qty) → 한 줄:
     규격은 품목 조각 규격을 ' + '로 이어 붙인 전체, 수량은 줄에 적힌 그 하나."""
     from loguru import logger
 
-    from job_parse import RAW_FIELDS, item_segments, norm, parse_dias, parse_qty
+    from item_text import clean_name, fit_name, fit_spec, memo_note, split_y
+    from job_parse import RAW_FIELDS, norm, parse_qty
     from pricer_job import item_qtys, merged_qty, multi_problem
 
     d, e = norm(get("main_msg")), norm(get("spec_qty"))
-    src = e if parse_dias(e) else d
-    items = item_segments(src)   # [(머리말, 구간)] — 견적(pricer)과 같은 나눔
-    segs = [seg for _, seg in items]
-    n_items = len(segs) or 1
+    parts = job_items(get)
+    n_items = len(parts) or 1
     tokens = [t for t in re.sub(r"\s+", "", str(get("unit_price") or "")).split("/") if t]
     prices = [parse_price(t) for t in tokens] or [parse_price("")]
     if len(prices) == 1:
         prices = prices * n_items
     elif len(prices) != n_items:
         raise LineError(f"단가 {len(prices)}개 ≠ 품목 {n_items}개 ({get('unit_price')!r})")
-    if len(segs) <= 1:
-        qtys = [parse_qty(e) or parse_qty(d)]
+    if len(parts) <= 1:
+        if parts and parts[0].merged:
+            raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
+            qtys = [merged_qty(raw, get("unit_price"))]
+        else:
+            qtys = [parse_qty(e) or parse_qty(d)]
     else:
         raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
-        if qty := merged_qty(raw, get("unit_price")):   # 갯수 불명 + 사람 단가 하나 → 한 품목 (구경 여럿)
-            spec = " + ".join(job_spec(seg, prefix) for prefix, seg in items)
-            return [Line(job_name(f"{d} {e}"), spec, qty, prices[0])]
         if problem := multi_problem(raw):
             raise LineError(problem)
         qtys = item_qtys(raw)
     if any(not q for q in qtys):
         logger.warning("임가공 줄 수량 없음 → 1로 ({!r})", (e or d)[:60])
         qtys = [q or 1 for q in qtys]
-    if not segs:  # 구경 없음 — 모델명·품번만 적는 거래처
-        text = strip_qty(e or d)
-        name, spec = _history_by_text(text, ctx) or (text, "")
-        return [Line(name or (e or d), spec, qtys[0], prices[0])]
-    name0 = job_name(f"{d} {e}")
-    other = d if src is e else ""   # 품목을 나누지 않은 칸 (D 메시지 — 모든 품목에 해당)
+    if getattr(ctx, "use_item_text", False):
+        names = split_y(get("item_text"))
+        if len(names) != len(parts):
+            raise ItemCountError(f"[{ITEM_MISMATCH}] Y {len(names)}조각 ≠ 품목 {len(parts)}개")
+    else:
+        names = [_legacy_name(p, d, ctx, len(parts)) for p in parts]
     out = []
-    for (prefix, seg), qty, price in zip(items, qtys, prices):
-        hist = _history_label(seg if len(segs) > 1 else src, d, ctx)
-        spec = job_spec(seg, prefix)   # 머리말의 Ra 표기는 규격 앞에 (뒤 구간은 상속분)
-        # 다품목: 품목명은 그 품목 머리말(상속된 재질 포함)·글로 — 첫 품목의 '막힘'이 뒤 품목에 붙지 않게
-        name = name0 if len(segs) <= 1 else job_name(f"{other} {prefix} {seg}")
-        if hist:
-            name, spec = hist[0], hist[1] or spec
-        out.append(Line(name, spec, qty, price))
+    for p, name, qty, price in zip(parts, names, qtys, prices):
+        name, n1 = fit_name(clean_name(name) or p.default_name)
+        spec, n2 = fit_spec(p.spec)
+        out.append(Line(name, spec, qty, price, note=memo_note(n1 + n2)))
     return out
+
+
+ITEM_MISMATCH = "품목 수 불일치 — Y열 확인"   # item_text.MISMATCH_NOTE와 같음
+
+
+def _legacy_name(part: ItemPart, d: str, ctx: LineCtx, n: int) -> str:
+    """Y열 없는 탭(지금 방식): 같은 거래처 동일품 최근 명세표 품목명, 없으면 기본 품목명. 규격은 이력을 안 씀."""
+    if part.dia is None and not part.merged:
+        hit = _history_by_text(part.plain, ctx)
+        return hit[0] if hit else part.default_name
+    hist = _history_label(part.seg, d, ctx)
+    return hist[0] if hist else part.default_name
 
 
 # 시트 kind → builder(get, ctx) → [Line, …]
@@ -308,7 +407,8 @@ def build_workbook(statements: list[Statement], memo_text: str = DEFAULT_MEMO_TE
                 put(r, "거래처명", st.client)
                 put(r, "사업자번호", st.reg_no)
                 put(r, "부가세구분", VAT_TYPE)
-                put(r, "공통메모", memo_text)  # 빈 문자열이면 안 씀
+                note = st.memo_note   # 적요 '<특이사항> / <계좌 문구>' (특이사항 없으면 계좌 문구 그대로)
+                put(r, "공통메모", f"{note} / {memo_text}" if note and memo_text else (note or memo_text))
             put(r, "품목월일", st.day.strftime("%m%d"))
             put(r, "품목명", ln.name)
             put(r, "규격", ln.spec)
