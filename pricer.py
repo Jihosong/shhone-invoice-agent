@@ -862,13 +862,27 @@ class Pricer:
 
     Y_BACKFILL_STATES = frozenset({*QUOTED_STATES, ST_CHECK, ST_HCHECK})   # 견적 계열 (견적완료·사람수정·사람확인·견적확인필요·동명확인)
 
+    def y_empty(self, r: dict, row: list, cols: dict, snap: dict) -> bool:
+        """Y열이 있는 탭·명세표번호 없음·Y 빈칸·이번 바퀴에 Y를 아직 안 다룸 → 지금 규칙으로 새로 만들 행.
+        (T·U·V는 '비우면 복원', Y는 '비우면 재생성' — DB에 남은 이전 item_text_agent를 되돌리지 않음.)"""
+        if not snap.get("item_col") or "item_text" not in cols or r["row_id"] in self._y_touched:
+            return False
+
+        def cell(name):
+            i = cols.get(name)
+            return str(row[i - 1]).strip() if i and i - 1 < len(row) else ""
+
+        return not cell("item_text") and not ("statement_no" in cols and cell("statement_no"))
+
     def y_backfill(self, key: str, snap: dict, cols: dict, writer, cell, index, cutoff) -> int:
-        """에이전트 시작 후 첫 바퀴에 탭마다 한 번: Y열이 있는 탭의 견적 계열 행 중 명세표번호 없고 Y가 빈 행 → Y를 채움
-        (Y 기능 도입 전에 견적된 행). Y가 에이전트 글 그대로인데 옛 규칙(RULES_VERSION)으로 쓴 것도 새 규칙으로 다시 씀.
-        사람이 고친 Y·이번 바퀴에 견적하며 Y를 다룬 행은 안 건드림. 같은 writer(batch)로."""
-        tab = (key, bool(snap.get("quote")))
-        if tab in self._y_backfilled or not snap.get("item_col") or "item_text" not in cols:
+        """매 바퀴: Y열이 있는 탭의 견적 계열 행 중 명세표번호 없고 Y가 빈 행 → 지금 규칙으로 새로 만들어 채움
+        (Y 기능 도입 전 견적 행·사람이 Y를 지운 행·복원 경로에서 빠진 행). 이전 item_text_agent를 되돌리지 않음.
+        에이전트 시작 후 첫 바퀴에만(탭마다 한 번): Y가 에이전트 글 그대로인데 옛 규칙(RULES_VERSION)으로 쓴 것도 다시 씀.
+        사람이 고친 Y·이번 바퀴에 Y를 다룬 행은 안 건드림. 같은 writer(batch)로."""
+        if not snap.get("item_col") or "item_text" not in cols:
             return 0
+        tab = (key, bool(snap.get("quote")))
+        first = tab not in self._y_backfilled
         self._y_backfilled.add(tab)
         n = 0
         for r in snap["rows"]:
@@ -880,8 +894,8 @@ class Pricer:
             if "statement_no" in cols and cell(row, "statement_no"):
                 continue
             y = cell(row, "item_text")
-            if y and not self.y_stale_agent(r["row_id"], y):
-                continue   # 사람 글 또는 지금 규칙으로 에이전트가 쓴 글
+            if y and not (first and self.y_stale_agent(r["row_id"], y)):
+                continue   # 사람 글 또는 에이전트 글 (옛 규칙 글은 첫 바퀴에만 다시 씀)
 
             def set_cell(rownum, name, value, row=row, r=r):
                 writer.add(rownum, name, value, row, row_id=r["row_id"], expect_fp=r.get("fp"))
@@ -890,8 +904,8 @@ class Pricer:
             self.item_text_step(r, row, cols, snap, set_cell, cell(row, "unit_price"), index, cutoff)
             n += 1
         if n:
-            logger.info("pricer sheet={} 첫 바퀴 Y열 품목명 채움 {}행 (견적 계열·명세표번호 없음·Y 빈 행 또는 옛 규칙 에이전트 글)",
-                        snap.get("label", key), n)
+            logger.info("pricer sheet={} {}Y열 품목명 채움 {}행 (견적 계열·명세표번호 없음·Y 빈 행{} — 지금 규칙으로 새로)",
+                        snap.get("label", key), "첫 바퀴 " if first else "", n, " 또는 옛 규칙 에이전트 글" if first else "")
         return n
 
     def process_job(self, key: str, scfg: dict, snap: dict) -> None:
@@ -1000,6 +1014,7 @@ class Pricer:
                             cell(row, "client"), price or "-", method, conf or "-", ST_UNREG)
                 continue
             human_price = norm_price_cell(price_cell)
+            y_price = price_cell   # 복원 등 견적 외 경로에서 Y를 새로 만들 때 쓸 단가 (T에 쓰는 값)
             # AI 응답 없음 3회 표시 행 (단가 빈칸 그대로) → 견적확인필요여도 다시 견적
             ai_retry = not human_price and body.startswith(AI_RETRY_TAG)
             human_edit = human_price and prev is not None and (
@@ -1092,6 +1107,7 @@ class Pricer:
                 basis = self.restored_basis(hp, day, old_basis)
                 if norm_price_cell(price_cell) != hp:
                     set_cell(rownum, "unit_price", int(hp) if hp.isdigit() else hp)
+                y_price = hp
                 set_basis(basis)
                 self.job_quote_human(r["row_id"], hp, r.get("fp"), "사람수정", basis, spec_sig("job", row, cols))
                 self.requote_clear(r["row_id"])
@@ -1101,6 +1117,7 @@ class Pricer:
                 price, basis, new_status = reuse
                 if norm_price_cell(price_cell) != price:
                     set_cell(rownum, "unit_price", int(price) if price.isdigit() else price)
+                y_price = price
                 set_basis(basis)
                 msg = f"{price} 지난 견적 복원 (내용 그대로 — AI 호출 안 함)"
             else:
@@ -1139,6 +1156,15 @@ class Pricer:
                 logger.info("임가공 견적 sheet={} row={} 거래처={} | 입력 {} | 단가 {} | {} | {} | {}", label, rowref,
                             inp.client or cell(row, "client"), raw, price or "-", method, conf or "-", new_status)
                 msg = f"{price} ({basis})"
+            if new_status in self.Y_BACKFILL_STATES:
+                # 복원·사람 단가 확정 등 견적 외 경로: Y가 비었으면 T·U·V와 같은 batch에 지금 규칙으로 새로 만든 Y
+                try:
+                    if self.y_empty(r, row, cols, snap):
+                        index = index or self.job_index()
+                        self.item_text_step(r, row, cols, snap, set_cell, y_price, index, cutoff)
+                        msg += " + Y열 비어 있음 → 지금 규칙으로 새로 만듦"
+                except Exception:  # noqa: BLE001 — 품목명 때문에 견적·복원이 막히면 안 됨
+                    logger.exception("pricer row={} Y열 새로 만들기 실패 (견적은 그대로)", rowref)
             if hcheck:
                 new_status = ST_HCHECK
                 msg += " (동명확인 — 발행 안 함)"
@@ -1157,7 +1183,7 @@ class Pricer:
             if n := self.y_backfill(key, snap, cols, writer, cell, index, cutoff):
                 counts["Y채움"] += n
         except Exception:  # noqa: BLE001 — Y 채우기 때문에 견적 쓰기가 막히면 안 됨
-            logger.exception("pricer sheet={} 첫 바퀴 Y열 채우기 실패 (견적은 그대로)", label)
+            logger.exception("pricer sheet={} Y열 채우기 실패 (견적은 그대로)", label)
         tail = self.flush_own(writer, shared, base, snap)
         if counts["Y채움"]:
             tail = f" Y채움={counts['Y채움']}{tail}"

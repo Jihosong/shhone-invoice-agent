@@ -563,8 +563,14 @@ def test_first_pass_backfills_empty_y_once():
     assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 4
     assert writes == [(n, "item_text", "막힘 시린더호닝") for n in (3, 4, 5, 6)]
     assert con.execute("SELECT item_text_agent FROM rows WHERE row_id='A'").fetchone() == ("막힘 시린더호닝",)
-    assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 0   # 첫 바퀴만
+    assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 0   # 같은 바퀴에 Y를 다룬 행은 다시 안 함
     assert len(writes) == 4
+    # 다음 바퀴: Y가 채워졌으면 그대로, 아직(또는 다시) 비었으면 매 바퀴 새로 만듦
+    p._y_touched = set()
+    for r in rows[:3]:
+        r["row"][COLS["item_text"] - 1] = "막힘 시린더호닝"
+    writes.clear()
+    assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 1 and writes == [(6, "item_text", "막힘 시린더호닝")]
     # Y열 없는 탭은 아무것도 안 함
     p2 = pricer.Pricer({}, con)
     assert p2.y_backfill("imgagong", dict(s, item_col=False), COLS, W(), cell, None, CUT) == 0
@@ -655,3 +661,87 @@ def test_first_pass_rewrites_old_rule_agent_y_only():
     assert writes == [(3, "item_text", "막힘 시린더호닝")]
     agent, src = con.execute("SELECT item_text_agent, item_text_src FROM rows WHERE row_id='A'").fetchone()
     assert agent == "막힘 시린더호닝" and src.startswith(f"{it.RULES_VERSION}:")
+
+
+def test_old_rule_agent_y_rewritten_on_first_pass_only():
+    import pricer
+    con = con_db()
+    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('A', ?, 'abcdef0123456789')", (CASE_AI,))
+    p = pricer.Pricer({}, con)
+    p._name_writer, p.job_index = False, (lambda: idx())
+    p._y_backfilled = {("imgagong", False)}   # 첫 바퀴는 지났음
+    writes = []
+
+    class W:
+        def add(self, rownum, name, value, *a, **k):
+            writes.append((rownum, name, value))
+
+    def cell(r, name):
+        i = COLS.get(name)
+        return r[i - 1].strip() if i and i - 1 < len(r) else ""
+
+    s = {"rows": [bf_row("A", 3, "견적완료", y=CASE_AI)], "item_col": True, "label": "임가공"}
+    assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 0 and writes == []   # Y에 글 → 안 건드림
+
+
+# ---------------------------------------------------------------- Y 비면 지금 규칙으로 재생성 (process_job 경로)
+OLD_Y = "옛 규칙 품목명 (Ø50 / 300 기준, 작업 난이도 중급)"
+NEW_Y = "막힘 시린더호닝"
+
+
+@pytest.fixture
+def yjob(monkeypatch):
+    import pricer
+    from tests.test_pricer_ai import FakeWriter
+
+    monkeypatch.setattr(pricer, "SheetWriter", FakeWriter)
+    con = con_db()
+    pricer.ensure_job_quotes(con)
+    # 지난 에이전트 견적 (지문 fp) + 옛 규칙으로 쓴 Y 글이 DB에 남아 있음
+    con.execute("INSERT INTO rows(row_id, status, item_text_agent, item_text_src) VALUES('A', '견적완료', ?, 'v1:0123')",
+                (OLD_Y,))
+    con.execute("INSERT INTO job_quotes(row_id, price, fp, method, confidence, basis, quoted_at)"
+                " VALUES('A', '45000', 'fp', 'AI-동일품', 'high', 'AI-동일품 | 지난 견적 | high', '2026-12-04')")
+    p = pricer.Pricer({}, con)
+    p._name_writer, p.job_index = False, (lambda: idx())
+    scfg = {"columns": COLS, "data_start_row": 3, "hash_columns": ["client", "main_msg", "spec_qty"]}
+
+    def run(status, y="", price="", basis=""):
+        r = bf_row("A", 3, status, y=y)
+        r["row"][COLS["unit_price"] - 1], r["row"][COLS["basis"] - 1] = price, basis
+        p.process_job("imgagong", scfg, {"label": "임가공", "ws": None, "item_col": True, "rows": [r]})
+        return FakeWriter.last.writes
+
+    return p, con, run
+
+
+def test_all_cleared_restore_regenerates_y_with_current_rules(yjob):
+    """사람이 상태·단가·산출근거·Y를 모두 지움 → 단가·산출근거·상태는 DB 복원, Y는 옛 글이 아니라 지금 규칙으로 새로."""
+    p, con, run = yjob
+    # 실제 사례(row 83): 재시작 첫 바퀴는 보호(상태 빈칸)로 지나가고, 복원은 두 번째 바퀴 — 첫 바퀴 채우기는 이미 끝남
+    p._y_backfilled = {("imgagong", False)}
+    w = run("확정")
+    assert w[(3, "unit_price")] == 45000 and w[(3, "status")] == "견적완료"
+    assert w[(3, "basis")].startswith("AI-동일품 | 지난 견적")
+    assert w[(3, "item_text")] == NEW_Y != OLD_Y            # 같은 batch에 새로 만든 Y
+    agent, src = con.execute("SELECT item_text_agent, item_text_src FROM rows WHERE row_id='A'").fetchone()
+    assert agent == NEW_Y and src.startswith(f"{it.RULES_VERSION}:")
+
+
+def test_only_y_cleared_regenerated_next_pass(yjob):
+    p, con, run = yjob
+    p._y_backfilled = {("imgagong", False)}   # 재시작 첫 바퀴가 아닌 보통 바퀴
+    w = run("견적완료", price="45000", basis="AI-동일품 | 지난 견적 | high")
+    assert w == {(3, "item_text"): NEW_Y}
+    assert con.execute("SELECT item_text_agent FROM rows WHERE row_id='A'").fetchone() == (NEW_Y,)
+
+
+@pytest.mark.parametrize("status", ["확정", "견적완료"])   # 복원 경로 / 보통 바퀴 검사
+def test_human_y_kept(yjob, status):
+    p, con, run = yjob
+    p._y_backfilled = {("imgagong", False)}
+    w = run(status, y="사람이 적은 품목", price="" if status == "확정" else "45000",
+            basis="" if status == "확정" else "AI-동일품 | 지난 견적 | high")
+    assert (3, "item_text") not in w
+    if status == "확정":
+        assert w[(3, "status")] == "견적완료"   # 단가·상태 복원은 그대로
