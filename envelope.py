@@ -18,8 +18,13 @@
 트리거 (명세표 1장 = 봉투 1장, 우리 DB에 있는 AI 발행건만):
   - 현황표 거래처 칸에 '(택배)' 또는 '택배' 표기, 또는
   - 택배주소 탭에서 그 거래처 행의 택배확실 = '확실'.
-  탭 매칭: 탭 거래처 칸의 본문과 괄호 안 이름 모두 후보 키(현황표 쪽도 '택배' 표기를 떼고 본문·괄호 안 이름),
-  정규화는 watcher 거래처 키(compact_name + 별칭표 normalize), 안 맞으면 별칭·마스터 해석(정식명)으로 한 번 더.
+  탭 매칭: 탭 거래처 칸의 본문과 괄호 안 이름 모두 후보 키(현황표 쪽도 '택배' 표기와 '(본사)'처럼 조건 낱말인
+  괄호 꼬리를 떼고 본문·괄호 안 이름), 정규화는 watcher 거래처 키(compact_name + 별칭표 normalize), 안 맞으면
+  별칭·마스터 해석(정식명)으로 한 번 더.
+  조건 열(선택, 쉼표로 나눈 낱말 '재생품, 본사'): 이름 매칭이 2행 이상이면 현황표 거래처 칸(괄호·뗀 꼬리 포함)과
+  D·E·Q·Y 글에 조건 낱말이 하나라도 있는 줄 → 없으면 조건 칸이 빈 줄 → 그래도 1줄이 아니면 '[택배 주소 N곳]'.
+  탭 받는곳·전화가 비면 clients(사업자 주소·전화, 받는 회사 = 탭 줄 본문 이름 — 현황표 거래처 자신이면 그 사업자번호)로
+  채움. 받는곳을 끝내 못 채우면 '[택배 주소 없음]'.
   후보가 정확히 1행이어야 출력. 2행 이상 → '[택배 주소 N곳 — 택배주소 탭 확인]' + 문자. 성공 → 산출근거 맨 앞
   '[봉투 HH:MM]'. 0행(표기 있음) → ① 캐시를 버리고 탭을 즉시 다시 읽어 한 번 더(사람이 K 직전에 넣은 줄) →
   ② 그래도 0행이면 clients(경리나라 거래처조회 → gyeongri sync)의 사업자 주소·전화로 봉투(배송방법 '택배', 운임 빈칸,
@@ -157,7 +162,7 @@ def name_parts(text: str | None) -> list[tuple[str, str]]:
 
 # ====================================================================== 주소록 탭
 HEADERS = {   # 열 이름 → 머리글에 들어 있는 글자 (공백 무시). 순서대로 — '택배확실'을 다른 것보다 먼저
-    "sure": ("택배확실",), "env_name": ("봉투상호",), "method": ("배송방법",), "dest": ("받는곳", "주소"),
+    "sure": ("택배확실",), "env_name": ("봉투상호",), "cond": ("조건",), "method": ("배송방법",), "dest": ("받는곳", "주소"),
     "phone": ("전화", "연락처"), "fare": ("운임",), "memo": ("메모",), "client": ("거래처",),
 }
 REQUIRED = ("client", "dest")
@@ -174,6 +179,12 @@ class AddrRow:
     memo: str = ""
     sure: str = ""
     env_name: str = ""
+    cond: str = ""
+
+    @property
+    def cond_words(self) -> list[str]:
+        """조건 칸 '재생품, 본사' → ['재생품', '본사'] (쉼표·가운뎃점·슬래시로 나눔)."""
+        return [w.strip() for w in re.split(r"[,，、·/;\n]", unicodedata.normalize("NFKC", self.cond or "")) if w.strip()]
 
     @property
     def is_sure(self) -> bool:
@@ -213,7 +224,7 @@ def parse_rows(values: list[list[str]]) -> list[AddrRow]:
         if not g("client"):
             continue
         out.append(AddrRow(i, g("client"), g("method"), g("dest"), g("phone"), g("fare"), g("memo"), g("sure"),
-                           g("env_name")))
+                           g("env_name"), g("cond")))
     return out
 
 
@@ -326,12 +337,58 @@ def _keyer(master):
     return lambda s: compact_name(s or "")[0]
 
 
+DEFAULT_TAILS = ("본사",)   # 조건 열에 없어도 떼는 괄호 꼬리
+
+
+def _cmp(text: str | None) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")).lower()
+
+
+def strip_tails(text: str | None, words) -> tuple[str, list[str]]:
+    """'코리아나까조(본사)' → ('코리아나까조', ['본사']). 괄호 안 글이 꼬리 낱말(조건 낱말·본사)이면 뗌."""
+    want = {_cmp(w) for w in words if _cmp(w)}
+    removed: list[str] = []
+
+    def cut(m):
+        if _cmp(m.group(1)) in want:
+            removed.append(m.group(1).strip())
+            return " "
+        return m.group(0)
+    out = " ".join(_PAREN_RE.sub(cut, unicodedata.normalize("NFKC", text or "")).split())
+    return (out, removed) if out else ((text or "").strip(), [])
+
+
+def tail_words(rows: list[AddrRow]) -> set[str]:
+    return {w for r in rows for w in r.cond_words} | set(DEFAULT_TAILS)
+
+
+def narrow(matches: list[Match], hay: str) -> list[Match]:
+    """이름 매칭 2행 이상 → 조건 낱말이 hay(현황표 거래처 칸·D·E·Q·Y)에 있는 줄, 없으면 조건 칸이 빈 줄.
+    어느 쪽도 없으면 그대로 (→ 2곳 멈춤)."""
+    if len(matches) < 2:
+        return matches
+    h = _cmp(hay)
+    hit = [m for m in matches if any(_cmp(w) in h for w in m.row.cond_words)]
+    if hit:
+        return hit
+    plain = [m for m in matches if not m.row.cond_words]
+    return plain or matches
+
+
+def select_rows(rows: list[AddrRow], sheet_text: str, official: str | None = None, master=None,
+                extra: str = "") -> list[Match]:
+    """find_rows + 조건 좁히기. extra = 그 행(묶음)의 D·E·Q·Y 글."""
+    return narrow(find_rows(rows, sheet_text, official, master), f"{sheet_text or ''} {extra or ''}")
+
+
 def find_rows(rows: list[AddrRow], sheet_text: str, official: str | None = None, master=None) -> list[Match]:
     """현황표 거래처 칸(택배 표기 포함 가능) → 맞는 주소 행들 (행마다 하나, 가장 잘 맞는 쪽).
     1) 키가 같음(정확) > 현황표 키가 탭 키로 시작(뒤에 메모가 붙은 표기, 가장 긴 것만)
-    2) 1)이 없으면 별칭·마스터 해석: 탭 쪽 이름을 master로 해석한 정식명 == 우리 묶음 정식명(official)."""
+    2) 1)이 없으면 별칭·마스터 해석: 탭 쪽 이름을 master로 해석한 정식명 == 우리 묶음 정식명(official).
+    현황표 쪽은 '택배' 표기와 꼬리 괄호('(본사)' 등 조건 낱말)를 떼고 찾음 (뗀 낱말은 select_rows 조건 판정에)."""
     key = _keyer(master)
     clean, _ = strip_delivery(sheet_text)
+    clean, _ = strip_tails(clean, tail_words(rows))
     skeys = {k for k in [key(clean)] + [key(t) for _, t in name_parts(clean)] if k}
     best: dict[int, Match] = {}
     for r in rows:
@@ -811,6 +868,54 @@ def business_address(con, reg_no: str | None, client: str | None) -> tuple[str, 
     return addrs.pop(), next((t for _, t in rows if t), "")
 
 
+def row_texts(con, row_ids) -> str:
+    """묶음 행들의 D·E·Q(rows.watch_vals)·Y(item_text_seen, 없으면 item_text_agent) 글 — 조건 판정용."""
+    import json
+    out = []
+    for rid in row_ids or []:
+        try:
+            r = con.execute("SELECT watch_vals, item_text_seen, item_text_agent FROM rows WHERE row_id=?", (rid,)).fetchone()
+        except Exception:  # noqa: BLE001 — 칸 없음(옛 DB)
+            return " ".join(out)
+        if not r:
+            continue
+        try:
+            wv = json.loads(r[0] or "{}")
+        except ValueError:
+            wv = {}
+        out += [str(wv.get(k) or "") for k in ("main_msg", "spec_qty", "pre_note")]
+        out.append((r[1] if r[1] is not None else r[2]) or "")
+    return " ".join(t for t in out if t)
+
+
+def row_business(con, m: Match, reg_no: str | None, official: str | None, master=None) -> tuple[str, str] | None:
+    """탭 줄의 받는 회사 사업자 주소·전화. 줄 본문이 현황표 거래처 자신이면(본문 쪽으로 맞음) 묶음 사업자번호·정식명,
+    다음 공정 회사 줄('인창기업 (코리아나까조)')이면 본문 이름(인창기업)을 마스터로 해석해서."""
+    body = next((t for side, t in name_parts(m.row.client) if side == "body"), "")
+    if not body or body == m.side_text:
+        return business_address(con, reg_no, official)
+    name, reg = body, None
+    if master is not None:
+        try:
+            res = master.resolve_full(body)
+            if res.name and res.hold is None:
+                name, reg = res.name, res.reg_no
+        except Exception:  # noqa: BLE001
+            pass
+    return business_address(con, reg, name)
+
+
+def fill_blanks(c: Content, m: Match, biz: tuple[str, str] | None) -> Content:
+    """탭 받는곳·전화가 빈 칸만 clients 값으로."""
+    if biz is None:
+        return c
+    if not c.dest:
+        c.dest = " ".join(biz[0].split())
+    if not c.phone:
+        c.phone = first_phone(biz[1])
+    return c
+
+
 def business_content(sheet_text: str, address: str, phone: str) -> Content:
     """사업자 주소 봉투: 배송방법 '택배' 취급, 운임 빈칸, 상호 = 현황표 이름에서 '(택배)' 뗀 것."""
     return Content(strip_delivery(sheet_text)[0], first_phone(phone), destination("택배", address), category("택배"), False)
@@ -896,7 +1001,8 @@ def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify,
             continue
         text = info["client_text"] or b.get("client") or ""
         _, marked = strip_delivery(text)
-        d = decide(find_rows(rows, text, b.get("client"), master), marked)
+        extra = row_texts(con, b.get("row_ids"))
+        d = decide(select_rows(rows, text, b.get("client"), master, extra), marked)
         biz = None
         if d.kind == "missing":
             # 사람이 K 누르기 직전에 탭에 넣은 줄 — 캐시를 버리고 즉시 다시 읽어 한 번 더
@@ -905,13 +1011,21 @@ def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify,
                 fresh, _ = refresh()
                 if fresh is not None:
                     rows = fresh
-                    d = decide(find_rows(rows, text, b.get("client"), master), marked)
+                    d = decide(select_rows(rows, text, b.get("client"), master, extra), marked)
                     if d.kind != "missing":
                         logger.info("봉투 {} {!r}: 택배주소 탭 다시 읽어 찾음 ({})", b["no"], text, d.kind)
             if d.kind == "missing":
                 biz = business_address(con, info["reg_no"], b.get("client"))
                 if biz is not None:
                     d = Decision("biz", marked=True)
+        c = None
+        if d.kind == "print":
+            c = content_for(d.match)
+            if not c.dest or not c.phone:   # 탭 받는곳·전화 빈칸 → clients 사업자 주소·전화
+                c = fill_blanks(c, d.match, row_business(con, d.match, info["reg_no"], b.get("client"), master))
+                if not c.dest:
+                    logger.warning("봉투 {} {!r}: 탭 {}행 받는곳 빈칸, clients 주소도 없음", b["no"], text, d.match.row.rownum)
+                    d = Decision("missing", marked=d.marked)
         res = {"no": b["no"], "kind": d.kind, "ok": False, "note": "", "mark": "", "pdf": "", "reason": "", "tab": ""}
         if d.kind == "none":
             continue
@@ -931,7 +1045,8 @@ def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify,
             hangwatch.progress(f"봉투 {b['no']}")
         except Exception:  # noqa: BLE001
             pass
-        c = business_content(text, *biz) if biz else content_for(d.match)
+        if biz:
+            c = business_content(text, *biz)
         at = now or datetime.now()
         try:
             pdf = render(c, pdf_path(ec, b["no"], c.name, at), ec)
@@ -1082,12 +1197,14 @@ def cmd_print(cfg_all: dict, con, client: str, pdf_only: bool = False) -> int:
     if master is not None:
         res = master.resolve_full(strip_delivery(client)[0])
         official = res.name if res.hold is None else None
-    ms = find_rows(rows, client, official, master)
+    ms = select_rows(rows, client, official, master)
     if len(ms) != 1:
         print(f"{client!r}: 택배주소 탭 {len(ms)}행 맞음 — 정확히 1행이어야 함"
               + "".join(f"\n  {m.row.rownum}행 {m.row.client}" for m in ms))
         return 1
     c = content_for(ms[0])
+    if not c.dest or not c.phone:
+        c = fill_blanks(c, ms[0], row_business(con, ms[0], None, official, master))
     path = pdf_path(ec, "manual", c.name)
     render(c, path, ec)
     print(f"{ms[0].row.rownum}행 {ms[0].row.client!r} → 상호 {c.name!r} / 전화 {c.phone!r} / 받는곳 {c.dest!r} / "

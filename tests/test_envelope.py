@@ -680,3 +680,97 @@ def test_tab_row_follows_header_order():
     header = ["메모", "거래처", "받는곳", "전화", "배송방법", "택배확실"]
     assert ev.tab_row(header, "가", "주소", "031", datetime(2026, 1, 2)) == [
         "자동추가 2026-01-02 — 확인 필요", "가", "주소", "031", "택배", ""]
+
+
+# ---------------------------------------------------------------- 조건 열 (같은 거래처 받는 곳 가르기) · 받는곳 빈칸
+COND_HEADER = HEADER + ["조건"]
+COND_VALUES = [
+    COND_HEADER,
+    ["인창기업 (코리아나까조)", "화물", "부산 사상", "051-222-3333", "", "", "", "인창기업(코리아나까조)", ""],
+    ["코리아나까조", "용달", "경남 김해 본사로 1", "055-111-2222", "우리부담", "", "", "", "재생품, 본사"],
+    ["둘다상사", "택배", "서울 1", "02-1", "", "", "", "", "급함"],
+    ["둘다상사 (지점)", "택배", "서울 2", "02-2", "", "", "", "", "재생품"],
+    ["빈주소상사", "택배", "", "", "", "", "", "", ""],
+    ["다음공정 (빈주소상사2)", "택배", "", "", "", "", "", "", ""],
+]
+
+
+def sel(text, extra="", values=COND_VALUES):
+    return [m.row.rownum for m in ev.select_rows(rows(values), text, extra=extra)]
+
+
+def test_condition_word_in_D_selects_that_row():
+    assert sel("코리아나까조 (택배)", extra="재생품 Ø50 / 3개") == [3]
+    assert sel("코리아나까조", extra="재 생 품") == [3]                       # 공백 무시
+
+
+def test_paren_tail_bonsa_matched_and_used_as_condition():
+    assert sel("코리아나까조(본사)") == [3]
+    assert sel("코리아나까조 (본사) (택배)") == [3]
+    assert ev.strip_tails("코리아나까조(본사)", ["본사"]) == ("코리아나까조", ["본사"])
+    assert ev.strip_tails("위드테크 (케이브레이커)", ["본사"]) == ("위드테크 (케이브레이커)", [])   # 이름 괄호는 그대로
+
+
+def test_no_condition_hit_picks_row_without_condition():
+    assert sel("코리아나까조", extra="일반 Ø60 / 2개") == [2]
+
+
+def test_both_rows_have_conditions_and_none_hit_stays_two():
+    assert sel("둘다상사") == [4, 5]
+    d = ev.decide(ev.select_rows(rows(COND_VALUES), "둘다상사 택배"), True)
+    assert d.kind == "multi" and d.note == "택배 주소 2곳 — 택배주소 탭 확인"
+    assert sel("둘다상사", extra="재생품") == [5]
+
+
+def test_tab_without_condition_column_unchanged():
+    assert [m.row.rownum for m in ev.select_rows(rows(), "중복상사 택배")] == [6, 7]
+    assert [m.row.rownum for m in ev.select_rows(rows(), "위드테크 (택배)")] == [2]
+    assert ev.header_map(HEADER).get("cond") is None and rows()[0].cond_words == []
+
+
+def _cond_db(client_text, d_text="", reg="123-45-67890"):
+    con = _db(client_text)
+    con.execute("UPDATE issue_file_blocks SET reg_no=?", (reg,))
+    con.execute("INSERT INTO rows(row_id, sheet, tab, row_number, watch_vals, item_text_seen) VALUES('r1','t','당월',5,?,?)",
+                ('{"main_msg": "%s", "spec_qty": "Ø50 / 1개", "pre_note": ""}' % d_text, "호닝"))
+    con.commit()
+    return con
+
+
+def test_after_print_uses_D_text_from_db_for_condition(monkeypatch, tmp_path):
+    con = _cond_db("코리아나까조 (택배)", "재생품")
+    out, sent, _ = _run_biz(con, monkeypatch, tmp_path, Book(COND_VALUES), FakeTab(COND_VALUES))
+    assert out[0]["kind"] == "print" and sent[0][1].dest == "경남 김해 본사로 1" and sent[0][1].fare_ours
+    con2 = _cond_db("코리아나까조 (택배)", "일반")
+    out, sent, _ = _run_biz(con2, monkeypatch, tmp_path, Book(COND_VALUES), FakeTab(COND_VALUES))
+    assert sent[0][1].dest == "경동 부산 사상" and sent[0][1].name == "인창기업(코리아나까조)"
+    assert "재생품" in ev.row_texts(_cond_db("x", "재생품"), ["r1"])
+
+
+def test_blank_dest_and_phone_filled_from_clients(monkeypatch, tmp_path):
+    con = _cond_db("빈주소상사 (택배)")
+    con.execute("INSERT INTO clients(name, reg_no, n_statements, address, phone) VALUES('(주)빈주소상사','123-45-67890',1,"
+                "'인천 남동구 논현로 5','032-555-6666')")
+    con.commit()
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, Book(COND_VALUES), FakeTab(COND_VALUES))
+    c = sent[0][1]
+    assert out[0]["kind"] == "print" and (c.dest, c.phone, c.name) == ("인천 남동구 논현로 5", "032-555-6666", "빈주소상사")
+    assert out[0]["mark"] == "[봉투 14:05]" and notifier.sent == []
+
+
+def test_blank_dest_next_process_row_uses_that_company_not_ours():
+    con = _cond_db("빈주소상사2 (택배)")
+    con.execute("INSERT INTO clients(name, reg_no, n_statements, address) VALUES('(주)빈주소상사2','123-45-67890',1,'우리 주소')")
+    con.execute("INSERT INTO clients(name, reg_no, n_statements, address) VALUES('다음공정','555-55-55555',1,'다음공정 주소')")
+    m = ev.find_rows(rows(COND_VALUES), "빈주소상사2 (택배)")[0]
+    assert ev.row_business(con, m, "123-45-67890", "(주)빈주소상사2")[0] == "다음공정 주소"
+    body = ev.find_rows(rows(COND_VALUES), "빈주소상사 (택배)")[0]
+    assert ev.row_business(con, body, "123-45-67890", "(주)빈주소상사2")[0] == "우리 주소"
+
+
+def test_blank_dest_and_no_client_address_is_missing(monkeypatch, tmp_path):
+    con = _cond_db("빈주소상사 (택배)", reg="777-77-77777")
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, Book(COND_VALUES), FakeTab(COND_VALUES))
+    assert out[0]["kind"] == "missing" and sent == []
+    assert writes[0]["note"] == "택배 주소 없음 — 택배주소 탭 확인"
+    assert notifier.sent == ["[삼화AI] 택배 주소 없음 — 택배주소 탭 확인: (주)위드테크 110,000"]
