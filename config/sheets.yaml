@@ -339,7 +339,7 @@ envelope:
   enabled: true
   size_mm: [220, 105]                # 봉투 가로 x 세로
   paper_mm: [210, 297]               # 인쇄 지면 A4 세로 (봉투 큐 기본 용지와 같게)
-  origin_mm: {x: 52.5, y: 0}         # 지면 위 봉투 자리 왼쪽 위 (52.5 = 가로 가운데)
+  origin_mm: {x: 52.5, y: 10}         # 지면 위 봉투 자리 왼쪽 위 (52.5 = 가로 가운데)
   margin_mm: {left: 10, right: 7, top: 8, bottom: 10}   # 오른쪽 아래 줄 폭 = 봉투 폭 - left - right
   rotate: 0                          # 0 / 180 (봉투 자리 안에서 — 봉투에 거꾸로 찍히면 180)
   address_sheet: imgagong
