@@ -209,6 +209,8 @@ def _run_loop(args: argparse.Namespace) -> None:
     bundle_every = float((cfg.get("issue") or {}).get("bundle_interval_min", 3)) * 60
     last_bundle = None
     cycles = 0
+    import unreg_sync
+    unreg = unreg_sync.UnregSync()
     while True:
         started = time.monotonic()
         _guarded(lambda: _quote_cycle(w, p))
@@ -219,6 +221,8 @@ def _run_loop(args: argparse.Namespace) -> None:
         iss.run_once(w.snapshots, bundle=due)
         if due and not getattr(iss, "lock_skipped", False):   # CLI가 경리나라를 쓰느라 건너뛴 묶기는 다음 바퀴에 다시
             last_bundle = started
+        if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 잠금 규칙 그대로) → 다음 바퀴에 해제
+            unreg.maybe_run(w.snapshots)
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
         notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약
         hangwatch.round_done()  # 감시견 + data/heartbeat.json (status '마지막 바퀴 완료')
