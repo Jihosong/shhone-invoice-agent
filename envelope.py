@@ -20,8 +20,12 @@
   - 택배주소 탭에서 그 거래처 행의 택배확실 = '확실'.
   탭 매칭: 탭 거래처 칸의 본문과 괄호 안 이름 모두 후보 키(현황표 쪽도 '택배' 표기를 떼고 본문·괄호 안 이름),
   정규화는 watcher 거래처 키(compact_name + 별칭표 normalize), 안 맞으면 별칭·마스터 해석(정식명)으로 한 번 더.
-  후보가 정확히 1행이어야 출력. 0행(표기 있음) → 상태 끝 '[택배 주소 없음 — 택배주소 탭 확인]' + 문자,
-  2행 이상 → '[택배 주소 N곳 — 택배주소 탭 확인]' + 문자. 성공 → 산출근거 맨 앞 '[봉투 HH:MM]'.
+  후보가 정확히 1행이어야 출력. 2행 이상 → '[택배 주소 N곳 — 택배주소 탭 확인]' + 문자. 성공 → 산출근거 맨 앞
+  '[봉투 HH:MM]'. 0행(표기 있음) → ① 캐시를 버리고 탭을 즉시 다시 읽어 한 번 더(사람이 K 직전에 넣은 줄) →
+  ② 그래도 0행이면 clients(경리나라 거래처조회 → gyeongri sync)의 사업자 주소·전화로 봉투(배송방법 '택배', 운임 빈칸,
+  상호 = 현황표 이름에서 '(택배)' 뗀 것) + 산출근거 '[봉투 HH:MM 사업자주소]' + 문자 + 택배주소 탭 맨 아래에 줄 추가
+  (메모 '자동추가 YYYY-MM-DD — 확인 필요', 같은 거래처가 이미 있으면 안 함, 탭 쓰기 실패해도 봉투·명세표는 그대로) →
+  ③ clients에도 주소가 없으면 상태 끝 '[택배 주소 없음 — 택배주소 탭 확인]' + 문자, 봉투 없음.
   인쇄 실패(명세표와 같은 대기열 확인 60초) → '[봉투 인쇄 실패]' + 문자. 어떤 경우에도 명세표 흐름은 막지 않는다.
 """
 from __future__ import annotations
@@ -63,6 +67,8 @@ FARE_LINE = "운임 삼화호닝 부담"
 SAMPLE_NAME = "견본거래처(주)"
 
 NOTE_MISSING = "택배 주소 없음 — 택배주소 탭 확인"
+BIZ_TAG = "사업자주소"           # 산출근거 '[봉투 HH:MM 사업자주소]'
+AUTO_MEMO = "자동추가 {day} — 확인 필요"
 NOTE_FAIL = "봉투 인쇄 실패"
 
 
@@ -254,6 +260,11 @@ class AddressBook:
         self.rows, self.at, self.state, self._warned = rows, now, "ok", ""
         return rows, "ok"
 
+    def refresh(self) -> tuple[list[AddrRow] | None, str]:
+        """캐시를 버리고 지금 다시 읽기 (실패면 get 과 같이 지난 캐시)."""
+        self.at = None
+        return self.get()
+
 
 def sheet_loader(cfg_all: dict, gc=None):
     """임가공 시트 '택배주소' 탭 값을 읽는 함수 (서비스 계정)."""
@@ -271,6 +282,29 @@ def sheet_loader(cfg_all: dict, gc=None):
             raise TabMissing(ec["address_tab"]) from e
         return ws.get_all_values()
     return load
+
+
+class TabWriter:
+    """택배주소 탭 줄 추가 (서비스 계정). values() = 지금 탭 값(머리글 포함), append(row) = 맨 아래에 한 줄."""
+
+    def __init__(self, cfg_all: dict, gc=None):
+        self.cfg_all, self.gc, self._ws = cfg_all, gc, None
+
+    def _sheet(self):
+        if self._ws is None:
+            from watcher import sheets_client
+            ec = cfg_of(self.cfg_all)
+            client = self.gc or sheets_client(self.cfg_all["common"]["credentials_file"])
+            sh = client.open_by_key(self.cfg_all["sheets"][ec["address_sheet"]]["spreadsheet_id"])
+            self._ws = sh.worksheet(ec["address_tab"])
+        return self._ws
+
+    def values(self) -> list[list[str]]:
+        return self._sheet().get_all_values()
+
+    def append(self, row: list[str]) -> None:
+        # 표(A1부터) 바로 아래에 새 행을 끼워 넣음 — 행 수가 모자라도 늘어남
+        self._sheet().append_row(row, value_input_option="RAW", insert_data_option="INSERT_ROWS", table_range="A1")
 
 
 # ====================================================================== 매칭
@@ -749,12 +783,66 @@ def client_master(con):
 
 def _block_info(con, block: dict) -> dict:
     try:
-        r = con.execute("SELECT client_text, envelope_at, envelope_status FROM issue_file_blocks WHERE block_id=?",
+        r = con.execute("SELECT client_text, envelope_at, envelope_status, reg_no FROM issue_file_blocks WHERE block_id=?",
                         (block["block_id"],)).fetchone()
     except Exception:  # noqa: BLE001 — 칸 없음(옛 DB)
         r = None
     return {"client_text": (r[0] if r else None) or "", "envelope_at": r[1] if r else None,
-            "envelope_status": r[2] if r else None}
+            "envelope_status": r[2] if r else None, "reg_no": (r[3] if r else None) or block.get("reg_no") or ""}
+
+
+# ====================================================================== 택배주소 탭에 없을 때: 사업자 주소
+def business_address(con, reg_no: str | None, client: str | None) -> tuple[str, str] | None:
+    """clients 의 사업장 주소·전화 (gyeongri sync 가 경리나라 거래처조회에서 채움). 사업자번호로, 없으면 정식명으로.
+    주소가 없거나 서로 다른 주소가 둘 이상이면 None."""
+    try:
+        rows = []
+        if reg_no:
+            rows = con.execute("SELECT address, phone FROM clients WHERE reg_no=? AND COALESCE(address, '') != ''",
+                               (reg_no,)).fetchall()
+        if not rows and client:
+            rows = con.execute("SELECT address, phone FROM clients WHERE name=? AND COALESCE(address, '') != ''",
+                               (client,)).fetchall()
+    except Exception:  # noqa: BLE001 — 칸 없음(옛 DB)
+        return None
+    addrs = {" ".join(a.split()) for a, _ in rows}
+    if len(addrs) != 1:
+        return None
+    return addrs.pop(), next((t for _, t in rows if t), "")
+
+
+def business_content(sheet_text: str, address: str, phone: str) -> Content:
+    """사업자 주소 봉투: 배송방법 '택배' 취급, 운임 빈칸, 상호 = 현황표 이름에서 '(택배)' 뗀 것."""
+    return Content(strip_delivery(sheet_text)[0], first_phone(phone), destination("택배", address), category("택배"), False)
+
+
+def tab_row(header: list[str], name: str, address: str, phone: str, day) -> list[str]:
+    """택배주소 탭 머리글에 맞춘 새 줄: 거래처 / 배송방법 '택배' / 받는곳 / 전화 / 메모 '자동추가 … — 확인 필요'.
+    운임·택배확실·봉투상호는 빈칸."""
+    cols = header_map(header)
+    row = [""] * max(len(header), max(cols.values(), default=0) + 1)
+    for k, v in (("client", name), ("method", "택배"), ("dest", address), ("phone", phone),
+                 ("memo", AUTO_MEMO.format(day=f"{day:%Y-%m-%d}"))):
+        if k in cols:
+            row[cols[k]] = v
+    return row
+
+
+def add_tab_row(writer, sheet_text: str, official: str | None, master, name: str, address: str, phone: str,
+                day) -> str:
+    """탭을 다시 읽어 같은 거래처(본문·괄호·별칭 매칭)가 없을 때만 맨 아래에 줄 추가 → 'added' / 'dup' / 'fail'.
+    어떤 예외도 밖으로 안 냄 (봉투·명세표는 그대로)."""
+    try:
+        values = writer.values()
+        if find_rows(parse_rows(values), sheet_text, official, master):
+            logger.info("택배주소 탭에 {!r} 이미 있음 — 줄 추가 안 함", name)
+            return "dup"
+        writer.append(tab_row(values[0], name, address, phone, day))
+        logger.info("택배주소 탭 맨 아래에 줄 추가: {} / 택배 / {} / {}", name, address, phone)
+        return "added"
+    except Exception as e:  # noqa: BLE001
+        logger.warning("택배주소 탭 줄 추가 실패 — 봉투·명세표는 정상: {}: {}", type(e).__name__, e)
+        return "fail"
 
 
 def _record(con, block_id: str, status: str, at: str | None = None) -> None:
@@ -766,8 +854,8 @@ def _record(con, block_id: str, status: str, at: str | None = None) -> None:
         logger.warning("봉투 기록 실패 {}: {}", block_id, e)
 
 
-def basis_mark(at: datetime) -> str:
-    return f"[봉투 {at:%H:%M}]"
+def basis_mark(at: datetime, tag: str = "") -> str:
+    return f"[봉투 {at:%H:%M}{' ' + tag if tag else ''}]"
 
 
 def _label(block: dict) -> str:
@@ -775,17 +863,19 @@ def _label(block: dict) -> str:
 
 
 def after_print(con, cfg_all: dict, blocks: list[dict], wss: dict | None = None, *, book: AddressBook | None = None,
-                master=None, sender=None, queue=None, notify: bool = True, now=None, write=None) -> list[dict]:
+                master=None, sender=None, queue=None, notify: bool = True, now=None, write=None,
+                tab_writer=None) -> list[dict]:
     """인쇄 확인된 명세표 묶음들 → 트리거면 봉투 1장씩. 어떤 예외도 밖으로 안 냄 (명세표 흐름은 그대로).
-    → [{no, kind, ok, note, mark, pdf, reason}]. write(con, cfg_all, marks, wss) = 시트 쓰기 (테스트는 가짜)."""
+    → [{no, kind, ok, note, mark, pdf, reason, tab}]. write(con, cfg_all, marks, wss) = 시트 쓰기,
+    tab_writer = 택배주소 탭 줄 추가(TabWriter) — 테스트는 가짜."""
     try:
-        return _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write)
+        return _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write, tab_writer)
     except Exception as e:  # noqa: BLE001
         logger.exception("봉투 처리 예외 — 명세표는 정상: {}", e)
         return []
 
 
-def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write) -> list[dict]:
+def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write, tab_writer=None) -> list[dict]:
     import notifier
     ec = live_cfg(cfg_all) if blocks else cfg_of(cfg_all)
     if not ec.get("enabled", True) or not blocks:
@@ -807,7 +897,22 @@ def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify,
         text = info["client_text"] or b.get("client") or ""
         _, marked = strip_delivery(text)
         d = decide(find_rows(rows, text, b.get("client"), master), marked)
-        res = {"no": b["no"], "kind": d.kind, "ok": False, "note": "", "mark": "", "pdf": "", "reason": ""}
+        biz = None
+        if d.kind == "missing":
+            # 사람이 K 누르기 직전에 탭에 넣은 줄 — 캐시를 버리고 즉시 다시 읽어 한 번 더
+            refresh = getattr(book, "refresh", None)
+            if refresh is not None:
+                fresh, _ = refresh()
+                if fresh is not None:
+                    rows = fresh
+                    d = decide(find_rows(rows, text, b.get("client"), master), marked)
+                    if d.kind != "missing":
+                        logger.info("봉투 {} {!r}: 택배주소 탭 다시 읽어 찾음 ({})", b["no"], text, d.kind)
+            if d.kind == "missing":
+                biz = business_address(con, info["reg_no"], b.get("client"))
+                if biz is not None:
+                    d = Decision("biz", marked=True)
+        res = {"no": b["no"], "kind": d.kind, "ok": False, "note": "", "mark": "", "pdf": "", "reason": "", "tab": ""}
         if d.kind == "none":
             continue
         head = (b.get("row_ids") or [None])[0]
@@ -826,7 +931,7 @@ def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify,
             hangwatch.progress(f"봉투 {b['no']}")
         except Exception:  # noqa: BLE001
             pass
-        c = content_for(d.match)
+        c = business_content(text, *biz) if biz else content_for(d.match)
         at = now or datetime.now()
         try:
             pdf = render(c, pdf_path(ec, b["no"], c.name, at), ec)
@@ -835,8 +940,20 @@ def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify,
         except Exception as e:  # noqa: BLE001
             pr = PrintResult(False, f"봉투 만들기 실패: {type(e).__name__}: {e}"[:80])
         res["ok"], res["reason"] = pr.ok, pr.reason
+        if biz:
+            # 탭 맨 아래에 줄 추가 (같은 거래처 있으면 안 함) — 실패해도 봉투·명세표는 그대로
+            res["tab"] = add_tab_row(tab_writer or TabWriter(cfg_all), text, b.get("client"), master, c.name,
+                                     biz[0], biz[1], at)
+            if res["tab"] == "added" and hasattr(book, "at"):
+                book.at = None      # 다음 봉투는 새 줄까지 읽게
         if pr.ok:
-            res["mark"] = basis_mark(at)
+            res["mark"] = basis_mark(at, BIZ_TAG if biz else "")
+            if biz:
+                logger.warning("봉투 {} {} {!r}: 택배주소 탭에 없어 사업자 주소로 출력 → {} / {} (탭 줄 {})",
+                               b["no"], _label(b), text, c.dest, c.phone, res["tab"])
+                if notify:
+                    notifier.upload_failed(f"{notifier.PREFIX} {c.name} 택배주소 탭에 없어 사업자 주소로 봉투 출력"
+                                           " — 탭 확인")
             logger.info("봉투 {} {} → {} ({} / {}) {}", b["no"], _label(b), c.name, c.dest, c.phone, pr.summary)
             _record(con, b["block_id"], "ok", at.isoformat(timespec="seconds"))
             marks.append({"block": b, "row_id": head, "basis": res["mark"]})

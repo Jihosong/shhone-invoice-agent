@@ -415,7 +415,7 @@ def bool_state(value: str) -> str:
 
 
 # 산출근거 맨 앞 '[봉투 HH:MM]' (envelope.py — 택배 봉투 출력 시각). 묶음 표시보다 앞에 두고 다시 쓸 때도 유지.
-ENVELOPE_MARK_RE = re.compile(r"^(?:\[봉투 \d{1,2}:\d{2}\] ?)+")
+ENVELOPE_MARK_RE = re.compile(r"^(?:\[봉투 \d{1,2}:\d{2}(?: 사업자주소)?\] ?)+")   # 사업자주소 = 택배주소 탭에 없어 clients 주소로 뽑음
 # 상태 칸 끝 봉투 안내 — 명세표발행완료/인쇄완료인 동안 watcher가 지우지 않음 (사람이 지우면 그대로 없어짐)
 ENVELOPE_NOTE_RE = re.compile(r"^(?:택배 주소 (?:없음|\d+곳) — 택배주소 탭 확인|봉투 인쇄 실패)$")
 

@@ -74,6 +74,7 @@ DEFAULTS = {
     "menu": {
         "excel_upload": [["거래처", "매출거래명세표", "거래명세표 등록", "엑셀일괄등록"]],
         "statement_list": [["거래처", "매출거래명세표"]],
+        "client_list": [["거래처", "거래처조회"], ["거래처"]],   # '거래처'만 눌러도 거래처조회가 첫 화면
     },
     "print": {
         "path": [["기능버튼", "인쇄", "거래명세표 인쇄", "전체@#layer_print_1"]],
@@ -691,6 +692,16 @@ class StepResult:
     note: str = ""
     screenshot: str = ""
     data: dict = field(default_factory=dict)
+
+
+def decode_body(b: bytes) -> str:
+    """경리나라 .jct 응답은 EUC-KR(cp949)인 것이 있음 — utf-8 먼저, 안 되면 cp949."""
+    for enc in ("utf-8", "cp949"):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return b.decode("cp949", errors="replace")
 
 
 def _ts() -> str:
@@ -2546,6 +2557,121 @@ class GyeongriWeb:
         if missing:
             logger.info("명세표번호 {}개 목록에서 못 찾음(지워졌거나 범위 밖): {}", len(missing), ", ".join(missing))
         return found
+
+    # ================================================================== 거래처 목록 (거래처조회)
+    # 거래처조회 화면(trco_m001_01)이 목록을 받는 요청 trco_0005_04_l001.jct (_JSON_ = URL 인코딩 두 번 한 JSON,
+    # 줄마다 TRCO_CMNM·TRCO_BSNN_NO·TRCO_RPPR_NM·TRCO_RPRS_BSUN_POST_ADRS/DTL_ADRS·TRCO_RPRS_TLPH/CELL …).
+    # 화면이 20줄씩 스크롤로 부르는 것을 같은 프레임 안에서 같은 요청으로 차례로 부른다 (읽기 전용).
+    _JS_TRCO_PAGE = r"""async ([url, q]) => {
+        const body = '_JSON_=' + encodeURIComponent(encodeURIComponent(JSON.stringify(q)));
+        const r = await fetch(url, {method: 'POST', credentials: 'same-origin', body,
+            headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                      'X-Requested-With': 'XMLHttpRequest'}});
+        const buf = await r.arrayBuffer();
+        let t;
+        try { t = new TextDecoder('utf-8', {fatal: true}).decode(buf); }
+        catch (e) { t = new TextDecoder('euc-kr').decode(buf); }
+        return {status: r.status, text: t}; }"""
+
+    def _client_list_frame(self):
+        for fr in self._frames():
+            try:
+                if "trco_m001_01" in fr.url or fr.locator("#trco_add").count():
+                    return fr
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def open_client_list(self) -> StepResult:
+        """거래처 → 거래처조회 화면 (이미 있으면 그대로)."""
+        if self._client_list_frame() is not None:
+            return StepResult(True, "거래처조회 화면")
+        res = self.run_paths(self.cfg["menu"].get("client_list") or [["거래처", "거래처조회"], ["거래처"]])
+        fr = self.wait_for(self._client_list_frame, timeout=15)
+        if fr is None:
+            return self._fail("client_list", "거래처조회 화면이 안 보임: " + res.note)
+        self._settle()
+        return StepResult(True, res.note or "거래처조회")
+
+    def read_client_list(self, page_size: int = 100, max_pages: int = 200) -> dict | StepResult:
+        """거래처조회 목록 전부 → {'rows': [원본 줄 dict…], 'total': 화면 총 건수, 'dump': 화면 글자 기록 파일}.
+        화면 글자 기록은 probe 와 같은 방식(web.dump → data/probe/web_client_list_*.txt + png)."""
+        res = self.open_client_list()
+        if not res.ok:
+            return res
+        self._settle(ms=1500)
+        d = self.dump("client_list")
+        fr = self._client_list_frame()
+        if fr is None:
+            return self._fail("client_list", "거래처조회 프레임 없음")
+        url = "/" + self.cfg.get("client_list_api", "trco_0005_04_l001.jct").lstrip("/")
+        rows: dict[str, dict] = {}
+        total = None
+        for page in range(1, max_pages + 1):
+            q = {"PAGE_PER_CNT": page_size, "PAGE_NO": page, "INQY_DSNC": "1", "GRP_CD": "", "TRCO_CMNM": "",
+                 "SRT_NM": "ACVT_DTTM", "SRT_COLOR": "", "LNP_WAY": "D", "TAB": ""}
+            got, why = None, ""
+            for _ in range(4):   # 메뉴를 막 눌렀으면 프레임이 다시 로드되며 실행 문맥이 사라질 수 있음 → 안정 후 다시
+                try:
+                    got = fr.evaluate(self._JS_TRCO_PAGE, [url, q])
+                    break
+                except Exception as e:  # noqa: BLE001
+                    why = f"{type(e).__name__}: {str(e)[:100]}"
+                    self._settle(ms=1500)
+                    fr = self.wait_for(self._client_list_frame, timeout=10) or fr
+            if got is None:
+                return self._fail("client_list", f"목록 {page}쪽 요청 실패: {why}")
+            if got.get("status") != 200:
+                return self._fail("client_list", f"목록 요청 {page}쪽 응답 {got.get('status')}")
+            try:
+                data = json.loads(got["text"])
+            except ValueError:
+                return self._fail("client_list", f"목록 {page}쪽 응답이 JSON 아님: {got['text'][:80]!r}")
+            if (data.get("COMMON_HEAD") or {}).get("ERROR"):
+                return self._fail("client_list", f"목록 {page}쪽 오류: {(data.get('COMMON_HEAD') or {}).get('MESSAGE')}")
+            total = int(data.get("TOTL_RSLT_CNT") or 0) if total is None else total
+            lst = data.get("TRCO_LIST") or []
+            for r in lst:
+                rows[str(r.get("TRCO_KEY") or len(rows))] = r
+            if not lst or len(rows) >= total:
+                break
+            self.pause()
+        return {"rows": list(rows.values()), "total": total or 0, "dump": d.data.get("path", ""),
+                "screenshot": d.screenshot}
+
+    def probe_client_list(self) -> StepResult:
+        """거래처조회 화면 조사만 (읽기 전용): 메뉴 → 조회 → 화면 덤프(web_client_list_*.txt + png) + 그동안 받은
+        XHR 응답을 data/probe/client_list_api_<시각>.json 에 저장."""
+        got: list[dict] = []
+
+        def on_resp(r):
+            try:
+                ct = (r.headers or {}).get("content-type", "")
+                if r.request.resource_type in ("xhr", "fetch") or "json" in ct:
+                    got.append({"url": r.url, "status": r.status, "post": r.request.post_data,
+                                "req_headers": r.request.headers, "ct": ct, "body": decode_body(r.body())[:400000]})
+            except Exception as e:  # noqa: BLE001
+                got.append({"url": getattr(r, "url", ""), "error": type(e).__name__})
+
+        self.context.on("response", on_resp)
+        try:
+            res = self.open_client_list()
+            fr = self._client_list_frame()
+            if fr is not None and fr.locator("#searchBtn").count():
+                self.pause()
+                fr.locator("#searchBtn").first.click(timeout=5000)
+                self._settle(ms=3000)
+            d = self.dump("client_list")
+        finally:
+            try:
+                self.context.remove_listener("response", on_resp)
+            except Exception:  # noqa: BLE001
+                pass
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        path = self.out_dir / f"client_list_api_{_ts()}.json"
+        path.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
+        return StepResult(res.ok, f"{res.note} / {d.note} / 응답 {len(got)}개 → {path.name}", d.screenshot,
+                          data={"api": str(path)})
 
     def lookup_numbers(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict | None] | StepResult:
         """번호마다 지금 경리나라 목록 값(없으면 None)."""

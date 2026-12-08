@@ -542,3 +542,141 @@ def test_issued_state_note_unknown_is_dropped():
     assert watcher.ENVELOPE_NOTE_RE.match("택배 주소 3곳 — 택배주소 탭 확인")
     assert not watcher.ENVELOPE_NOTE_RE.match("아무 글")
     assert ST_ISSUED in watcher.ISSUED_STATES
+
+
+# ---------------------------------------------------------------- 택배주소 탭에 없을 때 (재읽기 → 사업자 주소)
+class LiveBook(ev.AddressBook):
+    """진짜 AddressBook (캐시·refresh) 위에 읽을 때마다 바뀌는 값."""
+
+    def __init__(self, seq):
+        self.seq = list(seq)
+        self.reads = 0
+        super().__init__(self._load, ttl=300)
+
+    def _load(self):
+        self.reads += 1
+        return self.seq[min(self.reads, len(self.seq)) - 1]
+
+
+class FakeTab:
+    def __init__(self, values=VALUES, fail=False):
+        self.vals = [list(r) for r in values]
+        self.fail = fail
+        self.appended = []
+
+    def values(self):
+        return [list(r) for r in self.vals]
+
+    def append(self, row):
+        if self.fail:
+            raise RuntimeError("권한 없음")
+        self.vals.append(row)
+        self.appended.append(row)
+
+
+def _with_client(con, address="경기도 시흥시 공단1대로 244 (정왕동)", phone="031-499-1234 / 010-1111-2222"):
+    con.execute("UPDATE issue_file_blocks SET reg_no='123-45-67890'")
+    con.execute("INSERT INTO clients(name, reg_no, n_statements, source, address, phone)"
+                " VALUES('(주)신규상사','123-45-67890',1,'import',?,?)", (address, phone))
+    con.commit()
+    return con
+
+
+def _run_biz(con, monkeypatch, tmp_path, book, tab, ok=True):
+    sent, writes = [], []
+    ev._state.update(checked=True, queue_ok=True)
+    monkeypatch.setattr(ev, "render", lambda c, path, cfg=None, fonts=None: sent.append(("render", c)) or Path(path))
+    monkeypatch.setattr(ev, "pdf_path", lambda cfg, no, name, now=None: tmp_path / f"{no}.pdf")
+    monkeypatch.setattr(ev, "send", lambda pdf, q, cfg=None, queue=None, sender=None:
+                        sent.append(("send", q)) or ev.PrintResult(ok, "" if ok else "용지 없음", "요약"))
+    out = ev.after_print(con, CFG, [_block()], book=book, master=None, now=datetime(2026, 12, 8, 14, 5),
+                         write=lambda con, cfg, marks, wss: writes.extend(marks), tab_writer=tab)
+    return out, sent, writes
+
+
+def test_zero_rows_then_immediate_reread_finds_new_row(monkeypatch, tmp_path):
+    con = _with_client(_db("신규상사 (택배)"))
+    later = VALUES + [["신규상사", "택배", "부산 강서구 1", "051-9", "", "", "", ""]]
+    book = LiveBook([VALUES, later])
+    book.get()                                                   # 캐시에는 아직 그 줄 없음 (5분 안)
+    tab = FakeTab(later)
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, book, tab)
+    assert book.reads == 2 and out[0]["kind"] == "print" and out[0]["mark"] == "[봉투 14:05]"
+    assert sent[0][1].dest == "부산 강서구 1" and tab.appended == [] and notifier.sent == []
+
+
+def test_reread_still_zero_uses_business_address_adds_tab_row_and_sms(monkeypatch, tmp_path):
+    con = _with_client(_db("신규상사 (택배)"))
+    book = LiveBook([VALUES])
+    tab = FakeTab()
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, book, tab)
+    assert book.reads == 2                                       # 처음 + 즉시 다시 읽기
+    assert out[0]["kind"] == "biz" and out[0]["ok"] and out[0]["mark"] == "[봉투 14:05 사업자주소]"
+    c = sent[0][1]
+    assert (c.name, c.dest, c.phone, c.category, c.fare_ours) == (
+        "신규상사", "경기도 시흥시 공단1대로 244 (정왕동)", "031-499-1234", "화물/택배", False)
+    assert writes == [{"block": _block(), "row_id": "r1", "basis": "[봉투 14:05 사업자주소]"}]
+    assert notifier.sent == ["[삼화AI] 신규상사 택배주소 탭에 없어 사업자 주소로 봉투 출력 — 탭 확인"]
+    assert tab.appended == [["신규상사", "택배", "경기도 시흥시 공단1대로 244 (정왕동)", "031-499-1234 / 010-1111-2222",
+                             "", "자동추가 2026-12-08 — 확인 필요", "", ""]]
+    assert out[0]["tab"] == "added" and book.at is None          # 다음 봉투는 새 줄까지 읽음
+    assert con.execute("SELECT envelope_status FROM issue_file_blocks").fetchone() == ("ok",)
+    # 산출근거 표시는 다음 바퀴에도 묶음 표시 앞에 유지
+    b = put_envelope_mark("[거래처 11/26 1/1] 단가표", out[0]["mark"])
+    assert envelope_lead(b) == "[봉투 14:05 사업자주소]" and strip_block_tag(b) == "단가표"
+
+
+def test_no_tab_row_and_no_business_address_keeps_old_behaviour(monkeypatch, tmp_path):
+    con = _db("없는상사 (택배)")
+    con.execute("INSERT INTO clients(name, reg_no, n_statements, source) VALUES('(주)다른상사','999-99-99999',1,'import')")   # 주소 없음
+    con.commit()
+    book, tab = LiveBook([VALUES]), FakeTab()
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, book, tab)
+    assert out[0]["kind"] == "missing" and sent == [] and tab.appended == []
+    assert writes[0]["note"] == "택배 주소 없음 — 택배주소 탭 확인"
+    assert notifier.sent == ["[삼화AI] 택배 주소 없음 — 택배주소 탭 확인: (주)위드테크 110,000"]
+
+
+def test_tab_row_not_added_when_same_client_already_there(monkeypatch, tmp_path):
+    con = _with_client(_db("신규상사 (택배)"))
+    book = LiveBook([VALUES])                                    # 우리 캐시·재읽기 모두 없음
+    tab = FakeTab(VALUES + [["위드 (신규상사)", "택배", "누가 방금 넣음", "", "", "", "", ""]])   # 쓰기 직전 읽기엔 있음(괄호)
+    out, sent, _ = _run_biz(con, monkeypatch, tmp_path, book, tab)
+    assert out[0]["kind"] == "biz" and out[0]["tab"] == "dup" and tab.appended == []
+    assert ev.add_tab_row(FakeTab(VALUES + [["신규상사", "택배", "x", "", "", "", "", ""]]), "신규상사 (택배)", None, None,
+                          "신규상사", "a", "p", datetime(2026, 12, 8)) == "dup"
+
+
+def test_tab_write_failure_still_prints_envelope(monkeypatch, tmp_path):
+    con = _with_client(_db("신규상사 (택배)"))
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, LiveBook([VALUES]), FakeTab(fail=True))
+    assert out[0]["ok"] and out[0]["tab"] == "fail" and [k for k, _ in sent] == ["render", "send"]
+    assert writes[0]["basis"] == "[봉투 14:05 사업자주소]"
+    assert notifier.sent == ["[삼화AI] 신규상사 택배주소 탭에 없어 사업자 주소로 봉투 출력 — 탭 확인"]
+
+
+def test_two_rows_still_stop(monkeypatch, tmp_path):
+    con = _with_client(_db("중복상사 택배"))
+    tab = FakeTab()
+    out, sent, writes = _run_biz(con, monkeypatch, tmp_path, LiveBook([VALUES]), tab)
+    assert out[0]["kind"] == "multi" and sent == [] and tab.appended == []
+    assert writes[0]["note"] == "택배 주소 2곳 — 택배주소 탭 확인"
+
+
+def test_business_address_lookup_rules():
+    con = _db()
+    assert ev.business_address(con, "123-45-67890", "(주)신규상사") is None
+    _with_client(con)
+    assert ev.business_address(con, "123-45-67890", None)[0].startswith("경기도 시흥시")
+    assert ev.business_address(con, "", "(주)신규상사")[0].startswith("경기도 시흥시")   # 번호 없으면 정식명
+    con.execute("INSERT INTO clients(name, reg_no, n_statements, address) VALUES('(주)신규상사 2','123-45-67890',0,'서울')")
+    assert ev.business_address(con, "123-45-67890", None) is None                        # 주소 둘 → 안 정함
+    old = sqlite3.connect(":memory:")
+    old.execute("CREATE TABLE clients(name TEXT, reg_no TEXT)")
+    assert ev.business_address(old, "1", "x") is None                                     # 옛 DB
+
+
+def test_tab_row_follows_header_order():
+    header = ["메모", "거래처", "받는곳", "전화", "배송방법", "택배확실"]
+    assert ev.tab_row(header, "가", "주소", "031", datetime(2026, 1, 2)) == [
+        "자동추가 2026-01-02 — 확인 필요", "가", "주소", "031", "택배", ""]

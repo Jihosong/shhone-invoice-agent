@@ -322,22 +322,89 @@ def cmd_print_pending(days: int = 31) -> int:
     return cmd_print(yellow)
 
 
-# ---------------------------------------------------------------- sync (번호로 지금 값 다시 읽기)
-def cmd_sync(days: int = 62, quiet: bool = False) -> int:
-    """우리가 올린 명세표(issue_file_blocks.statement_no)를 번호로 경리나라 목록에서 찾아 지금 거래일·합계를 기록(gy_*).
-    날짜로 맞추지 않으므로 사람이 거래일을 바꿔도 따라간다. 못 찾은 번호는 '못 찾음'으로 남길 뿐 오류 아님."""
+# ---------------------------------------------------------------- sync (번호로 지금 값 다시 읽기 + 거래처 목록)
+def cmd_sync(days: int = 62, quiet: bool = False, statements: bool = True, clients: bool = True,
+             dry_run: bool = False) -> int:
+    """① 우리가 올린 명세표(issue_file_blocks.statement_no)를 번호로 경리나라 목록에서 찾아 지금 거래일·합계를 기록(gy_*).
+    날짜로 맞추지 않으므로 사람이 거래일을 바꿔도 따라간다. 못 찾은 번호는 '못 찾음'으로 남길 뿐 오류 아님.
+    ② 거래처조회(등록 목록) 전부 → clients 보강 (신규 거래처 추가, 비어 있는 대표자·주소·전화만 채움, 덮어쓰기·삭제 없음).
+    화면 글자 기록 data/probe/web_client_list_*.txt + 목록 원본 data/probe/client_list_<시각>.json.
+    dry_run: ②를 DB 사본에만 해 보고 숫자만 (DB 안 바꿈)."""
     from datetime import timedelta
 
     from gyeongri import record
     from gyeongri.web import GyeongriWeb, StepResult, headless_session
     con = _db()
-    since = (date.today() - timedelta(days=days)).isoformat()
-    blocks = record.numbered_blocks(con, since)
-    if not blocks:
-        print(f"번호로 확인할 명세표 없음 (최근 {days}일)")
+    blocks = []
+    if statements:
+        since = (date.today() - timedelta(days=days)).isoformat()
+        blocks = record.numbered_blocks(con, since)
+        if not blocks:
+            print(f"번호로 확인할 명세표 없음 (최근 {days}일)")
+    if not blocks and not clients:
         return 0
     if headless_session():
-        print("화면 없음 — 번호 확인 건너뜀 (데스크톱 세션에서 실행)")
+        print("화면 없음 — 번호 확인·거래처 목록 건너뜀 (데스크톱 세션에서 실행)")
+        return 1
+    web = GyeongriWeb()
+    rc = 0
+    found = listed = None
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        if blocks:
+            hints = {b["statement_no"]: b["gy_date"] or b["block_date"] for b in blocks}
+            found = web.lookup_numbers([b["statement_no"] for b in blocks], hints)
+        if clients:
+            listed = web.read_client_list()
+    finally:
+        web.detach()
+    if isinstance(found, StepResult):
+        print(f"실패 [{found.data.get('step', '')}] {found.note} {found.screenshot}")
+        rc = 1
+    elif found is not None:
+        notes = record.apply_lookup(con, blocks, found)
+        n_ok = sum(1 for v in found.values() if v)
+        print(f"명세표번호로 확인: {n_ok}/{len(found)}장 찾음" + (f", 못 찾음 {len(found) - n_ok}" if n_ok < len(found) else ""))
+        for line in notes:
+            print("  " + line)
+    if isinstance(listed, StepResult):
+        print(f"거래처 목록 실패 [{listed.data.get('step', '')}] {listed.note} {listed.screenshot}")
+        rc = 1
+    elif listed is not None:
+        rc = max(rc, _apply_client_list(con, listed, dry_run))
+    return rc
+
+
+def _apply_client_list(con: sqlite3.Connection, listed: dict, dry_run: bool = False) -> int:
+    from gyeongri import clients_sync
+    raw = _save_json("client_list", listed["rows"])
+    print(f"거래처조회 {len(listed['rows'])}/{listed['total']}줄 읽음 — 화면 기록 {Path(listed['dump']).name if listed['dump'] else '-'},"
+          f" 원본 {raw.name}")
+    if listed["total"] and len(listed["rows"]) < listed["total"]:
+        print(f"  주의: 화면 총 {listed['total']}건 중 {len(listed['rows'])}줄만 받음 — 받은 것만 보강")
+    target = con
+    if dry_run:
+        target = sqlite3.connect(":memory:")
+        con.backup(target)
+    try:
+        st = clients_sync.merge(target, listed["rows"])
+    except Exception as e:  # noqa: BLE001
+        print(f"거래처 목록 보강 실패: {type(e).__name__}: {e}")
+        return 1
+    print(("(dry-run, DB 안 바꿈) " if dry_run else "") + clients_sync.summary_line(st, clients_sync.coverage(target)))
+    return 0
+
+
+def cmd_probe_clients() -> int:
+    """거래처조회 화면 조사만 (읽기 전용) — data/probe/web_client_list_* + client_list_api_*.json."""
+    from gyeongri.web import GyeongriWeb, headless_session
+    if headless_session():
+        print(_no_screen("gyeongri sync --probe-clients"))
         return 1
     web = GyeongriWeb()
     try:
@@ -347,19 +414,11 @@ def cmd_sync(days: int = 62, quiet: bool = False) -> int:
         if not res.ok:
             print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
             return 1
-        hints = {b["statement_no"]: b["gy_date"] or b["block_date"] for b in blocks}
-        found = web.lookup_numbers([b["statement_no"] for b in blocks], hints)
+        res = web.probe_client_list()
     finally:
         web.detach()
-    if isinstance(found, StepResult):
-        print(f"실패 [{found.data.get('step', '')}] {found.note} {found.screenshot}")
-        return 1
-    notes = record.apply_lookup(con, blocks, found)
-    n_ok = sum(1 for v in found.values() if v)
-    print(f"명세표번호로 확인: {n_ok}/{len(found)}장 찾음" + (f", 못 찾음 {len(found) - n_ok}" if n_ok < len(found) else ""))
-    for line in notes:
-        print("  " + line)
-    return 0
+    print(("성공 " if res.ok else "실패 ") + res.note + f" {res.screenshot}")
+    return 0 if res.ok else 1
 
 
 # ---------------------------------------------------------------- status

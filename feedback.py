@@ -284,7 +284,9 @@ LINES_EXTRA = {"reg_no": "TEXT", "spec_norm": "TEXT", "category": "TEXT", "row_i
                "unmatched": "TEXT", "aggregate": "INTEGER", "unreg": "TEXT"}
 # source: 'import' = 명세표 목록, 'manual' = agent.py clients add, 'list' = 거래처 목록에만 있음(명세표 없음)
 # ceo_name: 대표자명 (거래처 목록 import) — 시트 '거래처(대표명)'으로 동명 구분
-CLIENTS_EXTRA = {"source": "TEXT", "ceo_name": "TEXT"}
+# address·phone: 사업장 주소·대표 전화 (gyeongri sync 가 경리나라 거래처조회에서 빈 칸만 채움) — 택배주소 탭에 없는
+#   '(택배)' 건 봉투를 사업자 주소로 뽑을 때 씀 (envelope.business_address)
+CLIENTS_EXTRA = {"source": "TEXT", "ceo_name": "TEXT", "address": "TEXT", "phone": "TEXT"}
 # issued_by: 'AI' = 공통메모가 '(AI)'로 끝남(발행기 파일로 올린 명세표) — 중복·단가 대조용. 열이 없으면 NULL
 # date = 명세표 일자(경리나라 거래일 — issue.statement_date: issue 이후 = 발행일). 아래는 우리 기록(issue_file_blocks)과
 # 짝지어 붙임(link_issued): intake_date = 입고일(블록 A열), statement_no = 경리나라 명세표번호, block_id = 시트 묶음(→ row_ids)
@@ -319,18 +321,24 @@ def require_columns(con):
 
 def replace_clients(con, imported):
     """import 거래처로 clients 교체. 수동 등록(source='manual')·거래처 목록 전용(source='list')은 남기되,
-    같은 사업자번호가 import에 들어오면 import 정보로 덮어씀. 대표자명(ceo_name)은 사업자번호 기준으로 유지.
+    같은 사업자번호가 import에 들어오면 import 정보로 덮어씀. 대표자명(ceo_name)·주소·전화는 사업자번호 기준으로 유지.
     imported = [(이름, 번호, 명세표수, 첫거래, 최근거래)] → (덮어쓴 수동 수, 남은 수동 수)"""
     require_columns(con)
     ceo = {reg: c for reg, c in con.execute("SELECT reg_no, ceo_name FROM clients WHERE ceo_name IS NOT NULL")}
+    contact: dict[str, list] = {}
+    for reg, addr, tel in con.execute("SELECT reg_no, address, phone FROM clients"
+                                      " WHERE COALESCE(address, '') != '' OR COALESCE(phone, '') != ''"):
+        cur = contact.setdefault(reg, [None, None])
+        cur[0], cur[1] = cur[0] or addr or None, cur[1] or tel or None
     keep = ",".join("?" * len(KEEP_SOURCES))
     con.execute(f"DELETE FROM clients WHERE COALESCE(source, '') NOT IN ({keep})", KEEP_SOURCES)
     regs = {r[1] for r in imported}
     replaced = [reg for (reg,) in con.execute("SELECT reg_no FROM clients WHERE source='manual'") if reg in regs]
     con.executemany(f"DELETE FROM clients WHERE source IN ({keep}) AND reg_no=?",
                     [(*KEEP_SOURCES, r) for r in regs])
-    con.executemany("INSERT INTO clients(name, reg_no, n_statements, first_date, last_date, source, ceo_name)"
-                    " VALUES(?,?,?,?,?,'import',?)", [(*r[:5], ceo.get(r[1])) for r in imported])
+    con.executemany("INSERT INTO clients(name, reg_no, n_statements, first_date, last_date, source, ceo_name,"
+                    " address, phone) VALUES(?,?,?,?,?,'import',?,?,?)",
+                    [(*r[:5], ceo.get(r[1]), *contact.get(r[1], (None, None))) for r in imported])
     kept = con.execute("SELECT COUNT(*) FROM clients WHERE source='manual'").fetchone()[0]
     return len(replaced), kept
 

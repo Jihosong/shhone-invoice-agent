@@ -30,7 +30,8 @@
     python agent.py gyeongri status  # 크롬·로그인·오늘 업로드 건수
     python agent.py gyeongri login-test [--restart]  # 로그인 시험: 정책 → 로그인 → 로그아웃 → 다시 로그인
     scripts/desktop_run.bat <위 인자…>  # SSH(화면 없음)에서 화면 필요 명령을 데스크톱 세션에서 실행·출력·종료 코드
-    python agent.py gyeongri sync [--days 62]  # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동)
+    python agent.py gyeongri sync [--days 62] [--clients-only|--no-clients] [--dry-run]
+        # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동) + 거래처조회 → clients 보강
     python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
     python agent.py gyeongri print-test     # 여백 눈금 시험지 1장 + 거래처명 스탬프 (print_margin_mm·stamp 로 조정)
     python agent.py gyeongri stamp-sample [pdf] [--name 이름]  # 인쇄 없이 스탬프 사본 + data/probe/stamp_sample.png
@@ -591,7 +592,10 @@ def cmd_gyeongri_sync(args: argparse.Namespace) -> None:
 
     from gyeongri import cli
 
-    sys.exit(cli.cmd_sync(args.days))
+    if getattr(args, "probe_clients", False):
+        sys.exit(cli.cmd_probe_clients())
+    sys.exit(cli.cmd_sync(args.days, statements=not args.clients_only, clients=not args.no_clients,
+                          dry_run=args.dry_run))
 
 
 def cmd_gyeongri_print(args: argparse.Namespace) -> None:
@@ -788,8 +792,13 @@ def main() -> None:
     p_gst.add_argument("pdf", nargs="?", help="받은 명세표 PDF (기본: data/printed 에서 가장 최근)")
     p_gst.add_argument("--name", help="스탬프 거래처명 (기본: DB 묶음 거래처 → 파일명)")
     p_gst.set_defaults(func=cmd_gyeongri_stamp_sample)
-    p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")
+    p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용) + "
+                                         "거래처조회 목록으로 clients 보강 (신규·빈 칸만, 덮어쓰기·삭제 없음)")
+    p_gys.add_argument("--clients-only", action="store_true", help="거래처 목록 보강만")
+    p_gys.add_argument("--no-clients", action="store_true", help="명세표번호 확인만 (거래처 목록 안 읽음)")
+    p_gys.add_argument("--dry-run", action="store_true", help="거래처 보강을 DB 사본에만 해 보고 숫자만")
     p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
+    p_gys.add_argument("--probe-clients", action="store_true", help="거래처조회 화면 조사만 (덤프·응답 저장, 읽기 전용)")
     p_gys.set_defaults(func=cmd_gyeongri_sync)
     p_env = sub.add_parser("envelope", help="택배 봉투 (봉투 프린터 큐)").add_subparsers(dest="envelope_cmd", required=True)
     p_envt = p_env.add_parser("test", help="A4 좌표 시험지: 10mm 눈금·20mm 좌표·지금 origin 봉투 자리·견본 내용")
