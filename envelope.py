@@ -1,6 +1,10 @@
 """택배 봉투 자동 출력 — 명세표 인쇄 성공(명세표인쇄완료(AI)) 직후 택배로 나가는 건이면 봉투 프린터에서 봉투 1장.
 
-봉투: 220x105mm 가로 PDF (맑은 고딕). 왼쪽 위는 봉투에 이미 인쇄돼 있으니 비움.
+봉투: A4 세로(210x297, 급지 방향) PDF 한 장 위에 봉투 자리(105 폭 x 220 길이)를 envelope.origin_mm {x, y}(종이 왼쪽 위
+  기준 mm, 기본 x 52.5 = 가로 가운데)에 두고, 220x105 가로 봉투 내용을 그 사각형 안에 90도 돌려 그린다(봉투 긴 변 방향으로
+  읽힘). 프린터가 봉투를 용지함 가운데로 물리는 자리를 종이 좌표로 그대로 맞추기 위함 — 사용자 지정 용지로는 종이 밖으로
+  못 옮김. 아래 여백·회전은 봉투 사각형 안 기준. 설정(sheets.yaml envelope:)은 봉투마다 다시 읽음(재시작 없이 다음 봉투부터).
+  봉투 내용 (맑은 고딕, 봉투를 가로로 놓고 본 기준). 왼쪽 위는 봉투에 이미 인쇄돼 있으니 비움.
   오른쪽 위   "거래명세표 재중"(12pt 굵게) + 같은 줄 오른쪽 구분 글자(14pt 굵게: 용달 / 화물/택배 / 그 외 배송방법 값)
               운임 '우리부담'이면 아래 9pt "운임 삼화호닝 부담"
   오른쪽 아래 상호(18pt 굵게) / 전화(첫 번호만, 11pt) / 받는곳(11pt — 배송방법 화물인데 '경동'이 없으면 '경동 ' 앞에)
@@ -37,9 +41,11 @@ FONT_BOLD = Path(r"C:\Windows\Fonts\malgunbd.ttf")
 DEFAULT_QUEUE = "SHHONE-봉투"
 DEFAULTS = {
     "enabled": True,
-    "size_mm": [220, 105],                 # 가로 x 세로
+    "size_mm": [220, 105],                 # 봉투 가로 x 세로 (가로로 놓고 본 기준)
+    "paper_mm": [210, 297],                # 인쇄 지면 = A4 세로 (폭 x 길이, 급지 방향)
+    "origin_mm": {"x": 52.5, "y": 0},      # 지면 위 봉투 자리 왼쪽 위 (봉투 폭 105 x 길이 220이 세로로 놓임)
     "margin_mm": {"right": 7, "top": 8, "bottom": 10},
-    "rotate": 0,                           # 0 / 180 (봉투가 거꾸로 나오면 180)
+    "rotate": 0,                           # 0 / 180 (봉투 자리 안에서 — 봉투가 거꾸로 나오면 180)
     "max_width_mm": 120,                   # 오른쪽 아래 받는 곳 글자 최대 폭
     "address_sheet": "imgagong",           # 주소록이 있는 시트 (sheets.yaml sheets: 키)
     "address_tab": "택배주소",
@@ -71,8 +77,38 @@ def cfg_of(cfg_all: dict | None) -> dict:
     c.update(sec or {})
     if not sec:
         c["enabled"] = False
-    c["margin_mm"] = {**DEFAULTS["margin_mm"], **(((cfg_all or {}).get("envelope") or {}).get("margin_mm") or {})}
+    for k in ("margin_mm", "origin_mm"):
+        c[k] = {**DEFAULTS[k], **((sec or {}).get(k) or {})}
     return c
+
+
+LIVE_YAML: Path | None = ROOT / "config" / "sheets.yaml"   # 봉투마다 envelope: 절을 다시 읽는 파일 (None = 안 읽음)
+_live: dict = {"mtime": None, "sec": None, "sig": None}
+
+
+def live_cfg(cfg_all: dict | None) -> dict:
+    """봉투 1장마다: sheets.yaml envelope: 절을 다시 읽어(바뀐 때만 — mtime) 시작 때 설정 위에 얹음 → cfg_of.
+    읽기·해석 실패면 지난 값(없으면 시작 때 값) — 봉투 흐름은 안 막음."""
+    if LIVE_YAML is None:
+        return cfg_of(cfg_all)
+    try:
+        mt = LIVE_YAML.stat().st_mtime_ns
+        if mt != _live["mtime"]:
+            import yaml
+            with open(LIVE_YAML, encoding="utf-8") as f:
+                sec = (yaml.safe_load(f) or {}).get("envelope")
+            _live.update(mtime=mt, sec=sec)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("봉투 설정 다시 읽기 실패 — 지난 값 사용: {}: {}", type(e).__name__, e)
+    if _live["mtime"] is None:
+        return cfg_of(cfg_all)
+    ec = cfg_of({**(cfg_all or {}), "envelope": _live["sec"]})
+    sig = (tuple(ec["size_mm"]), tuple(ec["paper_mm"]), tuple(sorted(ec["origin_mm"].items())),
+           tuple(sorted(ec["margin_mm"].items())), ec.get("rotate"))
+    if _live["sig"] is not None and sig != _live["sig"]:
+        logger.info("봉투 설정 바뀜 → origin {} 여백 {} 회전 {} (이 봉투부터)", ec["origin_mm"], ec["margin_mm"], ec["rotate"])
+    _live["sig"] = sig
+    return ec
 
 
 def printer_names(cfg_all: dict | None) -> tuple[str, str]:
@@ -472,27 +508,63 @@ def layout(c: Content, cfg: dict | None = None, fonts: Fonts | None = None) -> l
     return items
 
 
+@dataclass
+class Placement:
+    """봉투 좌표(가로로 놓은 봉투: u 긴 변 0..W, v 짧은 변 0..H, pt, 위에서 아래) → 지면 좌표(A4 세로, pt).
+    봉투 자리 = 지면 (ox, oy)에서 폭 H x 길이 W 사각형. rotate 0: 봉투 위쪽이 지면 왼쪽, 글이 아래에서 위로 읽힘
+    (윈도우 '가로'와 같은 방향). rotate 180: 사각형 안에서 반 바퀴 (봉투 위쪽이 지면 오른쪽, 글이 위에서 아래로)."""
+    ox: float
+    oy: float
+    W: float
+    H: float
+    rotate: int = 0
+
+    @classmethod
+    def of(cls, cfg: dict) -> "Placement":
+        w_mm, h_mm = cfg["size_mm"]
+        o = {**DEFAULTS["origin_mm"], **(cfg.get("origin_mm") or {})}
+        return cls(float(o["x"]) * MM, float(o["y"]) * MM, float(w_mm) * MM, float(h_mm) * MM,
+                   int(cfg.get("rotate") or 0) % 360)
+
+    def pt(self, u: float, v: float) -> tuple[float, float]:
+        if self.rotate == 180:
+            return self.ox + (self.H - v), self.oy + u
+        return self.ox + v, self.oy + (self.W - u)
+
+    @property
+    def text_angle(self) -> int:
+        return 270 if self.rotate == 180 else 90
+
+    @property
+    def rect(self) -> tuple[float, float, float, float]:
+        """지면 위 봉투 자리 (x0, y0, x1, y1) pt."""
+        return self.ox, self.oy, self.ox + self.H, self.oy + self.W
+
+
 def _new_page(cfg: dict):
     import pymupdf
-    w_mm, h_mm = cfg["size_mm"]
+    pw, ph = cfg.get("paper_mm") or DEFAULTS["paper_mm"]
     doc = pymupdf.open()
-    page = doc.new_page(width=float(w_mm) * MM, height=float(h_mm) * MM)
+    page = doc.new_page(width=float(pw) * MM, height=float(ph) * MM)
     return doc, page
 
 
-def _draw(page, items: list[Item], fonts: Fonts) -> None:
-    import pymupdf
+def _fonts_in(page, fonts: Fonts) -> None:
     page.insert_font(fontname="envr", fontfile=str(fonts.paths[False]))
     page.insert_font(fontname="envb", fontfile=str(fonts.paths[True]))
+
+
+def _draw(page, items: list[Item], fonts: Fonts, place: Placement | None = None, color=(0, 0, 0)) -> None:
+    """place 가 있으면 봉투 좌표 글을 봉투 자리 안에 돌려 그림, 없으면 지면 좌표 그대로(똑바로)."""
+    import pymupdf
+    _fonts_in(page, fonts)
     for it in items:
-        page.insert_text(pymupdf.Point(it.x, it.y), it.text, fontname="envb" if it.bold else "envr",
-                         fontsize=it.size, color=(0, 0, 0))
+        x, y = place.pt(it.x, it.y) if place else (it.x, it.y)
+        page.insert_text(pymupdf.Point(x, y), it.text, fontname="envb" if it.bold else "envr",
+                         fontsize=it.size, color=color, rotate=place.text_angle if place else 0)
 
 
 def _save(doc, page, path, cfg: dict) -> Path:
-    rot = int(cfg.get("rotate") or 0) % 360
-    if rot:
-        page.set_rotation(rot)
     try:
         doc.subset_fonts()
     except Exception:  # noqa: BLE001
@@ -509,7 +581,7 @@ def render(c: Content, path, cfg: dict | None = None, fonts: Fonts | None = None
     cfg = {**DEFAULTS, **(cfg or {})}
     fonts = fonts or Fonts()
     doc, page = _new_page(cfg)
-    _draw(page, layout(c, cfg, fonts), fonts)
+    _draw(page, layout(c, cfg, fonts), fonts, Placement.of(cfg))
     return _save(doc, page, path, cfg)
 
 
@@ -519,37 +591,45 @@ def sample_content() -> Content:
 
 
 def render_test(path, cfg: dict | None = None, fonts: Fonts | None = None) -> Path:
-    """시험지: 10mm 눈금 + 모서리 글자(좌상/우상/좌하/우하) + 급지 방향 화살표 + 견본 내용(실제 배치 그대로)."""
+    """시험지 (A4 세로 전체): 10mm 눈금(20mm 진하게) + 20mm 교차점마다 'x,y' 좌표 + 네 변 가장자리 좌표 숫자 +
+    지금 origin 의 봉투 자리 테두리(점선) + 견본 내용(실제 배치 그대로). 봉투에 찍으면 봉투 모서리에 걸린 좌표가
+    곧 그 모서리의 지면 위 위치 → 왼쪽 위 모서리 좌표 = origin_mm."""
     cfg = {**DEFAULTS, **(cfg or {})}
     fonts = fonts or Fonts()
     doc, page = _new_page(cfg)
     W, H = page.rect.width, page.rect.height
-    gray = (0.6, 0.6, 0.6)
-    w_mm, h_mm = int(cfg["size_mm"][0]), int(cfg["size_mm"][1])
-    for mm in range(0, w_mm + 1, 10):
-        page.draw_line((mm * MM, 0), (mm * MM, H), color=gray, width=0.3)
-    for mm in range(0, h_mm + 1, 10):
-        page.draw_line((0, mm * MM), (W, mm * MM), color=gray, width=0.3)
-    page.draw_rect(page.rect, color=(0, 0, 0), width=0.8)
-    items = []
-    for mm in range(10, w_mm, 10):
-        items.append(Item(str(mm), mm * MM + 1, H / 2 - 2, 6))
-    for mm in range(10, h_mm, 10):
-        items.append(Item(str(mm), 2, mm * MM - 1, 6))
-    cs = 10
-    items += [Item("좌상", 3 * MM, 3 * MM + fonts.asc(True) * cs, cs, True),
-              Item("우상", W - 3 * MM - fonts.width("우상", cs, True), 3 * MM + fonts.asc(True) * cs, cs, True),
-              Item("좌하", 3 * MM, H - 3 * MM, cs, True),
-              Item("우하", W - 3 * MM - fonts.width("우하", cs, True), H - 3 * MM, cs, True)]
-    # 급지 방향: 드라이버 '가로' = 내용을 90° 돌려 짧은 변(105mm)부터 넣음 — 보통 오른쪽 가장자리가 먼저 들어감
-    ay = H * 0.42
-    page.draw_line((W * 0.30, ay), (W * 0.58, ay), color=(0, 0, 0), width=1.2)
-    page.draw_polyline([(W * 0.56, ay - 5), (W * 0.58, ay), (W * 0.56, ay + 5)], color=(0, 0, 0), width=1.2)
-    note = "급지 방향(예상): 이 화살표 쪽 가장자리가 먼저 들어감 · 거꾸로면 envelope.rotate 180"
-    items.append(Item(note, W * 0.30, ay - 4, 7))
-    items.append(Item(f"봉투 {w_mm}x{h_mm}mm 시험 {datetime.now():%Y-%m-%d %H:%M}", W * 0.30, ay + 11, 7))
-    items += layout(sample_content(), cfg, fonts)
-    _draw(page, items, fonts)
+    pw, ph = (int(round(float(v))) for v in (cfg.get("paper_mm") or DEFAULTS["paper_mm"]))
+    light, dark = (0.72, 0.72, 0.72), (0.35, 0.35, 0.35)
+    for mm in range(0, pw + 1, 10):
+        page.draw_line((mm * MM, 0), (mm * MM, H), color=dark if mm % 20 == 0 else light, width=0.4 if mm % 20 == 0 else 0.25)
+    for mm in range(0, ph + 1, 10):
+        page.draw_line((0, mm * MM), (W, mm * MM), color=dark if mm % 20 == 0 else light, width=0.4 if mm % 20 == 0 else 0.25)
+    grid: list[Item] = []
+    for x in range(0, pw + 1, 20):           # 교차점 좌표 — 봉투 어느 모서리에도 근처에 하나는 걸림
+        for y in range(0, ph + 1, 20):
+            grid.append(Item(f"{x},{y}", x * MM + 0.6 * MM, y * MM + 0.6 * MM + fonts.asc() * 5, 5))
+    edge: list[Item] = []
+    es = 7
+    for x in range(10, pw, 10):              # 위·아래 변: x
+        t = str(x)
+        tx = x * MM - fonts.width(t, es) / 2
+        edge += [Item(t, tx, 4 * MM + fonts.asc() * es, es), Item(t, tx, H - 4 * MM, es)]
+    for y in range(10, ph, 10):              # 왼쪽·오른쪽 변: y
+        t = str(y)
+        ty = y * MM + fonts.asc() * es / 2 - 1
+        edge += [Item(t, 4 * MM, ty, es), Item(t, W - 4 * MM - fonts.width(t, es), ty, es)]
+    _draw(page, grid, fonts, color=(0.45, 0.45, 0.45))
+    _draw(page, edge, fonts)
+    place = Placement.of(cfg)
+    x0, y0, x1, y1 = place.rect
+    page.draw_rect((x0, y0, x1, y1), color=(0, 0, 0), width=1.0, dashes="[4 2] 0")
+    o = {**DEFAULTS["origin_mm"], **(cfg.get("origin_mm") or {})}
+    ew, eh = (float(v) for v in cfg["size_mm"])
+    info = [Item(f"점선 = 지금 봉투 자리 origin_mm x {float(o['x']):g}, y {float(o['y']):g} (봉투 {ew:g}x{eh:g}, 회전 "
+                 f"{int(cfg.get('rotate') or 0)}) · 시험 {datetime.now():%Y-%m-%d %H:%M}", 8 * MM, eh * MM * 0.42, 8),
+            Item("봉투를 숫자가 바로 읽히게 돌려 놓고, 왼쪽 위 모서리에 걸린 좌표 = origin_mm x,y (10mm 눈금으로 끝수까지)",
+                 8 * MM, eh * MM * 0.42 + 4.5 * MM, 8)]
+    _draw(page, info + layout(sample_content(), cfg, fonts), fonts, place)
     return _save(doc, page, path, cfg)
 
 
@@ -702,7 +782,7 @@ def after_print(con, cfg_all: dict, blocks: list[dict], wss: dict | None = None,
 
 def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write) -> list[dict]:
     import notifier
-    ec = cfg_of(cfg_all)
+    ec = live_cfg(cfg_all) if blocks else cfg_of(cfg_all)
     if not ec.get("enabled", True) or not blocks:
         return []
     if not queue_ready(cfg_all):
@@ -822,8 +902,15 @@ def count_today(con, day) -> int:
 
 
 # ====================================================================== CLI
-def cmd_test(cfg_all: dict, size: str | None = None, pdf_only: bool = False) -> int:
-    ec = cfg_of(cfg_all)
+def cmd_test(cfg_all: dict, size: str | None = None, pdf_only: bool = False, origin: str | None = None) -> int:
+    ec = live_cfg(cfg_all)
+    if origin:
+        try:
+            ox, oy = (float(v) for v in origin.replace("x", ",").split(","))
+            ec["origin_mm"] = {"x": ox, "y": oy}
+        except ValueError:
+            print(f"--origin 형식: 52.5,0 (받은 값 {origin!r})")
+            return 2
     if size:
         try:
             w, h = (float(v) for v in size.lower().split("x"))
@@ -833,7 +920,8 @@ def cmd_test(cfg_all: dict, size: str | None = None, pdf_only: bool = False) -> 
             return 2
     path = ROOT / "data" / "probe" / f"envelope_test_{datetime.now():%Y%m%d_%H%M%S}.pdf"
     render_test(path, ec)
-    print(f"봉투 시험지 {path} ({ec['size_mm'][0]:g}x{ec['size_mm'][1]:g}mm, 여백 {ec['margin_mm']}, 회전 {ec['rotate']})")
+    print(f"봉투 시험지 {path} (A4 {ec['paper_mm'][0]:g}x{ec['paper_mm'][1]:g} 위 봉투 {ec['size_mm'][0]:g}x"
+          f"{ec['size_mm'][1]:g}mm, origin {ec['origin_mm']}, 여백 {ec['margin_mm']}, 회전 {ec['rotate']})")
     try:
         from gyeongri.stamp import render_png
         png = render_png(path, path.with_suffix(".png"))
@@ -862,7 +950,7 @@ def _print_cli(cfg_all: dict, pdf: Path, ec: dict) -> int:
 
 def cmd_print(cfg_all: dict, con, client: str, pdf_only: bool = False) -> int:
     """수동: 택배주소 탭에서 거래처를 찾아 봉투 1장 (트리거 확인 없이)."""
-    ec = cfg_of(cfg_all)
+    ec = live_cfg(cfg_all)
     rows, state = AddressBook(sheet_loader(cfg_all), ttl=0).get()
     if rows is None:
         print(f"택배주소 탭 읽기 {state} — 봉투 안 뽑음")

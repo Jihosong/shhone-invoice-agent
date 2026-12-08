@@ -495,19 +495,26 @@ python agent.py gyeongri status                          # 크롬 살아 있음�
   인쇄 실패(명세표와 같은 대기열 확인 60초) → `[봉투 인쇄 실패]` — 셋 다 즉시 문자. 상태 안내는 `명세표인쇄완료(AI) [..]`처럼
   **끝**에 붙는다(앞에 붙이면 watcher가 모르는 상태로 보고 조건부 서식도 깨짐). 발행완료/인쇄완료인 동안 watcher가 지우지 않고,
   사람이 지우면 그대로 없어진다. 어떤 실패도 명세표 흐름(상태·초록·문자)을 막지 않는다. 일일 요약 `봉투 N장`.
-- **봉투 배치** (220x105 가로, 맑은 고딕, 왼쪽 위는 인쇄돼 있어 비움): 오른쪽 위 `거래명세표 재중` 12pt 굵게 + 구분 14pt 굵게
+- **인쇄 지면**: A4 세로(210x297, 급지 방향) 한 장. 그 위 `envelope.origin_mm` {x 52.5, y 0}(종이 왼쪽 위 기준, 기본 = 가로
+  가운데)에 봉투 자리(폭 105 x 길이 220)를 두고 봉투 내용을 90도 돌려 그린다(봉투 긴 변 방향으로 읽힘). 105x220 사용자 지정
+  용지는 프린터가 봉투를 용지함 가운데로 물리는 자리와 어긋나(왼쪽 40mm 잘림) 설정으로 못 옮겨서 지면 좌표로 맞춘다.
+  `envelope:` 절은 봉투마다 다시 읽음(sheets.yaml 저장 → 재시작 없이 다음 봉투부터).
+- **origin 맞추기**: `envelope test` 를 봉투에 찍는다 — A4 전체 10mm 눈금, 20mm 교차점마다 `x,y`, 네 변에 좌표 숫자,
+  지금 origin 의 봉투 자리 점선, 견본. 봉투를 숫자가 바로 읽히게 놓고 왼쪽 위 모서리에 걸린 좌표(10mm 눈금으로 끝수까지)를
+  `origin_mm` 에 넣고 다시 찍어 점선이 봉투 가장자리와 겹치면 끝. `--origin 50,3` 으로 저장 없이 한 번 시험.
+- **봉투 배치** (봉투 자리 안, 봉투를 가로로 놓고 본 기준, 맑은 고딕, 왼쪽 위는 인쇄돼 있어 비움): 오른쪽 위 `거래명세표 재중` 12pt 굵게 + 구분 14pt 굵게
   (용달 → `용달`, 택배·화물 → `화물/택배`, 그 외 배송방법 값), 운임 `우리부담`이면 아래 9pt `운임 삼화호닝 부담`.
   오른쪽 아래 상호 18pt 굵게 / 전화 칸 첫 번호 11pt / 받는곳 11pt(배송방법 화물인데 `경동`이 없으면 `경동 ` 앞에).
-  길면 줄바꿈(상호·받는곳 2줄), 더 길면 0.5pt씩 축소(최소 9pt). `envelope.margin_mm` {right 7, top 8, bottom 10}, `envelope.rotate` 0/180.
+  길면 줄바꿈(상호·받는곳 2줄), 더 길면 0.5pt씩 축소(최소 9pt). `envelope.margin_mm` {right 7, top 8, bottom 10}, `envelope.rotate` 0/180(봉투 자리 안에서 반 바퀴).
   PDF는 `data/envelopes/YYYYMM/<명세표번호>_<상호>.pdf`.
 - **큐 설정**: `python scripts/setup_envelope_queue.py [--name 큐] [--dry-run]` — 기본 프린터가 아닌 M2030 큐를 `SHHONE-봉투`로,
-  폼 `SHHONE 봉투 220x105`(급지 방향 105x220 — M2030 사용자 지정 폭은 최대 216mm라 짧은 변부터), 기본 방향 가로,
+  기본 용지 A4 세로(예전 폼 `SHHONE 봉투 220x105`는 남아 있어도 안 씀, SumatraPDF `-print-settings noscale`),
   윈도우 '기본 프린터 자동 관리' 끔. 기본 프린터는 안 바꿈. 삼성 SPL 클래스 드라이버는 용지 종류 번호를 다 주지 않아
   '봉투' 용지 종류는 인쇄 기본 설정에서 직접(`rundll32 printui.dll,PrintUIEntry /e /n "SHHONE-봉투"`).
   에이전트 시작 때 두 큐를 로그에 찍고, 봉투 큐가 없으면 WARNING 1줄 + 봉투 기능만 끔.
 
 ```bash
-python agent.py envelope test [--size 220x105] [--pdf-only]   # 시험지: 10mm 눈금·모서리 글자·급지 화살표·견본 내용
+python agent.py envelope test [--origin 52.5,0] [--pdf-only]  # A4 좌표 시험지: 눈금·좌표·봉투 자리 점선·견본
 python agent.py envelope print <거래처> [--pdf-only]           # 탭에서 찾아 봉투 1장 (수동, 트리거 확인 없음)
 scripts\desktop_run.bat envelope test                          # SSH(화면 없음)에서
 ```

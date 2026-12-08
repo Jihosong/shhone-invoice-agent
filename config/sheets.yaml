@@ -332,12 +332,16 @@ gyeongri:
 # 택배 봉투 자동 출력 (envelope.py) — 명세표 인쇄 성공(명세표인쇄완료(AI)) 직후, 택배 건이면 봉투 프린터(gyeongri.print.
 #   envelope_printer)에서 받는 곳이 찍힌 봉투 1장. 트리거: 현황표 거래처 칸 '(택배)'/'택배' 표기 또는 택배주소 탭 택배확실='확실'.
 #   주소록 = 임가공 시트 '택배주소' 탭 (1행 머리글: 거래처|배송방법|받는곳|전화|운임|메모|택배확실|봉투상호 — 머리글 글자로 찾음).
-#   맞추기: agent.py envelope test (10mm 눈금 시험지) → margin_mm·rotate 조정. 이 절을 지우거나 enabled: false 면 꺼짐.
+#   인쇄 지면은 A4 세로 한 장 — 그 위 origin_mm 자리에 봉투(폭 105 x 길이 220)를 두고 내용을 90도 돌려 그림.
+#   맞추기: agent.py envelope test (A4 좌표 시험지를 봉투에 찍음) → 봉투 왼쪽 위 모서리 좌표를 origin_mm 에 →
+#   margin_mm·rotate 는 봉투 안 미세 조정. 이 절은 봉투마다 다시 읽음 (재시작 없이 다음 봉투부터). 이 절을 지우거나 enabled: false 면 꺼짐.
 envelope:
   enabled: true
-  size_mm: [220, 105]                # 가로 x 세로
+  size_mm: [220, 105]                # 봉투 가로 x 세로
+  paper_mm: [210, 297]               # 인쇄 지면 A4 세로 (봉투 큐 기본 용지와 같게)
+  origin_mm: {x: 52.5, y: 0}         # 지면 위 봉투 자리 왼쪽 위 (52.5 = 가로 가운데)
   margin_mm: {right: 7, top: 8, bottom: 10}
-  rotate: 0                          # 0 / 180 (봉투에 거꾸로 찍히면 180)
+  rotate: 0                          # 0 / 180 (봉투 자리 안에서 — 봉투에 거꾸로 찍히면 180)
   max_width_mm: 120                  # 오른쪽 아래 받는 곳 글자 최대 폭 (넘으면 줄바꿈 → 글자 축소, 최소 9pt)
   address_sheet: imgagong
   address_tab: 택배주소

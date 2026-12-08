@@ -37,8 +37,10 @@ VALUES = [
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
     from tests.test_issuer_web_mode import FakeUploader
+    monkeypatch.setattr(ev, "LIVE_YAML", None)             # 진짜 sheets.yaml 다시 읽기 끔 (live_cfg 시험만 켬)
+    monkeypatch.setattr(ev, "_live", {"mtime": None, "sec": None, "sig": None})
     notifier.reset()
     notifier.sent.clear()
     FakeUploader.calls = []
@@ -175,25 +177,93 @@ def test_long_address_wraps_then_shrinks_min_9pt():
     assert all(i.size >= ev.MIN_PT and i.x + fonts.width(i.text, i.size, i.bold) <= right + 0.5 for i in items)
 
 
+def _lines(page):
+    out = {}
+    for blk in page.get_text("dict")["blocks"]:
+        for ln in blk.get("lines", []):
+            t = "".join(sp["text"] for sp in ln["spans"])
+            out.setdefault(t, (ln["dir"], ln["bbox"]))
+    return out
+
+
+@pytest.mark.parametrize("rot", [0, 180])
+def test_placement_maps_envelope_corners_into_a4_rect(rot):
+    cfg = {**ev.DEFAULTS, "origin_mm": {"x": 52.5, "y": 0}, "rotate": rot}
+    pl = ev.Placement.of(cfg)
+    W, H = 220 * ev.MM, 105 * ev.MM
+    pts = [pl.pt(u, v) for u, v in ((0, 0), (W, 0), (0, H), (W, H))]
+    x0, y0, x1, y1 = pl.rect
+    assert (round(x0 / ev.MM, 3), round(y0 / ev.MM, 3), round(x1 / ev.MM, 3), round(y1 / ev.MM, 3)) == (52.5, 0, 157.5, 220)
+    assert {(round(x, 3), round(y, 3)) for x, y in pts} == {(round(a, 3), round(b, 3)) for a in (x0, x1) for b in (y0, y1)}
+    # rotate 0: 봉투 오른쪽 위(받는 곳 쪽 위) → 지면 위쪽, 글은 아래→위 / 180: 반대
+    tr = pl.pt(W, 0)
+    assert (tr == (x0, y0)) if rot == 0 else (tr == (x1, y1))
+    assert pl.text_angle == (90 if rot == 0 else 270)
+
+
 @needs_fonts
 @pytest.mark.parametrize("rot", [0, 180])
-def test_render_size_and_rotation(tmp_path, rot):
+def test_render_a4_portrait_content_rotated_inside_envelope_rect(tmp_path, rot):
     import pymupdf
-    p = ev.render(ev.Content("케이브레이커", "031-1", "안산", "화물/택배"), tmp_path / "e.pdf", {"rotate": rot})
+    cfg = {"rotate": rot, "origin_mm": {"x": 40, "y": 5}}
+    p = ev.render(ev.Content("케이브레이커", "031-1", "안산", "화물/택배"), tmp_path / "e.pdf", cfg)
     with pymupdf.open(str(p)) as doc:
         page = doc[0]
-        assert page.rotation == rot
-        assert round(page.mediabox.width / ev.MM) == 220 and round(page.mediabox.height / ev.MM) == 105
-        assert "케이브레이커" in page.get_text()
+        assert page.rotation == 0
+        assert round(page.mediabox.width / ev.MM) == 210 and round(page.mediabox.height / ev.MM) == 297
+        lines = _lines(page)
+        assert "케이브레이커" in lines
+        x0, y0, x1, y1 = 40 * ev.MM, 5 * ev.MM, 145 * ev.MM, 225 * ev.MM
+        for d, (bx0, by0, bx1, by1) in lines.values():
+            assert d == ((0.0, -1.0) if rot == 0 else (0.0, 1.0))           # 봉투 긴 변 방향으로 읽힘
+            assert x0 - 1 <= bx0 and bx1 <= x1 + 1 and y0 - 1 <= by0 and by1 <= y1 + 1
+        # rotate 0: 받는 곳(봉투 오른쪽 아래) → 지면 사각형 오른쪽(봉투 아래쪽)·위쪽(봉투 오른쪽)
+        bx = lines["케이브레이커"][1]
+        cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
+        mid_x, mid_y = (x0 + x1) / 2, (y0 + y1) / 2
+        assert (cx > mid_x and cy < mid_y) if rot == 0 else (cx < mid_x and cy > mid_y)
 
 
 @needs_fonts
-def test_render_test_sheet(tmp_path):
+def test_render_test_sheet_a4_grid_coordinates_and_envelope_outline(tmp_path):
     import pymupdf
-    p = ev.render_test(tmp_path / "t.pdf", {"size_mm": [220, 105]})
+    p = ev.render_test(tmp_path / "t.pdf", {"origin_mm": {"x": 50, "y": 3}})
     with pymupdf.open(str(p)) as doc:
-        text = doc[0].get_text()
-    assert all(w in text for w in ("좌상", "우상", "좌하", "우하", "급지", ev.SAMPLE_NAME, "거래명세표 재중"))
+        page = doc[0]
+        assert round(page.rect.width / ev.MM) == 210 and round(page.rect.height / ev.MM) == 297
+        text = page.get_text()
+        lines = _lines(page)
+        rects = [d["rect"] for d in page.get_drawings() if d.get("dashes") and "[]" not in d["dashes"]]
+    assert all(f"{x},{y}" in lines for x in (0, 100, 200) for y in (0, 140, 280))       # 교차점 좌표
+    assert all(lines[t][0] == (1.0, 0.0) for t in ("0,0", "200,280", "100", "290"))     # 지면 똑바로
+    assert ev.SAMPLE_NAME in text and "거래명세표 재중" in text and "x 50, y 3" in text
+    assert any(abs(r.x0 - 50 * ev.MM) < 0.5 and abs(r.y0 - 3 * ev.MM) < 0.5 and abs(r.x1 - 155 * ev.MM) < 0.5
+               and abs(r.y1 - 223 * ev.MM) < 0.5 for r in rects)                        # 지금 origin 봉투 자리
+
+
+def test_live_cfg_rereads_yaml_without_restart(tmp_path, monkeypatch):
+    y = tmp_path / "sheets.yaml"
+    y.write_text("envelope:\n  origin_mm: {x: 50, y: 2}\n  rotate: 0\n", encoding="utf-8")
+    monkeypatch.setattr(ev, "LIVE_YAML", y)
+    start = {"envelope": {"origin_mm": {"x": 52.5, "y": 0}}}
+    assert ev.live_cfg(start)["origin_mm"] == {"x": 50, "y": 2}
+    import os
+    y.write_text("envelope:\n  origin_mm: {x: 47.5}\n  rotate: 180\n", encoding="utf-8")
+    os.utime(y, ns=(y.stat().st_atime_ns, y.stat().st_mtime_ns + 10**9))
+    ec = ev.live_cfg(start)
+    assert ec["origin_mm"] == {"x": 47.5, "y": 0} and ec["rotate"] == 180 and ec["paper_mm"] == [210, 297]
+    y.write_text("envelope: [깨진", encoding="utf-8")                         # 깨진 파일 → 지난 값
+    os.utime(y, ns=(y.stat().st_atime_ns, y.stat().st_mtime_ns + 2 * 10**9))
+    assert ev.live_cfg(start)["origin_mm"] == {"x": 47.5, "y": 0}
+
+
+def test_after_print_uses_live_origin(monkeypatch, tmp_path):
+    y = tmp_path / "sheets.yaml"
+    y.write_text("envelope:\n  origin_mm: {x: 44, y: 1}\n", encoding="utf-8")
+    monkeypatch.setattr(ev, "LIVE_YAML", y)
+    cfgs = []
+    out, _, _ = _run(_db(), monkeypatch, tmp_path, cfgs=cfgs)
+    assert out[0]["ok"] and [c["origin_mm"] for c in cfgs] == [{"x": 44, "y": 1}]   # 시작 때 CFG 엔 origin 없음
 
 
 # ---------------------------------------------------------------- 캐시
@@ -254,10 +324,11 @@ class Book:
         return (rows(self.values) if self.state in ("ok", "stale") else None), self.state
 
 
-def _run(con, monkeypatch, tmp_path, ok=True, book=None, queue_ok=True, cfg=CFG):
+def _run(con, monkeypatch, tmp_path, ok=True, book=None, queue_ok=True, cfg=CFG, cfgs=None):
     sent, writes = [], []
     ev._state.update(checked=True, queue_ok=queue_ok)
-    monkeypatch.setattr(ev, "render", lambda c, path, cfg=None, fonts=None: sent.append(("render", c)) or Path(path))
+    monkeypatch.setattr(ev, "render", lambda c, path, cfg=None, fonts=None:
+                        (cfgs if cfgs is not None else []).append(cfg) or sent.append(("render", c)) or Path(path))
     monkeypatch.setattr(ev, "pdf_path", lambda cfg, no, name, now=None: tmp_path / f"{no}.pdf")
     monkeypatch.setattr(ev, "send", lambda pdf, q, cfg=None, queue=None, sender=None:
                         sent.append(("send", q)) or ev.PrintResult(ok, "" if ok else "용지 없음", "요약"))

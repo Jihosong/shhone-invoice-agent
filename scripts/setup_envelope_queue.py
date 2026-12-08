@@ -3,17 +3,16 @@
 1. 기본 프린터가 아닌 Samsung M2030(M203x) 큐를 찾음 — 없거나 둘 이상이면 목록만 찍고 끝 (--name 으로 지정).
    이미 'SHHONE-봉투'가 있으면 그것을 씀 (다시 돌려도 됨).
 2. 이름 바꾸기 → 'SHHONE-봉투' (기본 프린터는 절대 바꾸지 않음 — 끝에 기본 프린터가 그대로인지 확인).
-3. 사용자 지정 용지 폼 'SHHONE 봉투 220x105' (AddForm, 이미 있으면 SetForm).
-   폼은 급지 방향 그대로 폭 105 x 길이 220mm로 만든다(윈도우 기본 'Envelope DL'이 110x220인 것과 같은 방식):
-   M2030 사용자 지정 용지는 폭 76~216mm라 220mm 쪽을 폭으로 넣을 수 없음 → 짧은 변(105mm)부터 들어가고,
-   큐 기본 방향을 '가로'로 해서 220x105 가로 PDF가 그대로 찍힌다.
-4. 그 큐의 기본 DEVMODE(전역 + 이 사용자): 위 폼 + 가로 + 용지 종류 봉투(드라이버 목록에 '봉투'/'Envelope'가 있으면).
-5. 윈도우 '기본 프린터 자동 관리'가 켜져 있으면 끔 (HKCU …\\Windows NT\\CurrentVersion\\Windows LegacyDefaultPrinterMode=1)
+3. 그 큐의 기본 DEVMODE(전역 + 이 사용자): A4 + 세로 + 용지 종류 봉투(드라이버 목록에 '봉투'/'Envelope'가 있으면).
+   봉투 PDF는 A4 세로 한 장 위 envelope.origin_mm 자리에 봉투 내용을 돌려 그린 것 — 105x220 사용자 지정 용지로 찍으면
+   프린터가 봉투를 용지함 가운데로 물리는 자리와 어긋나(왼쪽이 잘림) 설정으로 못 옮겨서 A4 지면 좌표로 바꿈.
+   예전 버전이 만든 폼 'SHHONE 봉투 220x105'는 지우지 않음(안 씀). SumatraPDF 는 -print-settings noscale (1:1).
+4. 윈도우 '기본 프린터 자동 관리'가 켜져 있으면 끔 (HKCU …\\Windows NT\\CurrentVersion\\Windows LegacyDefaultPrinterMode=1)
    — 마지막에 쓴 프린터가 기본이 되어 명세표가 봉투 프린터로 가는 일을 막음.
 끝나면 두 큐의 이름·포트·드라이버·기본 용지·방향을 찍는다.
 
 사용:  python scripts/setup_envelope_queue.py [--name "Samsung M203x Series (1 복사본)"] [--dry-run]
-이름 바꾸기·폼 추가는 관리자 권한이 필요할 수 있다 (거부되면 관리자 PowerShell 에서 다시).
+이름 바꾸기·기본 용지 바꾸기는 관리자 권한이 필요할 수 있다 (거부되면 관리자 PowerShell 에서 다시).
 """
 from __future__ import annotations
 
@@ -21,14 +20,12 @@ import argparse
 import sys
 
 TARGET = "SHHONE-봉투"
-FORM = "SHHONE 봉투 220x105"
-FORM_W_MM, FORM_H_MM = 105, 220          # 급지 방향 (폭 x 길이)
+DMPAPER_A4, DMORIENT_PORTRAIT = 9, 1
 MODEL_KEYS = ("m2030", "m203x", "m2020", "m202x")
 DM_ORIENTATION, DM_PAPERSIZE, DM_PAPERLENGTH, DM_PAPERWIDTH = 0x1, 0x2, 0x4, 0x8
 DM_FORMNAME, DM_MEDIATYPE = 0x10000, 0x2000000
-DMORIENT_LANDSCAPE = 2
 DM_IN_BUFFER, DM_OUT_BUFFER = 8, 2
-DC_PAPERS, DC_PAPERNAMES, DC_MEDIATYPES, DC_MEDIATYPENAMES = 2, 16, 33, 34
+DC_MEDIATYPES, DC_MEDIATYPENAMES = 33, 34
 
 
 def is_model(p: dict) -> bool:
@@ -88,18 +85,6 @@ def legacy_default_mode(write: bool) -> str:
         return "기본 프린터 자동 관리: 켜져 있어 끔 (LegacyDefaultPrinterMode=1)"
 
 
-def ensure_form(api, h) -> str:
-    um = 1000   # 폼 단위 = 1/1000 mm
-    form = {"Flags": 0, "Name": FORM, "Size": {"cx": FORM_W_MM * um, "cy": FORM_H_MM * um},
-            "ImageableArea": {"left": 0, "top": 0, "right": FORM_W_MM * um, "bottom": FORM_H_MM * um}}
-    names = [f["Name"] for f in api.EnumForms(h)]
-    if FORM in names:
-        api.SetForm(h, FORM, form)
-        return f"용지 폼 {FORM!r} 있음 → 크기 다시 맞춤 ({FORM_W_MM}x{FORM_H_MM}mm 급지 방향)"
-    api.AddForm(h, form)
-    return f"용지 폼 {FORM!r} 추가 ({FORM_W_MM}x{FORM_H_MM}mm 급지 방향)"
-
-
 def _devcaps(name: str, port: str, cap: int, width: int = 0) -> list:
     """DeviceCapabilitiesW 직접 (pywin32 는 DC_MEDIATYPES 를 못 읽음). width=0 → DWORD 배열, >0 → 글자 칸 너비."""
     import ctypes
@@ -132,39 +117,18 @@ def envelope_media(name: str, port: str) -> tuple[int | None, str]:
     return int(ids[hit]), names[hit]
 
 
-def paper_id(name: str, port: str) -> int | None:
-    """드라이버가 그 폼에 매긴 용지 번호 (DC_PAPERNAMES ↔ DC_PAPERS). 없으면 None."""
-    import win32print
-    try:
-        papers = list(win32print.DeviceCapabilities(name, port, DC_PAPERS))
-        names = [str(n).strip("\x00 ") for n in win32print.DeviceCapabilities(name, port, DC_PAPERNAMES)]
-    except Exception:  # noqa: BLE001
-        return None
-    for pid, n in zip(papers, names):
-        if n == FORM:
-            return int(pid)
-    return None
-
-
 def set_devmode(api, name: str, port: str) -> list[str]:
     notes = []
     h = api.OpenPrinter(name, {"DesiredAccess": api.PRINTER_ALL_ACCESS})
     try:
         info = api.GetPrinter(h, 2)
         dm = info["pDevMode"]
-        dm.FormName = FORM
-        dm.Orientation = DMORIENT_LANDSCAPE
-        pid = paper_id(name, port)
-        fields = DM_FORMNAME | DM_ORIENTATION
-        if pid:
-            dm.PaperSize = pid
-            fields |= DM_PAPERSIZE
-            notes.append(f"용지 번호 {pid}")
-        else:
-            dm.PaperSize = 256          # DMPAPER_USER
-            dm.PaperWidth, dm.PaperLength = FORM_W_MM * 10, FORM_H_MM * 10
-            fields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH
-            notes.append("드라이버 목록에 폼이 없어 사용자 지정 크기로")
+        dm.FormName = "A4"
+        dm.PaperSize = DMPAPER_A4
+        dm.Orientation = DMORIENT_PORTRAIT
+        fields = DM_FORMNAME | DM_PAPERSIZE | DM_ORIENTATION
+        dm.Fields &= ~(DM_PAPERWIDTH | DM_PAPERLENGTH)   # 예전 사용자 지정 크기(105x220)가 A4를 덮지 않게
+        notes.append("기본 용지 A4 세로")
         media, why = envelope_media(name, port)
         if media is not None:
             dm.MediaType = media
@@ -205,7 +169,7 @@ def main(argv=None) -> int:
     print(f"봉투 큐: {name!r} ({why}, 포트 {port})")
     print(legacy_default_mode(write=not a.dry_run))
     if a.dry_run:
-        print("dry-run — 이름·폼·DEVMODE 안 바꿈")
+        print("dry-run — 이름·DEVMODE 안 바꿈")
         return 0
     access = {"DesiredAccess": api.PRINTER_ALL_ACCESS}
     if name != TARGET:
@@ -218,11 +182,6 @@ def main(argv=None) -> int:
             api.ClosePrinter(h)
         print(f"이름 변경 {name!r} → {TARGET!r}")
         name = TARGET
-    h = api.OpenPrinter(name, access)
-    try:
-        print(ensure_form(api, h))
-    finally:
-        api.ClosePrinter(h)
     for n in set_devmode(api, name, port):
         print("  " + n)
     now_default = api.GetDefaultPrinter()
