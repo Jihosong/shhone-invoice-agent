@@ -1,6 +1,7 @@
 """명세표 PDF 인쇄 (SumatraPDF) + 윈도우 기본 프린터 대기열 관찰 (win32print).
 
-인쇄: tools/SumatraPDF.exe -print-to-default -silent -exit-when-done <pdf>. exe(20MB)는 저장소에 공식 배포 zip
+인쇄: tools/SumatraPDF.exe -print-to "<큐>" -silent -exit-when-done <pdf> (큐 = gyeongri.print.statement_printer, 비면
+윈도우 기본 프린터 이름 / 봉투는 envelope_printer). exe(20MB)는 저장소에 공식 배포 zip
 (tools/SumatraPDF-3.6.1-64.zip, 9.6MB)으로 두고 처음 쓸 때 tools/SumatraPDF.exe 로 푼다(풀린 exe는 git 제외).
 성공 근거: 대기열에 새 작업이 보였다가 빠짐, 또는 스풀러 누적 인쇄 수(TotalJobsPrinted) 증가 — 둘 중 하나.
 
@@ -253,15 +254,21 @@ def pdf_pages(path) -> int:
 
 
 class SumatraSender:
-    """받은 PDF 를 기본 프린터로 조용히 (창 없음). start → (대기열 관찰) → finish."""
+    """받은 PDF 를 프린터 큐로 조용히 (창 없음). start → (대기열 관찰) → finish.
+    printer: 큐 이름 (-print-to "<큐>"), 비면 -print-to-default. settings: -print-settings (예 'noscale')."""
 
-    def __init__(self, exe: Path | None = None, popen=None, timeout: float = 60.0):
+    def __init__(self, exe: Path | None = None, popen=None, timeout: float = 60.0, printer: str | None = None,
+                 settings: str | None = None):
         self.exe = Path(exe) if exe else ensure_sumatra()
         self.popen = popen or subprocess.Popen
         self.timeout = timeout
+        self.printer = printer or ""
+        self.settings = settings or ""
 
     def args(self, pdf) -> list[str]:
-        return [str(self.exe), "-print-to-default", "-silent", "-exit-when-done", str(pdf)]
+        target = ["-print-to", self.printer] if self.printer else ["-print-to-default"]
+        extra = ["-print-settings", self.settings] if self.settings else []
+        return [str(self.exe), *target, *extra, "-silent", "-exit-when-done", str(pdf)]
 
     def start(self, pdf):
         return self.popen(self.args(pdf), creationflags=0x08000000, stdout=subprocess.DEVNULL,

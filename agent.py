@@ -35,6 +35,8 @@
     python agent.py gyeongri print-test     # 여백 눈금 시험지 1장 + 거래처명 스탬프 (print_margin_mm·stamp 로 조정)
     python agent.py gyeongri stamp-sample [pdf] [--name 이름]  # 인쇄 없이 스탬프 사본 + data/probe/stamp_sample.png
     python agent.py gyeongri print-pending  # 우리가 올린 것 중 인쇄 기록 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)
+    python agent.py envelope test [--size 220x105] [--pdf-only]  # 봉투 시험지 1장 (눈금·모서리·급지 화살표·견본)
+    python agent.py envelope print <거래처> [--pdf-only]  # 택배주소 탭에서 찾아 봉투 1장 (수동)
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
@@ -72,6 +74,13 @@ def _pipeline(dry_run: bool):
         if str((cfg.get("issue") or {}).get("mode") or "file").lower() == "web":
             from issuer import web_mode
             inst.print_wait_counter = lambda: web_mode.count_print_waiting(cfg)   # 일일 요약 '인쇄 대기(노랑)'
+        try:   # 명세표·봉투 프린터 큐 확인 — 봉투 큐 없으면 WARNING 1줄 + 봉투 기능만 끔
+            import envelope
+            envelope.startup_check(cfg)
+        except Exception as e:  # noqa: BLE001
+            from loguru import logger
+            logger.warning("프린터 큐 확인 실패 — 봉투 기능 꺼짐: {}", e)
+            envelope._state.update(checked=True, queue_ok=False)
     return cfg, w, pricer.Pricer(cfg, w.con, dry_run=dry_run), Issuer(cfg, w.con, dry_run=dry_run)
 
 
@@ -633,6 +642,31 @@ def cmd_gyeongri_status(args: argparse.Namespace) -> None:
     sys.exit(cli.cmd_status())
 
 
+def cmd_envelope_test(args: argparse.Namespace) -> None:
+    import sys
+
+    import envelope
+    import watcher
+
+    sys.exit(envelope.cmd_test(watcher.load_config(), args.size, args.pdf_only))
+
+
+def cmd_envelope_print(args: argparse.Namespace) -> None:
+    import sqlite3
+    import sys
+
+    import envelope
+    import watcher
+    from config.settings import settings
+
+    con = sqlite3.connect(settings.DB_PATH)
+    try:
+        rc = envelope.cmd_print(watcher.load_config(), con, " ".join(args.client), args.pdf_only)
+    finally:
+        con.close()
+    sys.exit(rc)
+
+
 def cmd_ai_test(args: argparse.Namespace) -> None:
     import sys
 
@@ -757,6 +791,15 @@ def main() -> None:
     p_gys = p_gy.add_parser("sync", help="올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (월말 대조용)")
     p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
     p_gys.set_defaults(func=cmd_gyeongri_sync)
+    p_env = sub.add_parser("envelope", help="택배 봉투 (봉투 프린터 큐)").add_subparsers(dest="envelope_cmd", required=True)
+    p_envt = p_env.add_parser("test", help="봉투 시험지 1장: 10mm 눈금·모서리 글자·급지 화살표·견본 내용")
+    p_envt.add_argument("--size", help="가로x세로 mm (기본 envelope.size_mm, 예 220x105)")
+    p_envt.add_argument("--pdf-only", action="store_true", help="PDF·PNG만 만들고 인쇄 안 함")
+    p_envt.set_defaults(func=cmd_envelope_test)
+    p_envp = p_env.add_parser("print", help="택배주소 탭에서 거래처를 찾아 봉투 1장 (수동): print <거래처>")
+    p_envp.add_argument("client", nargs="+", help="거래처 (현황표 표기 또는 탭 거래처 칸의 본문·괄호 안 이름)")
+    p_envp.add_argument("--pdf-only", action="store_true", help="PDF만 만들고 인쇄 안 함")
+    p_envp.set_defaults(func=cmd_envelope_print)
     p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
     p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")
     p_ait.add_argument("--timeout", type=float, default=45.0, help="요청 timeout 초 (재시도 없음, 기본 45)")

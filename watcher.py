@@ -150,7 +150,9 @@ FILE_BLOCK_EXTRA = {"human_flag_at": "TEXT", "human_ack_at": "TEXT",
                     # block_date = 명세표 일자(발행일 — issue.statement_date: issue), intake_date = 입고일(블록 A열)
                     "intake_date": "TEXT",
                     # 발행에 실제로 쓴 Y열 '명세표 품목' 글 {row_id: 글} — 발행 뒤 Y 변경 → 발행후수정-확인, 시트 학습 품목명
-                    "item_texts": "TEXT"}
+                    "item_texts": "TEXT",
+                    # 택배 봉투 (envelope.py): 묶음 거래처 칸 원문('(택배)' 표기 확인) / 봉투 출력 시각·결과(ok|fail|missing|multi)
+                    "client_text": "TEXT", "envelope_at": "TEXT", "envelope_status": "TEXT"}
 # issue_files: issue_date = 발행일(파일 만든 날), intake_dates = 담긴 묶음 입고일들(쉼표)
 ISSUE_FILE_EXTRA = {"issue_date": "TEXT", "intake_dates": "TEXT"}
 # 기존 DB에는 없을 수 있는 열 → 없으면 ALTER
@@ -412,15 +414,36 @@ def bool_state(value: str) -> str:
     return "TRUE" if value.strip().upper() == "TRUE" else "FALSE"
 
 
+# 산출근거 맨 앞 '[봉투 HH:MM]' (envelope.py — 택배 봉투 출력 시각). 묶음 표시보다 앞에 두고 다시 쓸 때도 유지.
+ENVELOPE_MARK_RE = re.compile(r"^(?:\[봉투 \d{1,2}:\d{2}\] ?)+")
+# 상태 칸 끝 봉투 안내 — 명세표발행완료/인쇄완료인 동안 watcher가 지우지 않음 (사람이 지우면 그대로 없어짐)
+ENVELOPE_NOTE_RE = re.compile(r"^(?:택배 주소 (?:없음|\d+곳) — 택배주소 탭 확인|봉투 인쇄 실패)$")
+
+
+def envelope_lead(basis: str) -> str:
+    """산출근거 맨 앞 봉투 표시 ('' = 없음)."""
+    m = ENVELOPE_MARK_RE.match(basis or "")
+    return m.group(0).strip() if m else ""
+
+
+def put_envelope_mark(basis: str, mark: str) -> str:
+    """산출근거 맨 앞에 '[봉투 HH:MM]' (이미 있던 봉투 표시는 바꿈)."""
+    rest = ENVELOPE_MARK_RE.sub("", basis or "", count=1)
+    return f"{mark} {rest}" if rest else mark
+
+
 def strip_block_tag(basis: str) -> str:
-    """산출근거에서 맨 앞 묶음 표시를 뗀 나머지."""
-    return BLOCK_TAG_RE.sub("", basis or "", count=1)
+    """산출근거에서 맨 앞 묶음 표시를 뗀 나머지 (맨 앞 봉투 표시도 뗌 — 다시 붙이는 건 with_block_tag)."""
+    return BLOCK_TAG_RE.sub("", ENVELOPE_MARK_RE.sub("", basis or "", count=1), count=1)
 
 
-def with_block_tag(tag: str, basis: str) -> str:
-    """산출근거 맨 앞 묶음 표시를 tag로 (멱등: 이미 붙은 표시는 떼고 다시, 같은 표시 중복은 하나로)."""
+def with_block_tag(tag: str, basis: str, lead: str = "") -> str:
+    """산출근거 맨 앞 묶음 표시를 tag로 (멱등: 이미 붙은 표시는 떼고 다시, 같은 표시 중복은 하나로).
+    basis 맨 앞(또는 lead)에 봉투 표시가 있으면 그것을 묶음 표시 앞에 그대로 둠."""
+    lead = lead or envelope_lead(basis)
     rest = strip_block_tag(basis)
-    return dedupe_marks(f"{tag} {rest}" if rest else tag)
+    out = dedupe_marks(f"{tag} {rest}" if rest else tag)
+    return f"{lead} {out}" if lead else out
 
 
 def load_config(path: Path = SHEETS_YAML) -> dict:
@@ -761,6 +784,8 @@ _INDIV_MARK_RE = re.compile(r"\(\s*개인\s*\)")
 NOTE_LEAD_RE = re.compile(r"^\s*(\(주\)|㈜|주식회사|주\)|\(\s*개인\s*\))")
 
 
+# 거래처 칸 맨 앞 택배 표기 ('(택배) 케이브레이커') — 봉투 트리거 표기, 거래처 해석에서는 뗌 (envelope.strip_delivery)
+LEAD_DELIVERY_RE = re.compile(r"^\s*(?:[\(\[（]\s*택배\s*[\)\]）]|택배(?=[\s(\[（]))\s*")
 _PAREN_RE = re.compile(r"\(([^()]*)\)")  # NFKC 뒤 — 전각 （ ） 도 ( ) 로
 
 
@@ -980,6 +1005,11 @@ class ClientMaster:
 
     def resolve_full(self, text: str) -> Resolution:
         text = text or ""
+        m = LEAD_DELIVERY_RE.match(text)
+        if m and text[m.end():].strip():   # 맨 앞 '(택배)'/'택배' 표기는 떼고 해석, 표기는 비고 끝으로 (뒤에 붙은 표기는 지금처럼 비고)
+            res = self.resolve_full(text[m.end():])
+            res.note = " ".join(p for p in (res.note, m.group(0).strip()) if p) if not res.manual else res.note
+            return res
         key, idx = self.norm.key(text)
         for n in range(len(key), 0, -1):
             k = key[:n]
@@ -1164,6 +1194,11 @@ class SheetWriter:
                 if self._pad(fresh[target - 1])[self.cols[name] - 1].strip() == self.ai_value:
                     paint_only.add(target)
                 continue
+            if callable(value):   # 지금 칸 글 → 새 글 (봉투 표시처럼 다시 읽은 값에 덧붙이는 쓰기). None·같은 글이면 안 씀
+                cur = self._pad(fresh[target - 1])[self.cols[name] - 1]
+                value = value(cur)
+                if value is None or value == cur:
+                    continue
             if name == "status" and (target, name) in updates:
                 # 같은 바퀴 앞선 쓰기(감시기·pricer — 사람 확인·수정 처리)가 이김: 견적완료 계열을 뒤에서 견적확인필요로 못 내림
                 prev = split_status(str(updates[(target, name)]["values"][0][0]))[0]
@@ -1833,8 +1868,10 @@ class Watcher:
                     for e in entries:
                         e["new_status"] = ST_HUMAN_CHECK
             # 검수완료(K) 묶음인데 단가가 안 끝난 줄 (임가공 inspection_check): 발행은 안 됨 → 그 줄 상태 끝에 안내 + 확인 문자(즉시)
-            for e in entries:
-                e["new_note"] = ""
+            for e in entries:   # 봉투 안내('[택배 주소 없음 …]'·'[봉투 인쇄 실패]')는 발행완료/인쇄완료 그대로인 동안 유지
+                keep = (e["status"] in ISSUED_STATES and e["new_status"] in ISSUED_STATES
+                        and ENVELOPE_NOTE_RE.match(e.get("status_note") or ""))
+                e["new_note"] = e["status_note"] if keep else ""
             need = self.inspection_pending(scfg, blk, entries, human, filed, quote)
             for e in need:
                 e["new_note"] = INSPECTION_NOTE
@@ -1923,7 +1960,7 @@ class Watcher:
                     rest = strip_block_tag(basis)
                     if e["pq"]:
                         rest = e["pq"]["body"](rest)
-                    new_basis = with_block_tag(tag, rest)
+                    new_basis = with_block_tag(tag, rest, lead=envelope_lead(basis))
                     if new_basis != basis:  # 태그 n/m 갱신은 '변경'이 아님 — 지문(hash_columns)에 없는 칸
                         writer.add(rownum, "basis", new_basis, row, row_id=row_id, expect_fp=e["fp"])
                 elif "basis" in cols and human_acked:

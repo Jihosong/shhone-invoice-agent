@@ -587,12 +587,14 @@ class Issuer:
                                   self.issue_day().isoformat(), ",".join(intakes)))
                 self.con.executemany(
                     "INSERT INTO issue_file_blocks(block_id, file_name, sheet, tab, client, reg_no, block_date,"
-                    " n_lines, supply, tax, row_ids, intake_date, item_texts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " n_lines, supply, tax, row_ids, intake_date, item_texts, client_text)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     [(c.statement.block_id, name, c.sheet, c.tab, c.statement.client, c.statement.reg_no,
                       c.statement.day.isoformat(), len(c.statement.lines), c.statement.supply, c.statement.tax,
                       json.dumps([r["row_id"] for r in c.rows]),
                       c.statement.intake.isoformat() if c.statement.intake else None,
-                      json.dumps(c.statement.item_texts, ensure_ascii=False) if c.statement.item_texts else None)
+                      json.dumps(c.statement.item_texts, ensure_ascii=False) if c.statement.item_texts else None,
+                      (c.rows[0].get("client_text") or None) if c.rows else None)   # 택배 봉투: '(택배)' 표기 확인용
                      for c in cands])
                 write_xls(statements, path, self.memo_text)
                 self.con.commit()

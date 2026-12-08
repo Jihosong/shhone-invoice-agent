@@ -568,12 +568,12 @@ def cmd_print_test() -> int:
         print(f"거래처명 스탬프 '{STAMP_TEST_NAME}' → {stamped} (gyeongri.stamp {cfg.get('stamp')})")
     to_print = apply_margin(stamped, margin, ROOT / "data" / "print_tmp")
     print(f"시험지 {pdf} · 여백 {margin} → 평행이동 오른쪽 {dx:+.1f}mm 위 {dy:+.1f}mm" + ("" if to_print == pdf else f" ({to_print})"))
-    queue = PrinterQueue()
+    queue = PrinterQueue(str(cfg["print"].get("statement_printer") or "").strip() or None)
     ready = queue.check_ready()
     if ready:
         print(f"프린터 {ready} — 인쇄 안 함")
         return 1
-    sender = SumatraSender()
+    sender = SumatraSender(printer=queue.name)
     before = queue.job_ids()
     proc = sender.start(to_print)
     w = queue.watch(before, timeout=60, appear_timeout=30)

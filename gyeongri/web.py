@@ -83,6 +83,8 @@ DEFAULTS = {
         "save_dialog": ".ui-dialog:visible",            # 파일 형식 select(PDF·XLS·JPG) + 확인 → requestServerExport 다운로드
         "pdf_dir": "data/printed",                      # 받은 PDF 보관: <pdf_dir>/YYYYMM/<번호>_<거래처>_<금액>.pdf
         "queue_wait_sec": 60,                           # 대기열에 들어왔다가 빠지길 기다리는 최대 초
+        "statement_printer": "",                        # 명세표 프린터 큐 (비면 윈도우 기본 프린터)
+        "envelope_printer": "SHHONE-봉투",              # 택배 봉투 프린터 큐 (envelope.py)
     },
     "list": {
         "row_data": "tr#dataOneRow input#data",
@@ -2192,9 +2194,9 @@ class GyeongriWeb:
         from gyeongri.printer import PrinterQueue, SumatraSender
         pc = self.cfg["print"]
         try:
-            queue = queue or PrinterQueue()
+            queue = queue or PrinterQueue(str(pc.get("statement_printer") or "").strip() or None)
             ready = queue.check_ready()
-            sender = sender or SumatraSender()
+            sender = sender or SumatraSender(printer=getattr(queue, "name", None))   # -print-to "<큐>" (비면 기본 프린터 이름)
         except Exception as e:  # noqa: BLE001
             return StepResult(False, f"프린터 준비 실패: {type(e).__name__}: {e}"[:120], data={"step": "printer"})
         if ready:

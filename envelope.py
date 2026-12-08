@@ -1,0 +1,887 @@
+"""택배 봉투 자동 출력 — 명세표 인쇄 성공(명세표인쇄완료(AI)) 직후 택배로 나가는 건이면 봉투 프린터에서 봉투 1장.
+
+봉투: 220x105mm 가로 PDF (맑은 고딕). 왼쪽 위는 봉투에 이미 인쇄돼 있으니 비움.
+  오른쪽 위   "거래명세표 재중"(12pt 굵게) + 같은 줄 오른쪽 구분 글자(14pt 굵게: 용달 / 화물/택배 / 그 외 배송방법 값)
+              운임 '우리부담'이면 아래 9pt "운임 삼화호닝 부담"
+  오른쪽 아래 상호(18pt 굵게) / 전화(첫 번호만, 11pt) / 받는곳(11pt — 배송방법 화물인데 '경동'이 없으면 '경동 ' 앞에)
+              길면 줄바꿈, 더 길면 글자 축소(최소 9pt). 여백 envelope.margin_mm, 회전 envelope.rotate(0/180).
+
+주소록: 임가공 시트 '택배주소' 탭(1행 머리글, 2행부터). 열은 머리글 글자로 찾는다(사람이 열을 옮겨도 됨):
+  거래처 | 배송방법 | 받는곳 | 전화 | 운임 | 메모 | 택배확실 | 봉투상호(선택). 5분 캐시, 읽기 실패면 지난 캐시,
+  캐시도 없으면 봉투만 건너뜀. 탭이 없으면 봉투 기능 전체 끔(5분마다 다시 확인 — 탭을 만들면 재시작 없이 켜짐).
+
+트리거 (명세표 1장 = 봉투 1장, 우리 DB에 있는 AI 발행건만):
+  - 현황표 거래처 칸에 '(택배)' 또는 '택배' 표기, 또는
+  - 택배주소 탭에서 그 거래처 행의 택배확실 = '확실'.
+  탭 매칭: 탭 거래처 칸의 본문과 괄호 안 이름 모두 후보 키(현황표 쪽도 '택배' 표기를 떼고 본문·괄호 안 이름),
+  정규화는 watcher 거래처 키(compact_name + 별칭표 normalize), 안 맞으면 별칭·마스터 해석(정식명)으로 한 번 더.
+  후보가 정확히 1행이어야 출력. 0행(표기 있음) → 상태 끝 '[택배 주소 없음 — 택배주소 탭 확인]' + 문자,
+  2행 이상 → '[택배 주소 N곳 — 택배주소 탭 확인]' + 문자. 성공 → 산출근거 맨 앞 '[봉투 HH:MM]'.
+  인쇄 실패(명세표와 같은 대기열 확인 60초) → '[봉투 인쇄 실패]' + 문자. 어떤 경우에도 명세표 흐름은 막지 않는다.
+"""
+from __future__ import annotations
+
+import re
+import time
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from loguru import logger
+
+ROOT = Path(__file__).resolve().parent
+MM = 72 / 25.4
+FONT_REGULAR = Path(r"C:\Windows\Fonts\malgun.ttf")
+FONT_BOLD = Path(r"C:\Windows\Fonts\malgunbd.ttf")
+DEFAULT_QUEUE = "SHHONE-봉투"
+DEFAULTS = {
+    "enabled": True,
+    "size_mm": [220, 105],                 # 가로 x 세로
+    "margin_mm": {"right": 7, "top": 8, "bottom": 10},
+    "rotate": 0,                           # 0 / 180 (봉투가 거꾸로 나오면 180)
+    "max_width_mm": 120,                   # 오른쪽 아래 받는 곳 글자 최대 폭
+    "address_sheet": "imgagong",           # 주소록이 있는 시트 (sheets.yaml sheets: 키)
+    "address_tab": "택배주소",
+    "cache_sec": 300,
+    "pdf_dir": "data/envelopes",
+    "print_settings": "noscale",           # SumatraPDF -print-settings (봉투는 1:1)
+}
+MIN_PT = 9.0
+STEP_PT = 0.5
+TITLE = "거래명세표 재중"
+FARE_LINE = "운임 삼화호닝 부담"
+SAMPLE_NAME = "견본거래처(주)"
+
+NOTE_MISSING = "택배 주소 없음 — 택배주소 탭 확인"
+NOTE_FAIL = "봉투 인쇄 실패"
+
+
+def note_multi(n: int) -> str:
+    return f"택배 주소 {n}곳 — 택배주소 탭 확인"
+
+
+# 상태 칸 끝 봉투 안내는 watcher.ENVELOPE_NOTE_RE 로 명세표발행완료/인쇄완료 행에서 지우지 않고 유지
+
+
+def cfg_of(cfg_all: dict | None) -> dict:
+    """sheets.yaml envelope: + 기본값. envelope: 절이 없으면 꺼짐 (enabled False)."""
+    sec = (cfg_all or {}).get("envelope")
+    c = dict(DEFAULTS)
+    c.update(sec or {})
+    if not sec:
+        c["enabled"] = False
+    c["margin_mm"] = {**DEFAULTS["margin_mm"], **(((cfg_all or {}).get("envelope") or {}).get("margin_mm") or {})}
+    return c
+
+
+def printer_names(cfg_all: dict | None) -> tuple[str, str]:
+    """(명세표 큐 — 비면 '' = 기본 프린터, 봉투 큐). sheets.yaml gyeongri.print.statement_printer / envelope_printer."""
+    pc = (((cfg_all or {}).get("gyeongri") or {}).get("print") or {})
+    return str(pc.get("statement_printer") or "").strip(), str(pc.get("envelope_printer") or DEFAULT_QUEUE).strip()
+
+
+# ====================================================================== 거래처 표기
+_DELIV_RE = re.compile(r"[\(\[]\s*택배\s*[\)\]]|택배")
+_PAREN_RE = re.compile(r"\(([^()]*)\)")
+_CORP_ONLY_RE = re.compile(r"^\s*(?:주|유|합|사|재|개인|주식회사|유한회사)\s*$")
+
+
+def strip_delivery(text: str | None) -> tuple[str, bool]:
+    """현황표 거래처 칸 → ('택배' 표기를 뗀 글, 표기 있었나). '케이브레이커 (택배)' → ('케이브레이커', True).
+    표기를 떼면 아무것도 안 남는 글(이름이 '택배'뿐)은 그대로."""
+    t = unicodedata.normalize("NFKC", text or "")
+    if not _DELIV_RE.search(t):
+        return t.strip(), False
+    out = " ".join(_DELIV_RE.sub(" ", t).split())
+    out = re.sub(r"\(\s*\)", "", out).strip()
+    return (out, True) if out else (t.strip(), False)
+
+
+def name_parts(text: str | None) -> list[tuple[str, str]]:
+    """거래처 표기 → [('body', 본문), ('paren', 괄호 안 이름)…]. '(주)'·'(개인)' 같은 법인 표시 괄호는 이름 아님.
+    '위드테크 (케이브레이커)' → [('body','위드테크'), ('paren','케이브레이커')]."""
+    t = unicodedata.normalize("NFKC", text or "")
+    parens = [m.group(1).strip() for m in _PAREN_RE.finditer(t)]
+    body = " ".join(_PAREN_RE.sub(lambda m: "(주)" if _CORP_ONLY_RE.match(m.group(1)) and "개인" not in m.group(1)
+                                  else " ", t).split())
+    out = [("body", body)] if body.strip() else []
+    out += [("paren", p) for p in parens if p and not _CORP_ONLY_RE.match(p)]
+    return out
+
+
+# ====================================================================== 주소록 탭
+HEADERS = {   # 열 이름 → 머리글에 들어 있는 글자 (공백 무시). 순서대로 — '택배확실'을 다른 것보다 먼저
+    "sure": ("택배확실",), "env_name": ("봉투상호",), "method": ("배송방법",), "dest": ("받는곳", "주소"),
+    "phone": ("전화", "연락처"), "fare": ("운임",), "memo": ("메모",), "client": ("거래처",),
+}
+REQUIRED = ("client", "dest")
+
+
+@dataclass
+class AddrRow:
+    rownum: int
+    client: str
+    method: str = ""
+    dest: str = ""
+    phone: str = ""
+    fare: str = ""
+    memo: str = ""
+    sure: str = ""
+    env_name: str = ""
+
+    @property
+    def is_sure(self) -> bool:
+        return self.sure.replace(" ", "") == "확실"
+
+
+def header_map(header: list[str]) -> dict[str, int]:
+    """머리글 행 → {열 이름: 0부터 열 번호}. 한 칸은 한 이름에만."""
+    cells = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", h or "")) for h in header]
+    out: dict[str, int] = {}
+    used: set[int] = set()
+    for name, words in HEADERS.items():
+        for w in words:
+            idx = next((i for i, c in enumerate(cells) if i not in used and c == w), None)
+            if idx is None:
+                idx = next((i for i, c in enumerate(cells) if i not in used and w in c), None)
+            if idx is not None:
+                out[name] = idx
+                used.add(idx)
+                break
+    return out
+
+
+def parse_rows(values: list[list[str]]) -> list[AddrRow]:
+    """탭 값(1행 머리글) → 주소 행들 (거래처 빈 행은 뺌). 필수 머리글(거래처·받는곳)이 없으면 ValueError."""
+    if not values:
+        raise ValueError("택배주소 탭이 비었음")
+    cols = header_map(values[0])
+    miss = [n for n in REQUIRED if n not in cols]
+    if miss:
+        raise ValueError("택배주소 탭 머리글 없음: " + ", ".join({"client": "거래처", "dest": "받는곳"}[m] for m in miss))
+    out = []
+    for i, row in enumerate(values[1:], start=2):
+        def g(name):
+            j = cols.get(name)
+            return str(row[j]).strip() if j is not None and j < len(row) else ""
+        if not g("client"):
+            continue
+        out.append(AddrRow(i, g("client"), g("method"), g("dest"), g("phone"), g("fare"), g("memo"), g("sure"),
+                           g("env_name")))
+    return out
+
+
+class TabMissing(Exception):
+    """택배주소 탭이 없음 → 봉투 기능 전체 끔."""
+
+
+class AddressBook:
+    """택배주소 탭 5분 캐시. get() → (행들 | None, 상태 'ok'|'stale'|'missing'|'fail').
+    loader() → 탭 값(list[list[str]]); 탭이 없으면 TabMissing, 그 밖의 실패는 아무 예외."""
+
+    def __init__(self, loader, ttl: float = 300, clock=time.monotonic):
+        self.loader = loader
+        self.ttl = ttl
+        self.clock = clock
+        self.rows: list[AddrRow] | None = None
+        self.at: float | None = None
+        self.state = ""
+        self._warned = ""
+
+    def _warn(self, key: str, msg: str) -> None:
+        if self._warned != key:
+            logger.warning(msg)
+            self._warned = key
+
+    def get(self) -> tuple[list[AddrRow] | None, str]:
+        now = self.clock()
+        if self.at is not None and now - self.at < self.ttl:
+            return (self.rows, self.state) if self.state != "missing" else (None, "missing")
+        try:
+            rows = parse_rows(self.loader())
+        except TabMissing as e:
+            self.rows, self.at, self.state = None, now, "missing"
+            self._warn("missing", f"택배주소 탭 없음 → 봉투 기능 꺼짐 ({e}) — 탭을 만들면 5분 안에 다시 켜짐")
+            return None, "missing"
+        except Exception as e:  # noqa: BLE001 — 읽기 실패: 지난 캐시
+            if self.rows is not None:
+                self._warn("fail", f"택배주소 탭 읽기 실패 → 지난 캐시 사용: {type(e).__name__}: {e}")
+                return self.rows, "stale"
+            self._warn("fail", f"택배주소 탭 읽기 실패, 캐시 없음 → 봉투 건너뜀 (명세표는 정상): {type(e).__name__}: {e}")
+            return None, "fail"
+        if self.state != "ok":
+            logger.info("택배주소 탭 {}행 읽음", len(rows))
+        self.rows, self.at, self.state, self._warned = rows, now, "ok", ""
+        return rows, "ok"
+
+
+def sheet_loader(cfg_all: dict, gc=None):
+    """임가공 시트 '택배주소' 탭 값을 읽는 함수 (서비스 계정)."""
+    ec = cfg_of(cfg_all)
+
+    def load():
+        import gspread
+
+        from watcher import sheets_client
+        client = gc or sheets_client(cfg_all["common"]["credentials_file"])
+        sh = client.open_by_key(cfg_all["sheets"][ec["address_sheet"]]["spreadsheet_id"])
+        try:
+            ws = sh.worksheet(ec["address_tab"])
+        except gspread.exceptions.WorksheetNotFound as e:
+            raise TabMissing(ec["address_tab"]) from e
+        return ws.get_all_values()
+    return load
+
+
+# ====================================================================== 매칭
+@dataclass
+class Match:
+    row: AddrRow
+    side_text: str      # 현황표 이름과 맞아떨어진 쪽 (본문 또는 괄호 안) — 봉투상호가 없으면 이것을 찍음
+    score: int
+
+    @property
+    def print_name(self) -> str:
+        return self.row.env_name or self.side_text
+
+
+def _keyer(master):
+    if master is not None:
+        return lambda s: master.norm.key(s or "")[0]
+    from watcher import compact_name
+    return lambda s: compact_name(s or "")[0]
+
+
+def find_rows(rows: list[AddrRow], sheet_text: str, official: str | None = None, master=None) -> list[Match]:
+    """현황표 거래처 칸(택배 표기 포함 가능) → 맞는 주소 행들 (행마다 하나, 가장 잘 맞는 쪽).
+    1) 키가 같음(정확) > 현황표 키가 탭 키로 시작(뒤에 메모가 붙은 표기, 가장 긴 것만)
+    2) 1)이 없으면 별칭·마스터 해석: 탭 쪽 이름을 master로 해석한 정식명 == 우리 묶음 정식명(official)."""
+    key = _keyer(master)
+    clean, _ = strip_delivery(sheet_text)
+    skeys = {k for k in [key(clean)] + [key(t) for _, t in name_parts(clean)] if k}
+    best: dict[int, Match] = {}
+    for r in rows:
+        for side, txt in name_parts(r.client):
+            k = key(txt)
+            if not k:
+                continue
+            if k in skeys:
+                score = 10000 + len(k) * 10 + (1 if side == "body" else 0)
+            elif len(k) >= 2 and any(s.startswith(k) for s in skeys):
+                score = len(k) * 10 + (1 if side == "body" else 0)
+            else:
+                continue
+            if r.rownum not in best or score > best[r.rownum].score:
+                best[r.rownum] = Match(r, txt, score)
+    if best:
+        top = max(m.score for m in best.values())
+        exact = top >= 10000
+        keep = [m for m in best.values() if (m.score >= 10000) == exact
+                and (exact or m.score // 10 == top // 10)]
+        return sorted(keep, key=lambda m: m.row.rownum)
+    if master is None or not official:
+        return []
+    want = key(official)
+    out = []
+    for r in rows:
+        for side, txt in name_parts(r.client):
+            try:
+                res = master.resolve_full(txt)
+            except Exception:  # noqa: BLE001
+                continue
+            if res.name and res.hold is None and key(res.name) == want:
+                out.append(Match(r, txt, 1 if side == "body" else 0))
+                break
+    return out
+
+
+@dataclass
+class Decision:
+    kind: str                     # print | none | missing | multi
+    match: Match | None = None
+    matches: list[Match] = field(default_factory=list)
+    marked: bool = False
+
+    @property
+    def note(self) -> str:
+        return {"missing": NOTE_MISSING, "multi": note_multi(len(self.matches))}.get(self.kind, "")
+
+
+def decide(matches: list[Match], marked: bool) -> Decision:
+    """트리거 판정. 표기 있음: 0행 missing / 2행+ multi / 1행 print.
+    표기 없음: 맞는 행 중 택배확실=확실이 없으면 none(탭에 있어도 안 뽑음), 있으면 1행 print / 2행+ multi."""
+    if marked:
+        if not matches:
+            return Decision("missing", marked=True)
+        if len(matches) > 1:
+            return Decision("multi", matches=matches, marked=True)
+        return Decision("print", matches[0], matches, True)
+    if not any(m.row.is_sure for m in matches):
+        return Decision("none", matches=matches)
+    if len(matches) > 1:
+        return Decision("multi", matches=matches)
+    return Decision("print", matches[0], matches)
+
+
+# ====================================================================== 봉투 내용
+_PHONE_RE = re.compile(r"(?:\+?82[-\s]?)?\(?0\d{1,2}\)?[-.\s]?\d{3,4}[-.\s]?\d{4}|\d{3,4}-\d{4}")
+
+
+def first_phone(text: str | None) -> str:
+    """전화 칸의 첫 번째 번호만. '031-123-4567 / 010-1111-2222' → '031-123-4567'."""
+    t = (text or "").strip()
+    m = _PHONE_RE.search(t)
+    if m:
+        return m.group(0).strip()
+    return re.split(r"[,/;\n]|\s{2,}", t)[0].strip()
+
+
+def category(method: str | None) -> str:
+    m = (method or "").strip()
+    if m == "용달":
+        return "용달"
+    if m in ("택배", "화물"):
+        return "화물/택배"
+    return m
+
+
+def destination(method: str | None, dest: str | None) -> str:
+    d = " ".join((dest or "").split())
+    if (method or "").strip() == "화물" and "경동" not in d:
+        return f"경동 {d}".strip()
+    return d
+
+
+def fare_ours(fare: str | None) -> bool:
+    return "우리부담" in re.sub(r"\s+", "", fare or "")
+
+
+@dataclass
+class Content:
+    name: str
+    phone: str = ""
+    dest: str = ""
+    category: str = ""
+    fare_ours: bool = False
+
+
+def content_for(match: Match) -> Content:
+    r = match.row
+    return Content(match.print_name, first_phone(r.phone), destination(r.method, r.dest), category(r.method),
+                   fare_ours(r.fare))
+
+
+# ====================================================================== 배치 (순수 계산 — 테스트 가능)
+@dataclass
+class Item:
+    text: str
+    x: float          # pt, 글자 왼쪽
+    y: float          # pt, 기준선 (쪽 위에서)
+    size: float
+    bold: bool = False
+
+
+class Fonts:
+    def __init__(self, regular: Path = FONT_REGULAR, bold: Path = FONT_BOLD):
+        import pymupdf
+        if not Path(regular).exists() or not Path(bold).exists():
+            raise FileNotFoundError(f"글꼴 없음: {regular} / {bold}")
+        self.paths = {False: Path(regular), True: Path(bold)}
+        self.f = {False: pymupdf.Font(fontfile=str(regular)), True: pymupdf.Font(fontfile=str(bold))}
+
+    def width(self, text: str, size: float, bold: bool = False) -> float:
+        return self.f[bold].text_length(text, fontsize=size)
+
+    def asc(self, bold: bool = False) -> float:
+        return self.f[bold].ascender
+
+    def desc(self, bold: bool = False) -> float:
+        return -self.f[bold].descender
+
+
+def wrap(text: str, size: float, maxw: float, fonts: Fonts, bold: bool = False) -> list[str]:
+    """낱말(공백) 단위 줄바꿈, 한 낱말이 폭보다 길면 글자 단위."""
+    lines: list[str] = []
+    cur = ""
+    for word in (text or "").split():
+        trial = f"{cur} {word}" if cur else word
+        if fonts.width(trial, size, bold) <= maxw:
+            cur = trial
+            continue
+        if cur:
+            lines.append(cur)
+        cur = ""
+        for ch in word:
+            if fonts.width(cur + ch, size, bold) <= maxw or not cur:
+                cur += ch
+            else:
+                lines.append(cur)
+                cur = ch
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def fit(text: str, base: float, maxw: float, fonts: Fonts, bold: bool = False, max_lines: int = 2) -> tuple[float, list[str]]:
+    """길면 줄바꿈(max_lines까지), 더 길면 글자를 0.5pt씩 줄임(최소 9pt — 그래도 넘치면 9pt로 줄 수를 늘림)."""
+    size = base
+    while True:
+        lines = wrap(text, size, maxw, fonts, bold)
+        if len(lines) <= max_lines or size <= MIN_PT:
+            return size, lines
+        size = max(MIN_PT, size - STEP_PT)
+
+
+def layout(c: Content, cfg: dict | None = None, fonts: Fonts | None = None) -> list[Item]:
+    cfg = {**DEFAULTS, **(cfg or {})}
+    fonts = fonts or Fonts()
+    w_mm, h_mm = cfg["size_mm"]
+    m = {**DEFAULTS["margin_mm"], **(cfg.get("margin_mm") or {})}
+    W, H = float(w_mm) * MM, float(h_mm) * MM
+    R = W - float(m["right"]) * MM
+    items: list[Item] = []
+    # 오른쪽 위
+    top = float(m["top"]) * MM
+    base_y = top + fonts.asc(True) * 14
+    x = R
+    if c.category:
+        cw = fonts.width(c.category, 14, True)
+        x = R - cw
+        items.append(Item(c.category, x, base_y, 14, True))
+        x -= 3 * MM
+    items.append(Item(TITLE, x - fonts.width(TITLE, 12, True), base_y, 12, True))
+    if c.fare_ours:
+        y = base_y + fonts.desc(True) * 14 + fonts.asc() * 9 + 1.5
+        items.append(Item(FARE_LINE, R - fonts.width(FARE_LINE, 9), y, 9))
+    # 오른쪽 아래: 상호 / 전화 / 받는곳 (아래에서 위로 쌓음, 줄은 왼쪽 맞춤 상자 — 상자 오른쪽 끝 = 오른쪽 여백)
+    maxw = min(float(cfg.get("max_width_mm") or 120) * MM, R - W * 0.25)
+    blocks: list[tuple[str, float, bool]] = []
+    for text, base, bold, max_lines in ((c.name, 18, True, 2), (c.phone, 11, False, 1), (c.dest, 11, False, 2)):
+        if not text:
+            continue
+        size, lines = fit(text, base, maxw, fonts, bold, max_lines)
+        blocks += [(ln, size, bold) for ln in lines]
+    if blocks:
+        box_w = max(fonts.width(t, s, b) for t, s, b in blocks)
+        x0 = R - box_w
+        y = H - float(m["bottom"]) * MM
+        for t, s, b in reversed(blocks):
+            items.append(Item(t, x0, y - fonts.desc(b) * s, s, b))
+            y -= (fonts.asc(b) + fonts.desc(b)) * s * 1.12
+    return items
+
+
+def _new_page(cfg: dict):
+    import pymupdf
+    w_mm, h_mm = cfg["size_mm"]
+    doc = pymupdf.open()
+    page = doc.new_page(width=float(w_mm) * MM, height=float(h_mm) * MM)
+    return doc, page
+
+
+def _draw(page, items: list[Item], fonts: Fonts) -> None:
+    import pymupdf
+    page.insert_font(fontname="envr", fontfile=str(fonts.paths[False]))
+    page.insert_font(fontname="envb", fontfile=str(fonts.paths[True]))
+    for it in items:
+        page.insert_text(pymupdf.Point(it.x, it.y), it.text, fontname="envb" if it.bold else "envr",
+                         fontsize=it.size, color=(0, 0, 0))
+
+
+def _save(doc, page, path, cfg: dict) -> Path:
+    rot = int(cfg.get("rotate") or 0) % 360
+    if rot:
+        page.set_rotation(rot)
+    try:
+        doc.subset_fonts()
+    except Exception:  # noqa: BLE001
+        pass
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(path), garbage=3, deflate=True)
+    doc.close()
+    return path
+
+
+def render(c: Content, path, cfg: dict | None = None, fonts: Fonts | None = None) -> Path:
+    """봉투 1장 PDF."""
+    cfg = {**DEFAULTS, **(cfg or {})}
+    fonts = fonts or Fonts()
+    doc, page = _new_page(cfg)
+    _draw(page, layout(c, cfg, fonts), fonts)
+    return _save(doc, page, path, cfg)
+
+
+def sample_content() -> Content:
+    return Content(SAMPLE_NAME, "031-000-0000", "경기도 시흥시 견본로 123 (정왕동) 견본산업단지 1동 101호",
+                   "화물/택배", True)
+
+
+def render_test(path, cfg: dict | None = None, fonts: Fonts | None = None) -> Path:
+    """시험지: 10mm 눈금 + 모서리 글자(좌상/우상/좌하/우하) + 급지 방향 화살표 + 견본 내용(실제 배치 그대로)."""
+    cfg = {**DEFAULTS, **(cfg or {})}
+    fonts = fonts or Fonts()
+    doc, page = _new_page(cfg)
+    W, H = page.rect.width, page.rect.height
+    gray = (0.6, 0.6, 0.6)
+    w_mm, h_mm = int(cfg["size_mm"][0]), int(cfg["size_mm"][1])
+    for mm in range(0, w_mm + 1, 10):
+        page.draw_line((mm * MM, 0), (mm * MM, H), color=gray, width=0.3)
+    for mm in range(0, h_mm + 1, 10):
+        page.draw_line((0, mm * MM), (W, mm * MM), color=gray, width=0.3)
+    page.draw_rect(page.rect, color=(0, 0, 0), width=0.8)
+    items = []
+    for mm in range(10, w_mm, 10):
+        items.append(Item(str(mm), mm * MM + 1, H / 2 - 2, 6))
+    for mm in range(10, h_mm, 10):
+        items.append(Item(str(mm), 2, mm * MM - 1, 6))
+    cs = 10
+    items += [Item("좌상", 3 * MM, 3 * MM + fonts.asc(True) * cs, cs, True),
+              Item("우상", W - 3 * MM - fonts.width("우상", cs, True), 3 * MM + fonts.asc(True) * cs, cs, True),
+              Item("좌하", 3 * MM, H - 3 * MM, cs, True),
+              Item("우하", W - 3 * MM - fonts.width("우하", cs, True), H - 3 * MM, cs, True)]
+    # 급지 방향: 드라이버 '가로' = 내용을 90° 돌려 짧은 변(105mm)부터 넣음 — 보통 오른쪽 가장자리가 먼저 들어감
+    ay = H * 0.42
+    page.draw_line((W * 0.30, ay), (W * 0.58, ay), color=(0, 0, 0), width=1.2)
+    page.draw_polyline([(W * 0.56, ay - 5), (W * 0.58, ay), (W * 0.56, ay + 5)], color=(0, 0, 0), width=1.2)
+    note = "급지 방향(예상): 이 화살표 쪽 가장자리가 먼저 들어감 · 거꾸로면 envelope.rotate 180"
+    items.append(Item(note, W * 0.30, ay - 4, 7))
+    items.append(Item(f"봉투 {w_mm}x{h_mm}mm 시험 {datetime.now():%Y-%m-%d %H:%M}", W * 0.30, ay + 11, 7))
+    items += layout(sample_content(), cfg, fonts)
+    _draw(page, items, fonts)
+    return _save(doc, page, path, cfg)
+
+
+# ====================================================================== 인쇄
+def queue_exists(name: str, api=None) -> bool:
+    if not name:
+        return False
+    if api is None:
+        import win32print as api  # noqa: N813
+    try:
+        names = [p[2] for p in api.EnumPrinters(2 | 4)]   # 로컬 + 연결
+    except Exception:  # noqa: BLE001
+        return False
+    return name in names
+
+
+_state: dict = {"checked": False, "queue_ok": None, "warned": False}
+
+
+def startup_check(cfg_all: dict, api=None) -> bool:
+    """에이전트 시작 때: 두 큐 확인 → 로그. 봉투 큐가 없으면 WARNING 1줄 + 봉투 기능만 끔(명세표는 정상). → 봉투 큐 있음."""
+    st_name, env_name = printer_names(cfg_all)
+    try:
+        if api is None:
+            import win32print as api  # noqa: N813
+        default = api.GetDefaultPrinter()
+    except Exception as e:  # noqa: BLE001
+        default = f"? ({type(e).__name__})"
+    st_q = st_name or default
+    st_ok = queue_exists(st_q, api)
+    ok = queue_exists(env_name, api)
+    _state.update(checked=True, queue_ok=ok)
+    (logger.info if st_ok else logger.warning)("명세표 프린터 큐 {!r}{} {}", st_q, "" if st_name else " (기본 프린터)",
+                                               "있음" if st_ok else "없음")
+    if not cfg_of(cfg_all).get("enabled", True):
+        logger.info("봉투 기능 꺼짐 (envelope.enabled: false)")
+    elif ok:
+        logger.info("봉투 프린터 큐 {!r} 있음 → 택배 봉투 자동 출력 켜짐", env_name)
+    else:
+        logger.warning("봉투 프린터 큐 {!r} 없음 → 봉투 기능 꺼짐 (명세표는 정상) — scripts/setup_envelope_queue.py", env_name)
+        _state["warned"] = True
+    return ok
+
+
+def queue_ready(cfg_all: dict, api=None) -> bool:
+    """봉투 큐가 쓸 수 있나 — 시작 때 확인 결과, 시작 확인 없이 쓰는 CLI면 그때 확인."""
+    if not _state["checked"]:
+        _state.update(checked=True, queue_ok=queue_exists(printer_names(cfg_all)[1], api))
+    return bool(_state["queue_ok"])
+
+
+@dataclass
+class PrintResult:
+    ok: bool
+    reason: str = ""
+    summary: str = ""
+
+
+def send(pdf, queue_name: str, cfg: dict | None = None, queue=None, sender=None, wait_sec: float = 60.0) -> PrintResult:
+    """봉투 PDF → 봉투 큐 (명세표와 같은 대기열 확인: 들어왔다 빠지거나 스풀러 인쇄 수 증가 = 성공, 60초)."""
+    from gyeongri.printer import PrinterQueue, SumatraSender
+    cfg = {**DEFAULTS, **(cfg or {})}
+    try:
+        queue = queue or PrinterQueue(queue_name)
+        ready = queue.check_ready()
+        sender = sender or SumatraSender(printer=queue_name, settings=cfg.get("print_settings") or None)
+    except Exception as e:  # noqa: BLE001
+        return PrintResult(False, f"프린터 준비 실패: {type(e).__name__}: {e}"[:80])
+    if ready:
+        return PrintResult(False, f"프린터 {ready}")
+    before = queue.job_ids()
+    proc = sender.start(pdf)
+    w = queue.watch(before, timeout=wait_sec, appear_timeout=min(30.0, wait_sec))
+    rc, err = sender.finish(proc)
+    reason = w.reason if w.ok or not err else f"{w.reason} / {err}"
+    return PrintResult(w.ok, reason, w.summary())
+
+
+def pdf_path(cfg: dict, no: str, name: str, now: datetime | None = None) -> Path:
+    base = Path(cfg.get("pdf_dir") or "data/envelopes")
+    base = base if base.is_absolute() else ROOT / base
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", name or "봉투").strip("_")[:40]
+    return base / f"{(now or datetime.now()):%Y%m}" / f"{no}_{safe}.pdf"
+
+
+# ====================================================================== 명세표 인쇄 뒤 (print_flow.finish 가 부름)
+BLOCK_COLUMNS = {"client_text": "TEXT", "envelope_at": "TEXT", "envelope_status": "TEXT"}
+_book: AddressBook | None = None
+_master = None
+
+
+def address_book(cfg_all: dict) -> AddressBook:
+    global _book
+    if _book is None:
+        _book = AddressBook(sheet_loader(cfg_all), ttl=float(cfg_of(cfg_all).get("cache_sec") or 300))
+    return _book
+
+
+def client_master(con):
+    """거래처 정규화·별칭 (watcher 와 같은 것) — 실패하면 None (그때는 글자 키만)."""
+    global _master
+    if _master is None:
+        try:
+            import watcher
+            rules = watcher.load_client_rules(watcher.ALIASES_YAML)
+            _master = watcher.load_client_master(con, rules=rules)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("봉투 매칭용 거래처 마스터 못 읽음 — 글자 키만: {}", e)
+            return None
+    return _master
+
+
+def _block_info(con, block: dict) -> dict:
+    try:
+        r = con.execute("SELECT client_text, envelope_at, envelope_status FROM issue_file_blocks WHERE block_id=?",
+                        (block["block_id"],)).fetchone()
+    except Exception:  # noqa: BLE001 — 칸 없음(옛 DB)
+        r = None
+    return {"client_text": (r[0] if r else None) or "", "envelope_at": r[1] if r else None,
+            "envelope_status": r[2] if r else None}
+
+
+def _record(con, block_id: str, status: str, at: str | None = None) -> None:
+    try:
+        con.execute("UPDATE issue_file_blocks SET envelope_status=?, envelope_at=COALESCE(?, envelope_at)"
+                    " WHERE block_id=?", (status, at, block_id))
+        con.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("봉투 기록 실패 {}: {}", block_id, e)
+
+
+def basis_mark(at: datetime) -> str:
+    return f"[봉투 {at:%H:%M}]"
+
+
+def _label(block: dict) -> str:
+    return f"{block.get('client') or '?'} {int(block.get('total') or 0):,}"
+
+
+def after_print(con, cfg_all: dict, blocks: list[dict], wss: dict | None = None, *, book: AddressBook | None = None,
+                master=None, sender=None, queue=None, notify: bool = True, now=None, write=None) -> list[dict]:
+    """인쇄 확인된 명세표 묶음들 → 트리거면 봉투 1장씩. 어떤 예외도 밖으로 안 냄 (명세표 흐름은 그대로).
+    → [{no, kind, ok, note, mark, pdf, reason}]. write(con, cfg_all, marks, wss) = 시트 쓰기 (테스트는 가짜)."""
+    try:
+        return _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("봉투 처리 예외 — 명세표는 정상: {}", e)
+        return []
+
+
+def _after_print(con, cfg_all, blocks, wss, book, master, sender, queue, notify, now, write) -> list[dict]:
+    import notifier
+    ec = cfg_of(cfg_all)
+    if not ec.get("enabled", True) or not blocks:
+        return []
+    if not queue_ready(cfg_all):
+        return []
+    book = book or address_book(cfg_all)
+    rows, state = book.get()
+    if state == "missing" or rows is None:
+        return []
+    master = master if master is not None else client_master(con)
+    _, env_queue = printer_names(cfg_all)
+    out, marks = [], []
+    for b in blocks:
+        info = _block_info(con, b)
+        if info["envelope_at"]:
+            logger.info("봉투 {} 이미 출력({}) — 다시 안 뽑음", b["no"], info["envelope_at"])
+            continue
+        text = info["client_text"] or b.get("client") or ""
+        _, marked = strip_delivery(text)
+        d = decide(find_rows(rows, text, b.get("client"), master), marked)
+        res = {"no": b["no"], "kind": d.kind, "ok": False, "note": "", "mark": "", "pdf": "", "reason": ""}
+        if d.kind == "none":
+            continue
+        head = (b.get("row_ids") or [None])[0]
+        if d.kind in ("missing", "multi"):
+            res["note"] = d.note
+            where = ", ".join(f"{m.row.rownum}행 {m.row.client}" for m in d.matches)
+            logger.warning("봉투 {} {} {!r} → {}{}", b["no"], _label(b), text, d.note, f" ({where})" if where else "")
+            _record(con, b["block_id"], d.kind)
+            if notify:
+                notifier.upload_failed(f"{notifier.PREFIX} {d.note}: {_label(b)}")
+            marks.append({"block": b, "row_id": head, "note": d.note})
+            out.append(res)
+            continue
+        try:   # 감시견(hangwatch)에 장마다 소식 — 봉투 실패는 장마다 최대 60초
+            import hangwatch
+            hangwatch.progress(f"봉투 {b['no']}")
+        except Exception:  # noqa: BLE001
+            pass
+        c = content_for(d.match)
+        at = now or datetime.now()
+        try:
+            pdf = render(c, pdf_path(ec, b["no"], c.name, at), ec)
+            res["pdf"] = str(pdf)
+            pr = send(pdf, env_queue, ec, queue=queue, sender=sender)
+        except Exception as e:  # noqa: BLE001
+            pr = PrintResult(False, f"봉투 만들기 실패: {type(e).__name__}: {e}"[:80])
+        res["ok"], res["reason"] = pr.ok, pr.reason
+        if pr.ok:
+            res["mark"] = basis_mark(at)
+            logger.info("봉투 {} {} → {} ({} / {}) {}", b["no"], _label(b), c.name, c.dest, c.phone, pr.summary)
+            _record(con, b["block_id"], "ok", at.isoformat(timespec="seconds"))
+            marks.append({"block": b, "row_id": head, "basis": res["mark"]})
+        else:
+            res["note"] = NOTE_FAIL
+            logger.warning("봉투 인쇄 실패 {} {}: {} {}", b["no"], _label(b), pr.reason, pr.summary)
+            _record(con, b["block_id"], "fail")
+            if notify:
+                notifier.upload_failed(f"{notifier.PREFIX} 봉투 인쇄 실패({pr.reason}) — 직접 출력: {c.name} ({_label(b)})")
+            marks.append({"block": b, "row_id": head, "note": NOTE_FAIL})
+        out.append(res)
+    if marks:
+        try:
+            (write or write_marks)(con, cfg_all, marks, wss)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("봉투 표시 시트 쓰기 실패 — 봉투는 처리됨: {}", e)
+    return out
+
+
+def write_marks(con, cfg_all: dict, marks: list[dict], wss: dict | None = None, gc=None) -> int:
+    """묶음 첫 행: 상태 끝 안내(지금 명세표발행완료/인쇄완료일 때만) / 산출근거 맨 앞 '[봉투 HH:MM]'.
+    SheetWriter(쓰기 직전 다시 읽고 row_id로 옮겨 씀)에 '지금 칸 글 → 새 글' 함수로 넣음."""
+    from watcher import ISSUED_STATES, SheetWriter, put_envelope_mark, sheets_client, split_status, status_cell
+    n = 0
+    by_sheet: dict[tuple, list[dict]] = {}
+    for m in marks:
+        if m.get("row_id"):
+            by_sheet.setdefault((m["block"]["sheet"], m["block"]["tab"]), []).append(m)
+    for (key, tab), ms in by_sheet.items():
+        scfg = cfg_all["sheets"][key]
+        cols = scfg["columns"]
+        writer = SheetWriter(cols, scfg["data_start_row"], scfg["hash_columns"], label=key, check=scfg,
+                             ai_value=cfg_all["common"].get("author_ai_value", "AI"))
+        gid = None
+        for m in ms:
+            r = con.execute("SELECT row_number, tab_gid FROM rows WHERE row_id=?", (m["row_id"],)).fetchone()
+            if r is None:
+                continue
+            rownum, gid = r[0], r[1] or gid
+            if m.get("note"):
+                note = m["note"]
+
+                def st(cur, note=note):
+                    s, _ = split_status(cur, ISSUED_STATES)
+                    return status_cell(s, note) if s in ISSUED_STATES else None
+                writer.add(rownum, "status", st, [], row_id=m["row_id"])
+            if m.get("basis") and "basis" in cols:
+                writer.add(rownum, "basis", lambda cur, mk=m["basis"]: put_envelope_mark(cur, mk), [],
+                           row_id=m["row_id"])
+        if not writer.items:
+            continue
+        ws = (wss or {}).get(key)
+        if ws is None or getattr(ws, "title", tab) != tab:
+            gc = gc or sheets_client(cfg_all["common"]["credentials_file"])
+            sh = gc.open_by_key(scfg["spreadsheet_id"])
+            ws = sh.get_worksheet_by_id(int(gid)) if gid else sh.worksheet(tab)
+        n += writer.flush(ws)
+    return n
+
+
+def count_today(con, day) -> int:
+    """일일 요약 '봉투 N장'."""
+    try:
+        return con.execute("SELECT COUNT(*) FROM issue_file_blocks WHERE envelope_status='ok' AND envelope_at LIKE ?",
+                           (day.isoformat() + "%",)).fetchone()[0]
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+# ====================================================================== CLI
+def cmd_test(cfg_all: dict, size: str | None = None, pdf_only: bool = False) -> int:
+    ec = cfg_of(cfg_all)
+    if size:
+        try:
+            w, h = (float(v) for v in size.lower().split("x"))
+            ec["size_mm"] = [w, h]
+        except ValueError:
+            print(f"--size 형식: 220x105 (받은 값 {size!r})")
+            return 2
+    path = ROOT / "data" / "probe" / f"envelope_test_{datetime.now():%Y%m%d_%H%M%S}.pdf"
+    render_test(path, ec)
+    print(f"봉투 시험지 {path} ({ec['size_mm'][0]:g}x{ec['size_mm'][1]:g}mm, 여백 {ec['margin_mm']}, 회전 {ec['rotate']})")
+    try:
+        from gyeongri.stamp import render_png
+        png = render_png(path, path.with_suffix(".png"))
+        print(f"미리보기 {png}")
+    except Exception as e:  # noqa: BLE001
+        print(f"미리보기 PNG 실패: {e}")
+    if pdf_only:
+        return 0
+    return _print_cli(cfg_all, path, ec)
+
+
+def _print_cli(cfg_all: dict, pdf: Path, ec: dict) -> int:
+    from gyeongri import web as gw
+    if gw.headless_session():
+        import desktop_run
+        print(desktop_run.hint("envelope test"))
+        return 1
+    _, q = printer_names(cfg_all)
+    if not queue_exists(q):
+        print(f"봉투 프린터 큐 {q!r} 없음 — python scripts/setup_envelope_queue.py")
+        return 1
+    pr = send(pdf, q, ec)
+    print(f"인쇄 {'성공' if pr.ok else '실패(' + pr.reason + ')'} — 큐 {q!r} {pr.summary}")
+    return 0 if pr.ok else 1
+
+
+def cmd_print(cfg_all: dict, con, client: str, pdf_only: bool = False) -> int:
+    """수동: 택배주소 탭에서 거래처를 찾아 봉투 1장 (트리거 확인 없이)."""
+    ec = cfg_of(cfg_all)
+    rows, state = AddressBook(sheet_loader(cfg_all), ttl=0).get()
+    if rows is None:
+        print(f"택배주소 탭 읽기 {state} — 봉투 안 뽑음")
+        return 1
+    master = client_master(con)
+    official = None
+    if master is not None:
+        res = master.resolve_full(strip_delivery(client)[0])
+        official = res.name if res.hold is None else None
+    ms = find_rows(rows, client, official, master)
+    if len(ms) != 1:
+        print(f"{client!r}: 택배주소 탭 {len(ms)}행 맞음 — 정확히 1행이어야 함"
+              + "".join(f"\n  {m.row.rownum}행 {m.row.client}" for m in ms))
+        return 1
+    c = content_for(ms[0])
+    path = pdf_path(ec, "manual", c.name)
+    render(c, path, ec)
+    print(f"{ms[0].row.rownum}행 {ms[0].row.client!r} → 상호 {c.name!r} / 전화 {c.phone!r} / 받는곳 {c.dest!r} / "
+          f"구분 {c.category!r}{' / 운임 우리부담' if c.fare_ours else ''}\n봉투 {path}")
+    if pdf_only:
+        return 0
+    return _print_cli(cfg_all, path, ec)

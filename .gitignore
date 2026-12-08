@@ -29,5 +29,6 @@ tools/SumatraPDF.tmp
 tools/SumatraPDF-settings.txt
 tools/sumatrapdfcache/
 data/printed/
+data/envelopes/
 data/desktop_run/
 data/print_tmp/

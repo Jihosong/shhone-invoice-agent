@@ -283,6 +283,8 @@ gyeongri:
     path:
       - [기능버튼, 인쇄, 거래명세표 인쇄, "전체@#layer_print_1"]
     row_checkbox: "tr#dataOneRow input[type=checkbox]"
+    statement_printer: ""            # 명세표 프린터 큐 (SumatraPDF -print-to "<큐>"). 비면 윈도우 기본 프린터
+    envelope_printer: SHHONE-봉투     # 택배 봉투 프린터 큐 (scripts/setup_envelope_queue.py 가 만듦). 없으면 봉투 기능만 꺼짐
   list:                              # 매출거래명세표 목록 (2026-11-29 탐색)
     row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON: TRANS_STAT_SEQ(=명세표번호) · REGS_DATE · BUYR_CORP_NO ·
                                            #   SUM_AMT · DTL_CNT(품목 줄 수) · COLOR_NM · SELR_CHRG_NM(공급자 담당자) …
@@ -326,3 +328,19 @@ gyeongri:
   #   글꼴이 없으면 원본 인쇄 + WARNING. right_mm = 쪽 오른쪽 끝에서 글자 오른쪽 끝까지, top_mm = 쪽 위에서 글자 상자 위까지.
   #   확인: agent.py gyeongri stamp-sample (인쇄 없이 data/probe/stamp_sample.png) / print-test (시험지에도 같은 스탬프)
   stamp: {enabled: true, font_pt: 22, right_mm: 7, top_mm: 10}
+
+# 택배 봉투 자동 출력 (envelope.py) — 명세표 인쇄 성공(명세표인쇄완료(AI)) 직후, 택배 건이면 봉투 프린터(gyeongri.print.
+#   envelope_printer)에서 받는 곳이 찍힌 봉투 1장. 트리거: 현황표 거래처 칸 '(택배)'/'택배' 표기 또는 택배주소 탭 택배확실='확실'.
+#   주소록 = 임가공 시트 '택배주소' 탭 (1행 머리글: 거래처|배송방법|받는곳|전화|운임|메모|택배확실|봉투상호 — 머리글 글자로 찾음).
+#   맞추기: agent.py envelope test (10mm 눈금 시험지) → margin_mm·rotate 조정. 이 절을 지우거나 enabled: false 면 꺼짐.
+envelope:
+  enabled: true
+  size_mm: [220, 105]                # 가로 x 세로
+  margin_mm: {right: 7, top: 8, bottom: 10}
+  rotate: 0                          # 0 / 180 (봉투에 거꾸로 찍히면 180)
+  max_width_mm: 120                  # 오른쪽 아래 받는 곳 글자 최대 폭 (넘으면 줄바꿈 → 글자 축소, 최소 9pt)
+  address_sheet: imgagong
+  address_tab: 택배주소
+  cache_sec: 300                     # 탭 캐시 (읽기 실패면 지난 캐시)
+  pdf_dir: data/envelopes            # 봉투 PDF 보관 <pdf_dir>/YYYYMM/<명세표번호>_<상호>.pdf
+  print_settings: noscale            # SumatraPDF -print-settings (1:1)

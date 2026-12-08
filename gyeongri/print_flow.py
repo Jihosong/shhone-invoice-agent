@@ -76,7 +76,7 @@ def finish(con: sqlite3.Connection, cfg: dict, web, results: list[dict], blocks:
     from watcher import ST_PRINTED
     ok = [r["no"] for r in results if r.get("ok")]
     fail = [(r["no"], r.get("reason") or "알 수 없음") for r in results if not r.get("ok")]
-    out = {"ok": ok, "fail": fail, "color_ok": True, "color_fail": [], "messages": []}
+    out = {"ok": ok, "fail": fail, "color_ok": True, "color_fail": [], "messages": [], "envelopes": []}
     if ok:
         record.record_printed(con, ok)       # 인쇄 확인 즉시 — 뒤에서 무엇이 실패해도 다시 인쇄하지 않게
         mine = [blocks[n] for n in ok if n in blocks]
@@ -87,6 +87,9 @@ def finish(con: sqlite3.Connection, cfg: dict, web, results: list[dict], blocks:
                     logger.info("인쇄 완료 시트 {} {}", sheet, ", ".join(f"{a}={v}" for a, v in cs) or "쓴 셀 없음")
             except Exception as e:  # noqa: BLE001
                 logger.exception("인쇄 완료 시트 쓰기 실패 — DB엔 기록됨: {}", e)
+        if mine:   # 택배 봉투 (envelope.py) — 명세표인쇄완료 직후, 트리거면 봉투 1장. 실패해도 명세표 흐름은 그대로
+            import envelope
+            out["envelopes"] = envelope.after_print(con, cfg, mine, wss=wss, notify=notify)
         _, bad = apply_color(con, cfg, web, ok, {n: blocks[n]["block_date"] for n in ok if n in blocks})
         out["color_ok"], out["color_fail"] = not bad, bad
         if bad:
