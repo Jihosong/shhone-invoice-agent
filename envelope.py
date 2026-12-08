@@ -5,10 +5,11 @@
   읽힘). 프린터가 봉투를 용지함 가운데로 물리는 자리를 종이 좌표로 그대로 맞추기 위함 — 사용자 지정 용지로는 종이 밖으로
   못 옮김. 아래 여백·회전은 봉투 사각형 안 기준. 설정(sheets.yaml envelope:)은 봉투마다 다시 읽음(재시작 없이 다음 봉투부터).
   봉투 내용 (맑은 고딕, 봉투를 가로로 놓고 본 기준). 왼쪽 위는 봉투에 이미 인쇄돼 있으니 비움.
-  오른쪽 위   "거래명세표 재중"(12pt 굵게) + 같은 줄 오른쪽 구분 글자(14pt 굵게: 용달 / 화물/택배 / 그 외 배송방법 값)
-              운임 '우리부담'이면 아래 9pt "운임 삼화호닝 부담"
-  오른쪽 아래 상호(18pt 굵게) / 전화(첫 번호만, 11pt) / 받는곳(11pt — 배송방법 화물인데 '경동'이 없으면 '경동 ' 앞에)
-              길면 줄바꿈, 더 길면 글자 축소(최소 9pt). 여백 envelope.margin_mm, 회전 envelope.rotate(0/180).
+  오른쪽 위 (세 줄, 오른쪽 정렬)  "거래명세표 재중" 12pt 굵게 / 구분 글자 9pt(용달 / 화물/택배 / 그 외 배송방법 값) /
+              운임 '우리부담'일 때만 9pt "운임 삼화호닝 부담"
+  오른쪽 아래 (두 줄, 오른쪽 정렬, 같은 크기 18pt 굵게)  "<상호> (<전화 첫 번호>)" / 받는곳(배송방법 화물인데 '경동'이
+              없으면 '경동 ' 앞에). 한 줄이 봉투 폭 - 좌우 여백을 넘으면 두 줄 함께 축소(최소 12pt), 그래도 넘치면 주소만
+              줄바꿈. 여백 envelope.margin_mm, 회전 envelope.rotate(0/180). 인쇄본에는 보조 선·글자 없음(시험지만 눈금).
 
 주소록: 임가공 시트 '택배주소' 탭(1행 머리글, 2행부터). 열은 머리글 글자로 찾는다(사람이 열을 옮겨도 됨):
   거래처 | 배송방법 | 받는곳 | 전화 | 운임 | 메모 | 택배확실 | 봉투상호(선택). 5분 캐시, 읽기 실패면 지난 캐시,
@@ -44,17 +45,19 @@ DEFAULTS = {
     "size_mm": [220, 105],                 # 봉투 가로 x 세로 (가로로 놓고 본 기준)
     "paper_mm": [210, 297],                # 인쇄 지면 = A4 세로 (폭 x 길이, 급지 방향)
     "origin_mm": {"x": 52.5, "y": 0},      # 지면 위 봉투 자리 왼쪽 위 (봉투 폭 105 x 길이 220이 세로로 놓임)
-    "margin_mm": {"right": 7, "top": 8, "bottom": 10},
+    "margin_mm": {"left": 10, "right": 7, "top": 8, "bottom": 10},   # 오른쪽 아래 줄 폭 = 봉투 폭 - left - right
     "rotate": 0,                           # 0 / 180 (봉투 자리 안에서 — 봉투가 거꾸로 나오면 180)
-    "max_width_mm": 120,                   # 오른쪽 아래 받는 곳 글자 최대 폭
     "address_sheet": "imgagong",           # 주소록이 있는 시트 (sheets.yaml sheets: 키)
     "address_tab": "택배주소",
     "cache_sec": 300,
     "pdf_dir": "data/envelopes",
     "print_settings": "noscale",           # SumatraPDF -print-settings (봉투는 1:1)
 }
-MIN_PT = 9.0
 STEP_PT = 0.5
+TITLE_PT = 12.0          # 오른쪽 위 '거래명세표 재중' (굵게)
+SMALL_PT = 9.0           # 오른쪽 위 구분·운임 줄
+BOTTOM_PT = 18.0         # 오른쪽 아래 상호줄·받는곳 (굵게, 같은 크기)
+BOTTOM_MIN_PT = 12.0
 TITLE = "거래명세표 재중"
 FARE_LINE = "운임 삼화호닝 부담"
 SAMPLE_NAME = "견본거래처(주)"
@@ -459,17 +462,23 @@ def wrap(text: str, size: float, maxw: float, fonts: Fonts, bold: bool = False) 
     return lines
 
 
-def fit(text: str, base: float, maxw: float, fonts: Fonts, bold: bool = False, max_lines: int = 2) -> tuple[float, list[str]]:
-    """길면 줄바꿈(max_lines까지), 더 길면 글자를 0.5pt씩 줄임(최소 9pt — 그래도 넘치면 9pt로 줄 수를 늘림)."""
-    size = base
-    while True:
-        lines = wrap(text, size, maxw, fonts, bold)
-        if len(lines) <= max_lines or size <= MIN_PT:
-            return size, lines
-        size = max(MIN_PT, size - STEP_PT)
+def name_line(c: Content) -> str:
+    """오른쪽 아래 1줄: '<상호> (<전화 첫 번호>)' — 전화 없으면 상호만."""
+    return f"{c.name} ({c.phone})" if c.phone else c.name
+
+
+def fit_bottom(lines: list[str], maxw: float, fonts: Fonts) -> tuple[float, list[list[str]]]:
+    """오른쪽 아래 줄들(상호줄, 받는곳)을 모두 같은 크기·굵게: 18pt에서 한 줄이라도 폭을 넘으면 0.5pt씩 함께 줄임
+    (최소 12pt). 12pt에서도 넘치면 주소(마지막 줄)만 줄바꿈 — 상호줄은 그래도 넘칠 때만(드묾) 안전하게 줄바꿈."""
+    size = BOTTOM_PT
+    while size > BOTTOM_MIN_PT and any(fonts.width(t, size, True) > maxw for t in lines):
+        size = max(BOTTOM_MIN_PT, size - STEP_PT)
+    out = [[t] if fonts.width(t, size, True) <= maxw else wrap(t, size, maxw, fonts, True) for t in lines]
+    return size, out
 
 
 def layout(c: Content, cfg: dict | None = None, fonts: Fonts | None = None) -> list[Item]:
+    """봉투 내용만 (보조 선·글자 없음). 모든 줄 오른쪽 정렬 (오른쪽 끝 = 봉투 폭 - 오른쪽 여백)."""
     cfg = {**DEFAULTS, **(cfg or {})}
     fonts = fonts or Fonts()
     w_mm, h_mm = cfg["size_mm"]
@@ -477,34 +486,30 @@ def layout(c: Content, cfg: dict | None = None, fonts: Fonts | None = None) -> l
     W, H = float(w_mm) * MM, float(h_mm) * MM
     R = W - float(m["right"]) * MM
     items: list[Item] = []
-    # 오른쪽 위
-    top = float(m["top"]) * MM
-    base_y = top + fonts.asc(True) * 14
-    x = R
+
+    def right(text, y, size, bold):
+        items.append(Item(text, R - fonts.width(text, size, bold), y, size, bold))
+
+    # 오른쪽 위 (위에서 아래로): 거래명세표 재중 12 굵게 / 구분 9 / 운임 우리부담이면 9
+    top = [(TITLE, TITLE_PT, True)]
     if c.category:
-        cw = fonts.width(c.category, 14, True)
-        x = R - cw
-        items.append(Item(c.category, x, base_y, 14, True))
-        x -= 3 * MM
-    items.append(Item(TITLE, x - fonts.width(TITLE, 12, True), base_y, 12, True))
+        top.append((c.category, SMALL_PT, False))
     if c.fare_ours:
-        y = base_y + fonts.desc(True) * 14 + fonts.asc() * 9 + 1.5
-        items.append(Item(FARE_LINE, R - fonts.width(FARE_LINE, 9), y, 9))
-    # 오른쪽 아래: 상호 / 전화 / 받는곳 (아래에서 위로 쌓음, 줄은 왼쪽 맞춤 상자 — 상자 오른쪽 끝 = 오른쪽 여백)
-    maxw = min(float(cfg.get("max_width_mm") or 120) * MM, R - W * 0.25)
-    blocks: list[tuple[str, float, bool]] = []
-    for text, base, bold, max_lines in ((c.name, 18, True, 2), (c.phone, 11, False, 1), (c.dest, 11, False, 2)):
-        if not text:
-            continue
-        size, lines = fit(text, base, maxw, fonts, bold, max_lines)
-        blocks += [(ln, size, bold) for ln in lines]
-    if blocks:
-        box_w = max(fonts.width(t, s, b) for t, s, b in blocks)
-        x0 = R - box_w
+        top.append((FARE_LINE, SMALL_PT, False))
+    y = float(m["top"]) * MM
+    for t, s, b in top:
+        y += fonts.asc(b) * s
+        right(t, y, s, b)
+        y += fonts.desc(b) * s + 1.2
+    # 오른쪽 아래 (아래에서 위로 쌓음): '<상호> (<전화>)' / 받는곳 — 같은 크기 굵게
+    maxw = W - float(m["left"]) * MM - float(m["right"]) * MM
+    texts = [t for t in (name_line(c), c.dest) if t]
+    if texts:
+        size, wrapped = fit_bottom(texts, maxw, fonts)
         y = H - float(m["bottom"]) * MM
-        for t, s, b in reversed(blocks):
-            items.append(Item(t, x0, y - fonts.desc(b) * s, s, b))
-            y -= (fonts.asc(b) + fonts.desc(b)) * s * 1.12
+        for ln in reversed([ln for grp in wrapped for ln in grp]):
+            right(ln, y - fonts.desc(True) * size, size, True)
+            y -= (fonts.asc(True) + fonts.desc(True)) * size * 1.08
     return items
 
 

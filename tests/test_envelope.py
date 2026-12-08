@@ -1,7 +1,8 @@
 """택배 봉투 자동 출력 (envelope.py) — 프린터·시트는 가짜.
 
 트리거 3경우(표기/확실/둘 다 아님), 표기 떼고 매칭, 괄호 이름 매칭, 봉투상호 우선, 0행·2행, 경동 접두, 전화 첫 번째,
-구분 글자, 우리부담 문구, 긴 주소 축소, 회전, 큐 없음·탭 없음·캐시 실패 시 명세표 정상, 상태 안내·[봉투 HH:MM] 유지.
+구분 글자, 우리부담 문구, 오른쪽 위 세 줄·오른쪽 아래 두 줄 배치, 긴 줄 함께 축소(최소 12pt)→주소만 줄바꿈,
+인쇄본(수동·자동)에 보조 선·글자 없음, 회전, 큐 없음·탭 없음·캐시 실패 시 명세표 정상, 상태 안내·[봉투 HH:MM] 유지.
 """
 import sqlite3
 from datetime import date, datetime
@@ -145,36 +146,56 @@ def test_kyungdong_prefix_phone_category_fare():
         "인창기업(코리아나까조)", "051-222-3333", "경동 부산 사상", "화물/택배", True)
 
 
-@needs_fonts
-def test_layout_top_right_and_fare_line():
-    cfg = dict(ev.DEFAULTS)
-    items = ev.layout(ev.Content("케이브레이커", "031-1", "안산", "화물/택배", True), cfg)
-    texts = {i.text: i for i in items}
-    W = 220 * ev.MM
-    assert texts["거래명세표 재중"].size == 12 and texts["거래명세표 재중"].bold
-    assert texts["화물/택배"].size == 14 and texts["화물/택배"].y == texts["거래명세표 재중"].y   # 같은 줄
-    assert texts["화물/택배"].x > texts["거래명세표 재중"].x
-    assert texts["운임 삼화호닝 부담"].size == 9 and texts["운임 삼화호닝 부담"].y > texts["화물/택배"].y
-    assert texts["케이브레이커"].size == 18 and texts["031-1"].size == 11 and texts["안산"].size == 11
-    assert texts["케이브레이커"].y < texts["031-1"].y < texts["안산"].y            # 상호/전화/받는곳 순
-    assert all(i.x >= W * 0.25 for i in items)                                      # 왼쪽 위(인쇄돼 있음) 비움
-    no_fare = ev.layout(ev.Content("가", "1", "주소", "용달", False), cfg)
-    assert "운임 삼화호닝 부담" not in {i.text for i in no_fare} and "용달" in {i.text for i in no_fare}
+def _bottom_right():
+    return (220 - 7) * ev.MM
 
 
 @needs_fonts
-def test_long_address_wraps_then_shrinks_min_9pt():
+def test_layout_top_right_three_lines_right_aligned():
     fonts = ev.Fonts()
-    maxw = 120 * ev.MM
-    mid = "경기도 안산시 단원구 성곡동 반월국가산업단지 " * 2
-    size, lines = ev.fit(mid, 11, maxw, fonts)
-    assert size == 11 and len(lines) == 2                     # 줄바꿈으로 충분
-    huge = "경기도 안산시 단원구 성곡동 반월국가산업단지 123블록 45롯트 " * 4
-    size, lines = ev.fit(huge, 11, maxw, fonts)
-    assert ev.MIN_PT <= size < 11
-    items = ev.layout(ev.Content("가", "1", huge, "", False), dict(ev.DEFAULTS), fonts)
-    right = 220 * ev.MM - 7 * ev.MM
-    assert all(i.size >= ev.MIN_PT and i.x + fonts.width(i.text, i.size, i.bold) <= right + 0.5 for i in items)
+    items = ev.layout(ev.Content("케이브레이커", "031-1", "안산", "화물/택배", True), {}, fonts)
+    t = {i.text: i for i in items}
+    W, R = 220 * ev.MM, _bottom_right()
+    title, cat, fare = t["거래명세표 재중"], t["화물/택배"], t["운임 삼화호닝 부담"]
+    assert (title.size, title.bold) == (12, True)
+    assert (cat.size, cat.bold) == (9, False) and (fare.size, fare.bold) == (9, False)
+    assert title.y < cat.y < fare.y                                                   # 세 줄, 위에서 아래로
+    assert all(abs(i.x + fonts.width(i.text, i.size, i.bold) - R) < 0.01 for i in items)   # 모두 오른쪽 정렬
+    assert all(i.x >= W * 0.25 for i in items)                                        # 왼쪽 위(인쇄돼 있음) 비움
+    no_fare = {i.text for i in ev.layout(ev.Content("가", "1", "주소", "용달", False), {}, fonts)}
+    assert "운임 삼화호닝 부담" not in no_fare and "용달" in no_fare
+    no_cat = ev.layout(ev.Content("가", "1", "주소", "", False), {}, fonts)
+    assert [i.text for i in no_cat if i.size != 18] == ["거래명세표 재중"]
+
+
+@needs_fonts
+def test_layout_bottom_right_name_phone_then_dest_same_18pt_bold():
+    items = ev.layout(ev.Content("케이브레이커", "031-111-2222", "경동 부산 사상", "화물/택배", True), {})
+    t = {i.text: i for i in items}
+    name, dest = t["케이브레이커 (031-111-2222)"], t["경동 부산 사상"]
+    assert (name.size, name.bold) == (dest.size, dest.bold) == (18, True)
+    assert name.y < dest.y and name.y > t["운임 삼화호닝 부담"].y                     # 상호줄 위, 받는곳 아래
+    assert "031-111-2222" not in t and "케이브레이커" not in t                          # 전화 따로 줄 없음
+    assert ev.name_line(ev.Content("가", "")) == "가"                                    # 전화 없으면 상호만
+
+
+@needs_fonts
+def test_long_line_shrinks_both_lines_equally_min_12_then_wraps_address_only():
+    fonts = ev.Fonts()
+    maxw = (220 - 10 - 7) * ev.MM                                                       # 봉투 폭 - 좌우 여백
+    mid = "경기도 안산시 단원구 성곡동 반월국가산업단지 123블록 45롯트 678-9 위드테크 2층"
+    assert fonts.width(mid, 18, True) > maxw >= fonts.width(mid, 12, True)
+    items = ev.layout(ev.Content("가나", "1", mid), {}, fonts)
+    assert len(items) == 3 and len({i.size for i in items if i.text != ev.TITLE}) == 1   # 두 줄 같은 크기
+    size = items[-1].size
+    assert 12 <= size < 18 and fonts.width(mid, size, True) <= maxw < fonts.width(mid, size + ev.STEP_PT, True)
+    huge = mid + " 공장동 뒤편 경비실 옆 출입구 들어가서 왼쪽 세 번째 건물"
+    items = ev.layout(ev.Content("가나", "1", huge), {}, fonts)
+    bottom = [i for i in items if i.text != ev.TITLE]
+    assert {i.size for i in bottom} == {12} and bottom[-1].text == "가나 (1)"            # 상호줄 그대로 한 줄
+    assert len(bottom) == 3 and " ".join(i.text for i in reversed(bottom[:-1])) == huge   # 주소만 두 줄
+    R = _bottom_right()
+    assert all(i.x + fonts.width(i.text, i.size, i.bold) <= R + 0.01 and i.x >= 10 * ev.MM - 0.01 for i in items)
 
 
 def _lines(page):
@@ -212,16 +233,59 @@ def test_render_a4_portrait_content_rotated_inside_envelope_rect(tmp_path, rot):
         assert page.rotation == 0
         assert round(page.mediabox.width / ev.MM) == 210 and round(page.mediabox.height / ev.MM) == 297
         lines = _lines(page)
-        assert "케이브레이커" in lines
+        assert "케이브레이커 (031-1)" in lines
         x0, y0, x1, y1 = 40 * ev.MM, 5 * ev.MM, 145 * ev.MM, 225 * ev.MM
         for d, (bx0, by0, bx1, by1) in lines.values():
             assert d == ((0.0, -1.0) if rot == 0 else (0.0, 1.0))           # 봉투 긴 변 방향으로 읽힘
             assert x0 - 1 <= bx0 and bx1 <= x1 + 1 and y0 - 1 <= by0 and by1 <= y1 + 1
         # rotate 0: 받는 곳(봉투 오른쪽 아래) → 지면 사각형 오른쪽(봉투 아래쪽)·위쪽(봉투 오른쪽)
-        bx = lines["케이브레이커"][1]
+        bx = lines["케이브레이커 (031-1)"][1]
         cx, cy = (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2
         mid_x, mid_y = (x0 + x1) / 2, (y0 + y1) / 2
         assert (cx > mid_x and cy < mid_y) if rot == 0 else (cx < mid_x and cy > mid_y)
+
+
+def _only_content(pdf, expected):
+    """봉투 인쇄본: 선·도형 하나 없고, 글은 봉투 내용 줄뿐 (눈금·좌표·설명·점선 없음)."""
+    import pymupdf
+    with pymupdf.open(str(pdf)) as doc:
+        assert len(doc) == 1
+        page = doc[0]
+        assert page.get_drawings() == [] and page.get_images() == []
+        assert set(_lines(page)) == set(expected)
+
+
+EXPECT_WITH = ["거래명세표 재중", "화물/택배", "위드테크 (031-111-2222)", "경기도 안산시 단원구 1-2"]
+
+
+@needs_fonts
+def test_print_pdf_has_no_guides(tmp_path):
+    c = ev.content_for(match("코리아나까조")[0])
+    p = ev.render(c, tmp_path / "e.pdf", {"origin_mm": {"x": 52.5, "y": 10}})
+    _only_content(p, ["거래명세표 재중", "화물/택배", "운임 삼화호닝 부담", "인창기업(코리아나까조) (051-222-3333)",
+                      "경동 부산 사상"])
+
+
+@needs_fonts
+def test_auto_print_envelope_has_no_guides(monkeypatch, tmp_path):
+    sent = []
+    ev._state.update(checked=True, queue_ok=True)
+    monkeypatch.setattr(ev, "pdf_path", lambda cfg, no, name, now=None: tmp_path / f"{no}.pdf")
+    monkeypatch.setattr(ev, "send", lambda pdf, q, cfg=None, queue=None, sender=None:
+                        sent.append(Path(pdf)) or ev.PrintResult(True, "", "요약"))
+    out = ev.after_print(_db(), CFG, [_block()], book=Book(), master=None, now=datetime(2026, 12, 8, 14, 5),
+                         write=lambda *a: None)
+    assert out[0]["ok"] and len(sent) == 1
+    _only_content(sent[0], EXPECT_WITH)
+
+
+@needs_fonts
+def test_manual_envelope_print_has_no_guides(monkeypatch, tmp_path):
+    monkeypatch.setattr(ev, "sheet_loader", lambda cfg_all, gc=None: lambda: VALUES)
+    monkeypatch.setattr(ev, "client_master", lambda con: None)
+    monkeypatch.setattr(ev, "pdf_path", lambda cfg, no, name, now=None: tmp_path / f"{no}.pdf")
+    assert ev.cmd_print(CFG, None, "위드테크", pdf_only=True) == 0
+    _only_content(tmp_path / "manual.pdf", EXPECT_WITH)
 
 
 @needs_fonts
