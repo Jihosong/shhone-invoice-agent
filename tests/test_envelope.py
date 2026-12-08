@@ -1,6 +1,6 @@
 """택배 봉투 자동 출력 (envelope.py) — 프린터·시트는 가짜.
 
-트리거 3경우(표기/확실/둘 다 아님), 표기 떼고 매칭, 괄호 이름 매칭, 봉투상호 우선, 0행·2행, 경동 접두, 전화 첫 번째,
+트리거 3경우(표기/확실/둘 다 아님), 표기 떼고 매칭, 괄호 이름 매칭, 봉투 상호 = 탭 A열 글, 0행·2행, 경동 접두, 전화 첫 번째,
 구분 글자, 우리부담 문구, 오른쪽 위 세 줄·오른쪽 아래 두 줄 배치, 긴 줄 함께 축소(최소 12pt)→주소만 줄바꿈,
 인쇄본(수동·자동)에 보조 선·글자 없음, 회전, 큐 없음·탭 없음·캐시 실패 시 명세표 정상, 상태 안내·[봉투 HH:MM] 유지.
 """
@@ -24,7 +24,7 @@ FONTS_OK = ev.FONT_REGULAR.exists() and ev.FONT_BOLD.exists()
 needs_fonts = pytest.mark.skipif(not FONTS_OK, reason="맑은 고딕 없음")
 
 HEADER = ["거래처(시트 표기)", "배송방법", "받는곳 (주소 또는 경동 지점명)", "전화", "운임(우리부담만)", "메모", "택배확실",
-          "봉투상호(선택)"]
+          "비고"]
 VALUES = [
     HEADER,
     ["위드테크 (케이브레이커)", "택배", "경기도 안산시 단원구 1-2", "031-111-2222 / 010-3333-4444", "", "", "", ""],
@@ -68,8 +68,8 @@ def match(text, official=None, master=None):
 def test_header_found_by_text_even_when_columns_move():
     moved = [[h for h in reversed(HEADER)]] + [list(reversed(r)) for r in VALUES[1:]]
     a, b = rows(), rows(moved)
-    assert [(r.client, r.dest, r.phone, r.sure, r.env_name) for r in a] == \
-        [(r.client, r.dest, r.phone, r.sure, r.env_name) for r in b]
+    assert [(r.client, r.dest, r.phone, r.sure, r.memo) for r in a] == \
+        [(r.client, r.dest, r.phone, r.sure, r.memo) for r in b]
     assert len(a) == 6   # 거래처 빈 행 뺌
     with pytest.raises(ValueError):
         ev.parse_rows([["배송방법", "전화"], ["택배", "1"]])
@@ -86,14 +86,16 @@ def test_strip_delivery(text, clean, marked):
 def test_mark_stripped_then_paren_name_matches_row():
     ms = match("케이브레이커 (택배)")
     assert [m.row.client for m in ms] == ["위드테크 (케이브레이커)"]
-    assert ms[0].print_name == "케이브레이커"          # 현황표 이름과 맞아떨어진 쪽(괄호 안)
-    assert match("위드테크")[0].print_name == "위드테크"   # 본문
+    assert ms[0].print_name == "위드테크 (케이브레이커)"          # 괄호 안으로 맞아도 탭 A열 글 그대로
+    assert match("위드테크")[0].print_name == "위드테크 (케이브레이커)"
 
 
-def test_envelope_name_column_wins():
+def test_envelope_name_is_tab_column_a_text():
     ms = match("코리아나까조")
     assert [m.row.client for m in ms] == ["인창기업 (코리아나까조)"]
-    assert ms[0].print_name == "인창기업(코리아나까조)"
+    assert ms[0].print_name == "인창기업 (코리아나까조)"
+    old = [HEADER[:7] + ["봉투상호(선택)"], ["가상사", "택배", "서울", "02-1", "", "", "", "다른이름"]]
+    assert ev.find_rows(rows(old), "가상사")[0].print_name == "가상사"       # 봉투상호 열이 남아 있어도 안 씀
 
 
 def test_prefix_match_with_trailing_memo_and_no_short_false_hit():
@@ -104,7 +106,7 @@ def test_prefix_match_with_trailing_memo_and_no_short_false_hit():
 def test_alias_fallback_through_master():
     m = ClientMaster([("(주)위드테크", "111-11-11111", 3, "2026-11-01", None)], aliases={"위텍": "(주)위드테크"})
     ms = ev.find_rows(rows(), "위텍 (택배)", "(주)위드테크", m)
-    assert [x.row.client for x in ms] == ["위드테크 (케이브레이커)"] and ms[0].print_name == "위드테크"
+    assert [x.row.client for x in ms] == ["위드테크 (케이브레이커)"] and ms[0].print_name == "위드테크 (케이브레이커)"
 
 
 def test_resolve_full_ignores_leading_delivery_mark_keeps_trailing_behaviour():
@@ -143,7 +145,7 @@ def test_kyungdong_prefix_phone_category_fare():
     assert ev.fare_ours("우리 부담") and not ev.fare_ours("착불")
     c = ev.content_for(match("코리아나까조")[0])
     assert (c.name, c.phone, c.dest, c.category, c.fare_ours) == (
-        "인창기업(코리아나까조)", "051-222-3333", "경동 부산 사상", "화물/택배", True)
+        "인창기업 (코리아나까조)", "051-222-3333", "경동 부산 사상", "화물/택배", True)
 
 
 def _bottom_right():
@@ -255,14 +257,14 @@ def _only_content(pdf, expected):
         assert set(_lines(page)) == set(expected)
 
 
-EXPECT_WITH = ["거래명세표 재중", "화물/택배", "위드테크 (031-111-2222)", "경기도 안산시 단원구 1-2"]
+EXPECT_WITH = ["거래명세표 재중", "화물/택배", "위드테크 (케이브레이커) (031-111-2222)", "경기도 안산시 단원구 1-2"]
 
 
 @needs_fonts
 def test_print_pdf_has_no_guides(tmp_path):
     c = ev.content_for(match("코리아나까조")[0])
     p = ev.render(c, tmp_path / "e.pdf", {"origin_mm": {"x": 52.5, "y": 10}})
-    _only_content(p, ["거래명세표 재중", "화물/택배", "운임 삼화호닝 부담", "인창기업(코리아나까조) (051-222-3333)",
+    _only_content(p, ["거래명세표 재중", "화물/택배", "운임 삼화호닝 부담", "인창기업 (코리아나까조) (051-222-3333)",
                       "경동 부산 사상"])
 
 
@@ -405,7 +407,7 @@ def test_after_print_success_records_and_marks(monkeypatch, tmp_path):
     con = _db()
     out, sent, writes = _run(con, monkeypatch, tmp_path)
     assert [o["kind"] for o in out] == ["print"] and out[0]["ok"] and out[0]["mark"] == "[봉투 14:05]"
-    assert sent[0][1].name == "위드테크" and sent[1] == ("send", "SHHONE-봉투")
+    assert sent[0][1].name == "위드테크 (케이브레이커)" and sent[1] == ("send", "SHHONE-봉투")
     assert writes == [{"block": _block(), "row_id": "r1", "basis": "[봉투 14:05]"}]
     assert con.execute("SELECT envelope_status, envelope_at FROM issue_file_blocks").fetchone() == ("ok", "2026-12-08T14:05:00")
     assert ev.count_today(con, date(2026, 12, 8)) == 1
@@ -437,7 +439,7 @@ def test_after_print_failure_note_and_sms(monkeypatch, tmp_path):
     con = _db()
     out, _, writes = _run(con, monkeypatch, tmp_path, ok=False)
     assert not out[0]["ok"] and writes[0]["note"] == "봉투 인쇄 실패"
-    assert notifier.sent == ["[삼화AI] 봉투 인쇄 실패(용지 없음) — 직접 출력: 위드테크 ((주)위드테크 110,000)"]
+    assert notifier.sent == ["[삼화AI] 봉투 인쇄 실패(용지 없음) — 직접 출력: 위드테크 (케이브레이커) ((주)위드테크 110,000)"]
     assert con.execute("SELECT envelope_status, envelope_at FROM issue_file_blocks").fetchone() == ("fail", None)
 
 
@@ -686,9 +688,9 @@ def test_tab_row_follows_header_order():
 COND_HEADER = HEADER + ["조건"]
 COND_VALUES = [
     COND_HEADER,
-    ["인창기업 (코리아나까조)", "화물", "부산 사상", "051-222-3333", "", "", "", "인창기업(코리아나까조)", ""],
-    ["코리아나까조", "용달", "경남 김해 본사로 1", "055-111-2222", "우리부담", "", "", "", "재생품, 본사"],
-    ["둘다상사", "택배", "서울 1", "02-1", "", "", "", "", "급함"],
+    ["인창기업 (코리아나까조)", "화물", "부산 사상", "051-222-3333", "", "다음 공정 — 조건 없음", "", "", ""],
+    ["코리아나까조", "용달", "경남 김해 본사로 1", "055-111-2222", "우리부담", "본사 직송 조건: 재생품, 본사", "", "", ""],
+    ["둘다상사", "택배", "서울 1", "02-1", "", "조건：급함", "", "", ""],
     ["둘다상사 (지점)", "택배", "서울 2", "02-2", "", "", "", "", "재생품"],
     ["빈주소상사", "택배", "", "", "", "", "", "", ""],
     ["다음공정 (빈주소상사2)", "택배", "", "", "", "", "", "", ""],
@@ -722,6 +724,15 @@ def test_both_rows_have_conditions_and_none_hit_stays_two():
     assert sel("둘다상사", extra="재생품") == [5]
 
 
+def test_memo_condition_parsing():
+    r = ev.AddrRow(2, "x", memo="본사 직송 조건: 재생품, 본사")
+    assert r.cond_words == ["재생품", "본사"]
+    assert ev.AddrRow(2, "x", memo="조건 없음 메모").cond_words == []                 # '조건:' 없으면 무시
+    assert ev.AddrRow(2, "x", memo="조건：급함\n다른 줄").cond_words == ["급함"]       # 전각 콜론, 그 줄까지
+    assert ev.AddrRow(2, "x", memo="조건: 본사", cond="재생품, 본사").cond_words == ["본사", "재생품"]   # 열도 같이
+    assert rows(COND_VALUES)[1].cond_words == ["재생품", "본사"]
+
+
 def test_tab_without_condition_column_unchanged():
     assert [m.row.rownum for m in ev.select_rows(rows(), "중복상사 택배")] == [6, 7]
     assert [m.row.rownum for m in ev.select_rows(rows(), "위드테크 (택배)")] == [2]
@@ -743,7 +754,7 @@ def test_after_print_uses_D_text_from_db_for_condition(monkeypatch, tmp_path):
     assert out[0]["kind"] == "print" and sent[0][1].dest == "경남 김해 본사로 1" and sent[0][1].fare_ours
     con2 = _cond_db("코리아나까조 (택배)", "일반")
     out, sent, _ = _run_biz(con2, monkeypatch, tmp_path, Book(COND_VALUES), FakeTab(COND_VALUES))
-    assert sent[0][1].dest == "경동 부산 사상" and sent[0][1].name == "인창기업(코리아나까조)"
+    assert sent[0][1].dest == "경동 부산 사상" and sent[0][1].name == "인창기업 (코리아나까조)"
     assert "재생품" in ev.row_texts(_cond_db("x", "재생품"), ["r1"])
 
 

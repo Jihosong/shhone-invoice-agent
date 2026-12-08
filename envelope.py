@@ -12,7 +12,8 @@
               줄바꿈. 여백 envelope.margin_mm, 회전 envelope.rotate(0/180). 인쇄본에는 보조 선·글자 없음(시험지만 눈금).
 
 주소록: 임가공 시트 '택배주소' 탭(1행 머리글, 2행부터). 열은 머리글 글자로 찾는다(사람이 열을 옮겨도 됨):
-  거래처 | 배송방법 | 받는곳 | 전화 | 운임 | 메모 | 택배확실 | 봉투상호(선택). 5분 캐시, 읽기 실패면 지난 캐시,
+  거래처 | 배송방법 | 받는곳 | 전화 | 운임 | 메모 | 택배확실. 봉투 상호는 항상 거래처(A열) 글 그대로.
+  조건 낱말은 메모의 '조건:' 뒤 쉼표 목록(예 '… 조건: 재생품, 본사'), '조건' 열이 있으면 그것도. 5분 캐시, 읽기 실패면 지난 캐시,
   캐시도 없으면 봉투만 건너뜀. 탭이 없으면 봉투 기능 전체 끔(5분마다 다시 확인 — 탭을 만들면 재시작 없이 켜짐).
 
 트리거 (명세표 1장 = 봉투 1장, 우리 DB에 있는 AI 발행건만):
@@ -21,7 +22,7 @@
   탭 매칭: 탭 거래처 칸의 본문과 괄호 안 이름 모두 후보 키(현황표 쪽도 '택배' 표기와 '(본사)'처럼 조건 낱말인
   괄호 꼬리를 떼고 본문·괄호 안 이름), 정규화는 watcher 거래처 키(compact_name + 별칭표 normalize), 안 맞으면
   별칭·마스터 해석(정식명)으로 한 번 더.
-  조건 열(선택, 쉼표로 나눈 낱말 '재생품, 본사'): 이름 매칭이 2행 이상이면 현황표 거래처 칸(괄호·뗀 꼬리 포함)과
+  조건 낱말(메모 '조건:' 뒤 / 조건 열): 이름 매칭이 2행 이상이면 현황표 거래처 칸(괄호·뗀 꼬리 포함)과
   D·E·Q·Y 글에 조건 낱말이 하나라도 있는 줄 → 없으면 조건 칸이 빈 줄 → 그래도 1줄이 아니면 '[택배 주소 N곳]'.
   탭 받는곳·전화가 비면 clients(사업자 주소·전화, 받는 회사 = 탭 줄 본문 이름 — 현황표 거래처 자신이면 그 사업자번호)로
   채움. 받는곳을 끝내 못 채우면 '[택배 주소 없음]'.
@@ -162,10 +163,13 @@ def name_parts(text: str | None) -> list[tuple[str, str]]:
 
 # ====================================================================== 주소록 탭
 HEADERS = {   # 열 이름 → 머리글에 들어 있는 글자 (공백 무시). 순서대로 — '택배확실'을 다른 것보다 먼저
-    "sure": ("택배확실",), "env_name": ("봉투상호",), "cond": ("조건",), "method": ("배송방법",), "dest": ("받는곳", "주소"),
+    "sure": ("택배확실",), "cond": ("조건",), "method": ("배송방법",), "dest": ("받는곳", "주소"),
     "phone": ("전화", "연락처"), "fare": ("운임",), "memo": ("메모",), "client": ("거래처",),
 }
 REQUIRED = ("client", "dest")
+
+
+_MEMO_COND_RE = re.compile(r"조건\s*:\s*([^\n]*)")   # 메모 '… 조건: 재생품, 본사' (NFKC 뒤라 전각 ':'도)
 
 
 @dataclass
@@ -178,13 +182,19 @@ class AddrRow:
     fare: str = ""
     memo: str = ""
     sure: str = ""
-    env_name: str = ""
     cond: str = ""
 
     @property
     def cond_words(self) -> list[str]:
-        """조건 칸 '재생품, 본사' → ['재생품', '본사'] (쉼표·가운뎃점·슬래시로 나눔)."""
-        return [w.strip() for w in re.split(r"[,，、·/;\n]", unicodedata.normalize("NFKC", self.cond or "")) if w.strip()]
+        """메모의 '조건:' 뒤(그 줄 끝까지) + 조건 열 → 낱말 목록. '… 조건: 재생품, 본사' → ['재생품', '본사'].
+        '조건:'이 없는 메모는 무시. 쉼표·가운뎃점·슬래시로 나눔."""
+        out: list[str] = []
+        texts = [m.group(1) for m in _MEMO_COND_RE.finditer(unicodedata.normalize("NFKC", self.memo or ""))]
+        for t in texts + [unicodedata.normalize("NFKC", self.cond or "")]:
+            for w in re.split(r"[,、·/;\n]", t):
+                if w.strip() and w.strip() not in out:
+                    out.append(w.strip())
+        return out
 
     @property
     def is_sure(self) -> bool:
@@ -224,7 +234,7 @@ def parse_rows(values: list[list[str]]) -> list[AddrRow]:
         if not g("client"):
             continue
         out.append(AddrRow(i, g("client"), g("method"), g("dest"), g("phone"), g("fare"), g("memo"), g("sure"),
-                           g("env_name"), g("cond")))
+                           g("cond")))
     return out
 
 
@@ -322,12 +332,13 @@ class TabWriter:
 @dataclass
 class Match:
     row: AddrRow
-    side_text: str      # 현황표 이름과 맞아떨어진 쪽 (본문 또는 괄호 안) — 봉투상호가 없으면 이것을 찍음
+    side_text: str      # 현황표 이름과 맞아떨어진 쪽 (본문 또는 괄호 안) — 받는 회사 판정용(row_business)
     score: int
 
     @property
     def print_name(self) -> str:
-        return self.row.env_name or self.side_text
+        """봉투 상호 = 탭 거래처(A열) 글 그대로."""
+        return " ".join(self.row.client.split())
 
 
 def _keyer(master):
@@ -923,7 +934,7 @@ def business_content(sheet_text: str, address: str, phone: str) -> Content:
 
 def tab_row(header: list[str], name: str, address: str, phone: str, day) -> list[str]:
     """택배주소 탭 머리글에 맞춘 새 줄: 거래처 / 배송방법 '택배' / 받는곳 / 전화 / 메모 '자동추가 … — 확인 필요'.
-    운임·택배확실·봉투상호는 빈칸."""
+    운임·택배확실은 빈칸."""
     cols = header_map(header)
     row = [""] * max(len(header), max(cols.values(), default=0) + 1)
     for k, v in (("client", name), ("method", "택배"), ("dest", address), ("phone", phone),
