@@ -264,7 +264,21 @@ sheets:
     item_columns: [size, length, qty]    # 하나라도 있으면 품목 행, 없으면 메모 행
     issue_trigger: work_end
     bundle_grace_min: 0           # 호닝파이프는 담기 유예 없음
-    price_table: data/price_table.xlsx
+    # 단가표 원본 = 구글 시트 (서비스 계정 뷰어). 5분 캐시 → 읽기 실패면 지난 캐시 → 그것도 없으면 price_table(xlsx) 예비.
+    #   2행 머리글 '규격'(A)·'상수'·'1M당' 위치가 다르면 그 탭은 시트 값 안 씀 (WARNING + 문자 하루 1회)
+    price_sheet_id: 1F1XX3AkUd8w9sX4aM6rVCDbhkS7sWtvdwUQJuns8sAc
+    price_tabs:                   # 시트 탭 이름: 표 종류 (price_sheet.LAYOUTS — 열 배치)
+      삼화호닝: 삼화호닝
+      대성연마/삼화연마: 대성연마/삼화연마
+      한국유압/영성기공: 한국유압/영성기공
+    price_default_tab: 삼화호닝
+    price_clients:                # 거래처(포함 일치) → 탭. 없으면 기본 탭
+      대성연마: 대성연마/삼화연마
+      삼화연마: 대성연마/삼화연마
+      한국유압: 한국유압/영성기공
+      한국하이드로릭: 한국유압/영성기공
+      영성기공: 한국유압/영성기공
+    price_table: data/price_table.xlsx   # 예비
 
 # 경리나라 웹(크롬) 자동화 — gyeongri/web.py · agent.py gyeongri check
 gyeongri:

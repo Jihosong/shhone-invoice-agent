@@ -683,6 +683,25 @@ def cmd_ai_test(args: argparse.Namespace) -> None:
     sys.exit(aitest.main(timeout=args.timeout))
 
 
+def cmd_pipe_price(args: argparse.Namespace) -> None:
+    import sys
+
+    import price_sheet
+    import watcher
+    from pricer import SOGWAN, H_P, QuoteError, quote_pipe
+
+    cfg = watcher.load_config()
+    scfg = cfg["sheets"]["pipe"]
+    pt = price_sheet.PriceTables(scfg, price_sheet.sheet_reader(cfg) if scfg.get("price_sheet_id") else None)
+    tab, table = pt.for_client(args.client or "")
+    try:
+        price, basis = quote_pipe(table, args.size, args.length, "1", SOGWAN if args.sogwan else H_P)
+    except QuoteError as e:
+        print(f"견적 불가 [{tab} · {pt.source.get(tab, '-')}]: {e}")
+        sys.exit(1)
+    print(f"{price:,}원  [{tab} · {pt.source.get(tab, '-')}]  {basis}")
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -814,6 +833,13 @@ def main() -> None:
     p_envp.add_argument("client", nargs="+", help="거래처 (현황표 표기 또는 탭 거래처 칸의 본문·괄호 안 이름)")
     p_envp.add_argument("--pdf-only", action="store_true", help="PDF만 만들고 인쇄 안 함")
     p_envp.set_defaults(func=cmd_envelope_print)
+    p_pp = sub.add_parser("pipe", help="호닝파이프 단가표 (구글 시트)").add_subparsers(dest="pipe_cmd", required=True)
+    p_ppp = p_pp.add_parser("price", help="현재 시트 기준 단가 1건: price <규격> <길이mm> [--client 거래처] [--sogwan]")
+    p_ppp.add_argument("size")
+    p_ppp.add_argument("length")
+    p_ppp.add_argument("--client", default="", help="거래처 (대성연마·한국유압 등은 그 표)")
+    p_ppp.add_argument("--sogwan", action="store_true", help="소관 (기본 H.P)")
+    p_ppp.set_defaults(func=cmd_pipe_price)
     p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
     p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")
     p_ait.add_argument("--timeout", type=float, default=45.0, help="요청 timeout 초 (재시도 없음, 기본 45)")

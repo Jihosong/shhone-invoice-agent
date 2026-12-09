@@ -1,7 +1,8 @@
 """단가 산출 모듈.
 
-v1: 호닝파이프(kind: pipe) — data/price_table.xlsx '삼화호닝' 시트 단가표로 결정적 계산.
-    단가 = round10(1M당단가 × 가격인상상수 × 길이/1000), 소관이면 × 0.9
+v1: 호닝파이프(kind: pipe) — 구글 시트 단가표(price_sheet.py, 5분 캐시 → 지난 캐시 → data/price_table.xlsx 예비)로 결정적 계산.
+    단가 = round10(1M당단가 × 가격인상상수 × 길이/1000), 소관이면 × 0.9 (1M당 소관가격 열이 있는 표는 그 값, ×0.9 없음).
+    거래처별 표: sheets.pipe.price_clients (대성연마·삼화연마 / 한국유압·영성기공), 나머지는 삼화호닝
 임가공(kind: job) — pricer_job 사다리(사전단가·동일품) → 미결은 pricer_ai(Claude, 일일 상한).
     confidence high만 견적완료. mid/low는 단가 + '[가견적-mid]'/'[가견적-low]' + 견적확인필요(발행 차단).
     사람이 상태 칸을 비우면 적힌 단가로 '견적완료(사람확인)', 단가를 고치면 고친 값으로 '견적완료(사람수정)'
@@ -190,6 +191,7 @@ class PriceEntry:
     key: str            # '45x55'
     per_m: Decimal      # 1M당 단가 (원)
     factor: Decimal     # 가격인상 상수
+    per_m_sogwan: Decimal | None = None   # 1M당 소관가격 (한국유압/영성기공 표) — 있으면 소관은 이 값, ×0.9 안 함
 
 
 # ---------------------------------------------------------------- 파싱
@@ -248,26 +250,11 @@ def round10(v: Decimal) -> int:
 
 
 # ---------------------------------------------------------------- 단가표
-def load_price_table(path: str | Path) -> dict[str, PriceEntry]:
-    """'삼화호닝' 시트: A 규격, D 가격인상 상수, E 가격(2023기준, 1M당)."""
-    import openpyxl
+def load_price_table(path: str | Path, tab: str = PRICE_SHEET) -> dict[str, PriceEntry]:
+    """data/price_table.xlsx 예비 단가표 한 탭 (기본 '삼화호닝': A 규격, D 상수, E 1M당) — price_sheet.LAYOUTS 열 배치."""
+    import price_sheet
 
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    ws = wb[PRICE_SHEET]
-    table: dict[str, PriceEntry] = {}
-    for row in ws.iter_rows(min_row=1, values_only=True):
-        row = tuple(row) + (None,) * (5 - len(row))
-        spec, factor, per_m = row[0], row[3], row[4]
-        key = size_key(spec)
-        if key is None or not isinstance(per_m, (int, float)) or per_m <= 0:
-            continue  # 제목/헤더/합계/빈 행
-        f = Decimal(str(factor)) if isinstance(factor, (int, float)) and factor > 0 else Decimal(1)
-        if key in table:
-            logger.warning("단가표 규격 중복 {} ({!r}) → 첫 값 사용", key, spec)
-            continue
-        table[key] = PriceEntry(key, Decimal(str(per_m)), f)
-    wb.close()
-    return table
+    return price_sheet.load_xlsx(Path(path), tab, price_sheet.LAYOUTS[tab])
 
 
 def quote_pipe(table: dict[str, PriceEntry], size, length, qty, pipe_type) -> tuple[int, str]:
@@ -282,14 +269,16 @@ def quote_pipe(table: dict[str, PriceEntry], size, length, qty, pipe_type) -> tu
     length_mm = parse_length(length)
     parse_qty(qty)
 
-    rate = SOGWAN_RATE if kind == SOGWAN else Decimal(1)
-    price = round10(entry.per_m * entry.factor * length_mm / 1000 * rate)
+    own_sogwan = kind == SOGWAN and entry.per_m_sogwan is not None
+    base = entry.per_m_sogwan if own_sogwan else entry.per_m
+    rate = SOGWAN_RATE if kind == SOGWAN and not own_sogwan else Decimal(1)
+    price = round10(base * entry.factor * length_mm / 1000 * rate)
 
-    per_m = f"{entry.per_m:,.0f}" if entry.per_m == entry.per_m.to_integral() else f"{entry.per_m:,}"
-    basis = f"단가표 {key} {per_m}/m × {_num(str(length_mm))}mm"
+    per_m = f"{base:,.0f}" if base == base.to_integral() else f"{base:,}"
+    basis = f"단가표 {key} {per_m}/m{'(소관)' if own_sogwan else ''} × {_num(str(length_mm))}mm"
     if entry.factor != 1:
         basis += f" × 상수 {_num(str(entry.factor))}"
-    if kind == SOGWAN:
+    if kind == SOGWAN and not own_sogwan:
         basis += " × 0.9(소관)"
     return price, basis
 
@@ -300,22 +289,29 @@ class Pricer:
         self.cfg = cfg
         self.con = con
         self.dry_run = dry_run
-        self._tables: dict[str, tuple[float, dict[str, PriceEntry]]] = {}
+        self._price_tables = None
         self._y_touched: set = set()       # 이번 process_job 바퀴에 Y를 다룬 행
         self._y_backfilled: set = set()    # 첫 바퀴 Y 채우기를 마친 탭 (key, 견적 탭 여부)
 
-    def table_for(self, scfg: dict) -> dict[str, PriceEntry]:
-        path = Path(scfg.get("price_table") or "data/price_table.xlsx")
-        if not path.is_absolute():
-            path = ROOT / path
-        mtime = path.stat().st_mtime
-        cached = self._tables.get(str(path))
-        if cached is None or cached[0] != mtime:  # 파일이 바뀌면 다시 읽음
-            table = load_price_table(path)
-            logger.info("단가표 로드 {} 규격 {}개", path.name, len(table))
-            cached = (mtime, table)
-            self._tables[str(path)] = cached
-        return cached[1]
+    def price_tables(self, scfg: dict):
+        """구글 시트 단가표 (price_sheet.PriceTables — 5분 캐시, 실패 시 지난 캐시 → xlsx 예비)."""
+        if self._price_tables is None:
+            import price_sheet
+            reader = price_sheet.sheet_reader(self.cfg) if scfg.get("price_sheet_id") else None
+            self._price_tables = price_sheet.PriceTables(scfg, reader)
+        return self._price_tables
+
+    def table_for(self, scfg: dict, client: str = "") -> dict[str, PriceEntry]:
+        """거래처별 단가표 (빈칸·매핑에 없는 거래처 → 기본 '삼화호닝')."""
+        return self.price_tables(scfg).for_client(client)[1]
+
+    def table_of_row(self, scfg: dict, client: str) -> dict[str, PriceEntry]:
+        """행 거래처의 표 — 거래처별 표 매핑에 걸리는 거래처만 따로 찾고, 나머지는 table_for(scfg)."""
+        import price_sheet
+        tab = price_sheet.tab_for_client(scfg, client)
+        if tab == (scfg.get("price_default_tab") or price_sheet.DEFAULT_TAB):
+            return self.table_for(scfg)
+        return self.table_for(scfg, client)
 
     @staticmethod
     def writer_for(snap: dict, cols: dict, scfg: dict, label: str):
@@ -363,7 +359,6 @@ class Pricer:
     def process_pipe(self, key: str, scfg: dict, snap: dict) -> None:
         cols = scfg["columns"]
         label = snap.get("label", key)
-        table = self.table_for(scfg)
         # 쓰기는 row_id 기준 — watcher가 읽은 뒤 행이 삭제·이동되면 새 위치로, 내용이 바뀌었으면 보류
         writer, shared, base = self.writer_for(snap, cols, scfg, label)
         counts = Counter()
@@ -388,6 +383,7 @@ class Pricer:
 
             tag = r.get("block_tag") or ""
             price_cell, body = cell(row, "unit_price"), strip_block_tag(cell(row, "basis"))
+            table = self.table_of_row(scfg, r.get("client_resolved") or cell(row, "client"))
 
             def set_basis(text, tag=tag):
                 set_cell(rownum, "basis", with_block_tag(tag, text) if tag else text)
