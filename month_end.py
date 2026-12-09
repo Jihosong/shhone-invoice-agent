@@ -19,7 +19,7 @@
     (issuer/web_mode.handle_new_file) → 명세표번호(U)·상태(명세표발행완료(AI)/인쇄완료) 기록. 같은 달 말일자 삼화연마
     명세표가 경리나라 목록에 이미 있으면 올리지 않고 경고 (사람이 경리나라에서 정리한 뒤 Q1 다시 체크).
     확인 필요 행이 있으면 올리지 않음 (빠진 채 등록되지 않게 — 시트를 고친 뒤 다시 체크).
-  이외 거래처: 확인용 목록 PDF. 끝나면 거래처별 줄 수·합계·확인 필요 수를 로그·_요약.txt 에 + 문자 1통.
+  이외 거래처: 확인용 목록 PDF (보통 글자 10pt, 한 장 맞춤 없이 필요한 만큼 여러 쪽). 끝나면 거래처별 줄 수·합계·확인 필요 수를 로그·_요약.txt 에 + 문자 1통.
 """
 from __future__ import annotations
 
@@ -557,6 +557,10 @@ def draw_table(cv: Canvas, x0: float, y: float, widths: list[float], rows: list[
     for r in rows:
         color = r.get("color", (0, 0, 0))
         base = y + rh * 0.7
+        if r.get("span"):     # 날짜 칸 뒤부터 오른쪽 끝까지 한 칸
+            cv.text(xs[1] + 3, base, r["span"], pt, color=color, maxw=right - xs[1] - 6)
+            y += rh
+            continue
         if r.get("dot"):
             cv.text(x0 - 5, base, FUZZY_DOT, pt * 0.8, color=(0.3, 0.3, 0.3))
         for i, c in enumerate(r["cells"]):
@@ -577,19 +581,25 @@ def draw_table(cv: Canvas, x0: float, y: float, widths: list[float], rows: list[
     for k in range(1, len(rows) + 1):
         cv.line(x0, top + rh * (k + 1), right, top + rh * (k + 1), w=0.3, color=(0.6, 0.6, 0.6))
     cv.rect(x0, top, right, y, w=0.6)
-    for x in xs[1:]:
-        cv.line(x, top, x, y, w=0.3, color=(0.6, 0.6, 0.6))
+    for x in xs[1:]:   # 세로줄 — 사유 줄(span)은 건너뜀
+        yy = top
+        for r in [None] + rows:
+            if r is None or not r.get("span"):
+                cv.line(x, yy, x, yy + rh, w=0.3, color=(0.6, 0.6, 0.6))
+            yy += rh
     return y
 
 
 LIST_HEAD = ["날짜", "회사", "H.P/소관", "규격", "길이", "갯수", "단가", "공급가액", "세액", "비고"]
 LIST_W = [34, 92, 40, 56, 38, 30, 56, 62, 50, 82]
 LIST_ALIGN = ["center", "left", "center", "center", "right", "right", "right", "right", "right", "left"]
+LIST_PT, LIST_RH = 10.0, 17.0   # 이외 거래처 목록: 보통 글자 고정 — 한 장 맞춤 없이 넘치면 다음 쪽
 
 
 def render_list(st: Settlement, path: Path, fonts: Fonts | None = None, groups: list[ClientResult] | None = None,
                 title: str | None = None) -> dict:
-    """확인용 목록 (이외 거래처 — 거래처별 소계, 확인 필요 빨강). 필요하면 여러 쪽."""
+    """확인용 목록 (이외 거래처 — 거래처별 소계, 확인 필요 빨강). 글자는 LIST_PT 고정, 필요한 만큼 여러 쪽
+    (거래명세표처럼 한 장에 줄여 넣지 않음). 칸보다 긴 글자만 그 칸에서 줄어듦."""
     import pymupdf
     fonts = fonts or Fonts()
     groups = groups if groups is not None else _others_by_client(st.others)
@@ -602,17 +612,26 @@ def render_list(st: Settlement, path: Path, fonts: Fonts | None = None, groups: 
                                    f"{it.qty:,}" if it.qty else it.qty_text,
                                    _won(it.price) if it.price else (it.price_text or "-"),
                                    _won(it.supply) if it.ok else "", _won(it.tax) if it.ok else "",
-                                   "확인 필요: " + ", ".join(it.problems) if it.problems else ""],
+                                   "확인 필요" if it.problems else ""],
                          "calc": it.computed, "dot": it.fuzzy, "color": RED if it.problems else (0, 0, 0)})
+            if it.problems:   # 사유는 긴 편 — 비고 칸에 줄여 넣지 않고 바로 아래 줄에 표 폭으로
+                rows.append({"span": "└ 확인 필요: " + ", ".join(it.problems), "color": RED})
             prev = d
         rows.append({"cells": ["", f"{g.name} 소계", "", "", "", f"{len(g.items)}줄", "", _won(g.supply),
                                _won(g.tax), f"확인 필요 {len(g.problems)}" if g.problems else ""], "bold": True})
     doc = pymupdf.open()
     W = A4[0] - 2 * MARGIN
     widths = [w * W / sum(LIST_W) for w in LIST_W]
-    pt, rh = 7.0, 12.0
-    per_page = int((A4[1] - MARGIN - 70) / rh) - 1
-    chunks = [rows[i:i + per_page] for i in range(0, len(rows), per_page)] or [[]]
+    pt, rh = LIST_PT, LIST_RH
+    per_page = int((A4[1] - MARGIN - 66) / rh) - 1   # 66 = 표 시작 y, -1 = 머리 줄
+    chunks, i = [], 0
+    while i < len(rows):   # 사유 줄(span)이 품목과 다른 쪽으로 떨어지지 않게
+        j = min(i + per_page, len(rows))
+        if j < len(rows) and rows[j].get("span") and j - 1 > i:
+            j -= 1
+        chunks.append(rows[i:j])
+        i = j
+    chunks = chunks or [[]]
     total_s = sum(g.supply for g in groups)
     n_prob = sum(len(g.problems) for g in groups)
     for n, chunk in enumerate(chunks, 1):
@@ -626,7 +645,7 @@ def render_list(st: Settlement, path: Path, fonts: Fonts | None = None, groups: 
     doc.save(str(path), garbage=3, deflate=True)
     pages = doc.page_count
     doc.close()
-    return {"pages": pages, "rows": len(rows)}
+    return {"pages": pages, "rows": len(rows), "pt": pt}
 
 
 def _others_by_client(others: ClientResult) -> list[ClientResult]:

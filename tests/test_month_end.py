@@ -203,6 +203,38 @@ def test_form_one_page_shrinks_with_many_rows(tmp_path):
     assert month_end.render_form(few.clients["영성기공"], few, RULES["supplier"], tmp_path / "b.pdf")["pt"] > 8
 
 
+def test_others_list_normal_font_many_pages(tmp_path):
+    rows = [row(f"11/{1 + i % 28}", "선기산업", "H.P.", "80x90", 700 + i, "1") for i in range(120)]
+    st = build(rows)
+    out = month_end.render_list(st, tmp_path / "l.pdf")
+    n, text = page_text(tmp_path / "l.pdf")
+    per_page = int((month_end.A4[1] - month_end.MARGIN - 66) / month_end.LIST_RH) - 1
+    assert out["pt"] == month_end.LIST_PT == 10 and n == out["pages"] == -(-121 // per_page) > 1   # 120줄 + 소계
+    assert f"1/{n}" in text and f"{n}/{n}" in text and "선기산업 소계" in text
+    import pymupdf
+    with pymupdf.open(tmp_path / "l.pdf") as d:                          # 줄이지 않은 보통 글자
+        sizes = {round(sp["size"], 1) for p in d for b in p.get_text("dict")["blocks"] for ln in b.get("lines", [])
+                 for sp in ln["spans"] if sp["text"].strip() == "80x90"}
+    assert sizes == {10.0}
+    one = month_end.render_list(build(rows[:5]), tmp_path / "s.pdf")
+    assert one["pages"] == 1 and one["pt"] == 10
+    bad = build(rows[:3] + [row("11/9", "선기산업", "", "80x90", 900, "1")])   # 확인 필요 사유는 아래 줄에 따로
+    month_end.render_list(bad, tmp_path / "p.pdf")
+    text = page_text(tmp_path / "p.pdf")[1]
+    assert "└ 확인 필요: H.P./소관 판정 불가" in text and "확인 필요 1" in text
+
+
+def test_others_list_problem_reason_stays_with_its_row(tmp_path):
+    import pymupdf
+    per = int((month_end.A4[1] - month_end.MARGIN - 66) / month_end.LIST_RH) - 1
+    rows = [row("11/1", "선기산업", "H.P.", "80x90", 700 + i, "1") for i in range(per - 1)]
+    rows.append(row("11/2", "선기산업", "", "80x90", 9999, "1"))        # 1쪽 마지막 칸 → 사유 줄은 2쪽 첫 칸이 될 자리
+    month_end.render_list(build(rows), tmp_path / "x.pdf")
+    with pymupdf.open(tmp_path / "x.pdf") as d:
+        p1, p2 = d[0].get_text(), d[1].get_text()
+    assert "9999" not in p1 and "9999" in p2 and "└ 확인 필요" in p2       # 품목째 2쪽으로
+
+
 def test_form_deduction_lines_and_check_needed(tmp_path):
     trig = [True, "상태", "단가", "산출근거", "명세표번호", "행ID", -200000]
     st = build([row("11/3", "한국유압", "H.P.", "60x70", 1000, "10"),
