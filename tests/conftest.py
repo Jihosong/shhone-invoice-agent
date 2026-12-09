@@ -30,6 +30,10 @@ def _audit(event, args):
                 return
         elif event in _WRITE_EVENTS:
             path = args[0]
+        elif event == "sqlite3.connect":   # 운영 DB(data/agent.db)에 연결 — 문자 기록(sms_log) 등이 실제 DB로 감
+            path = args[0]
+            if not isinstance(path, (str, bytes, os.PathLike)) or str(path) == ":memory:":
+                return
         else:
             return
         if isinstance(path, int):
@@ -89,6 +93,22 @@ def _handoff_tmp(tmp_path, monkeypatch):
         r = d.resolve()
         return d if any(r == a or a in r.parents for a in allowed) else safe
     monkeypatch.setattr(handoff, "handoff_dir", guarded)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_gyeongri_open: GyeongriWeb.open 자체를 (가짜 크롬으로) 시험하는 테스트")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gyeongri(request, monkeypatch):
+    """테스트가 실제 크롬·경리나라를 열지 않게 — 진짜 GyeongriWeb.open 은 실패 (가짜 web 을 쓰는 테스트는 그대로).
+    open 자체를 가짜 크롬으로 시험하는 테스트는 @pytest.mark.real_gyeongri_open."""
+    from gyeongri import web
+
+    if request.node.get_closest_marker("real_gyeongri_open"):
+        return
+    monkeypatch.setattr(web.GyeongriWeb, "open",
+                        lambda self: web.StepResult(False, "테스트: 실제 경리나라 열기 금지", data={"step": "open"}))
 
 
 @pytest.fixture(autouse=True)

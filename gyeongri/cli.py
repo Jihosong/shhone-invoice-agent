@@ -230,6 +230,7 @@ def run_print(web, con: sqlite3.Connection, cfg: dict, nos: list[str], progress=
     results = web.print_statements(nos, dates, clients={n: b["client"] for n, b in blocks.items() if b.get("client")})
     if isinstance(results, StepResult):
         results = print_flow.step_failure(results, nos, blocks)
+    results, blocks = print_flow.renumbered(con, cfg, web, results, blocks)   # 번호가 바뀐 명세표 → 새 번호로 한 번 더
     out = print_flow.finish(con, cfg, web, results, blocks)
     out["results"] = results
     out["blocks"] = blocks
@@ -300,6 +301,17 @@ def cmd_print_pending(days: int = 31) -> int:
             return 1
         blocks = record.blocks_by_numbers(con, cand)
         found = web.locate(cand, {n: b["block_date"] for n, b in blocks.items()})
+        if not isinstance(found, StepResult) and (missing := [n for n in cand if n not in found]):
+            from gyeongri import renumber   # 목록에 없는 번호 → 거래일·거래처로 다시 찾아 새 번호 (DB·시트 갱신)
+            m = renumber.recover(con, _cfg(), web, missing)
+            if m:
+                again = web.locate(list(m.values()))
+                if not isinstance(again, StepResult):
+                    found.update(again)
+                cand = [m.get(n, n) for n in cand]
+                cand = [n for n in cand if n not in m.values() or n in record.unprinted_among(con, [n])]
+                blocks = record.blocks_by_numbers(con, cand)
+                print("번호 갱신: " + ", ".join(f"{a} → {b}" for a, b in m.items()))
     finally:
         web.detach()
     if isinstance(found, StepResult):
@@ -359,6 +371,16 @@ def cmd_sync(days: int = 62, quiet: bool = False, statements: bool = True, clien
         if blocks:
             hints = {b["statement_no"]: b["gy_date"] or b["block_date"] for b in blocks}
             found = web.lookup_numbers([b["statement_no"] for b in blocks], hints)
+            # 처음 못 찾은 번호 → 거래일·거래처로 다시 찾아 새 번호 (경리나라에서 수정 저장하면 번호가 새로 발급됨)
+            new_missing = [b["statement_no"] for b in blocks if not isinstance(found, StepResult)
+                           and found.get(b["statement_no"]) is None and b.get("gy_status") != "못 찾음"]
+            if new_missing:
+                from gyeongri import renumber
+                m = renumber.recover(con, _cfg(), web, new_missing)
+                for old_no, new_no in m.items():
+                    found.pop(old_no, None)
+                    print(f"  번호 갱신 {old_no} → {new_no}")
+                blocks = [b for b in blocks if b["statement_no"] not in m]
         if clients:
             listed = web.read_client_list()
     finally:

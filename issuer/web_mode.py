@@ -146,6 +146,10 @@ class BrowserUploader:
             with self.web.limit(STEP_SEC):   # 색도 한 단계 — 90초 넘으면 색만 실패 (등록은 성공)
                 self.web.begin_step("color")
                 out = self.web.set_color(nos, self.color, dates)
+                if isinstance(out, list) and self.con is not None:   # 번호가 바뀐 명세표 → 새 번호로 한 번 더
+                    from gyeongri import renumber
+                    out, _ = renumber.redo_missing(self.con, self.cfg_all, self.web, out,
+                                                   lambda ns, ds: self.web.set_color(ns, self.color, ds), key="note")
         except Exception as e:  # noqa: BLE001 — StepTimeout 포함
             logger.warning("색 지정 예외: {}", e)
             return False
@@ -173,8 +177,9 @@ class BrowserUploader:
                 results = self.web.print_statements(nos, {n: b["block_date"] for n, b in blocks.items()},
                                                     clients={n: b["client"] for n, b in blocks.items()
                                                              if b.get("client")})
-            if isinstance(results, StepResult):
-                results = print_flow.step_failure(results, nos, blocks)
+                if isinstance(results, StepResult):
+                    results = print_flow.step_failure(results, nos, blocks)
+                results, blocks = print_flow.renumbered(con, self.cfg_all, self.web, results, blocks, wss=wss)
         except Exception as e:  # noqa: BLE001 — StepTimeout 포함
             logger.warning("자동 인쇄 예외: {}", e)
             results = [{"no": n, "ok": False, "reason": "시간 초과" if "Timeout" in type(e).__name__
@@ -310,6 +315,48 @@ def retry_print_colors(issuer, web_factory=None, headless=None, now=None) -> dic
             return print_flow.retry_colors(issuer.con, issuer.cfg, web, now=now)
     except Exception as e:  # noqa: BLE001 — StepTimeout 포함, 다음 간격에 다시
         logger.warning("인쇄 뒤 색 재시도 예외: {}", e)
+        return None
+    finally:
+        try:
+            web.detach()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------- 명세표번호 변경 점검 (10분마다)
+def renumber_check(issuer, web_factory=None, headless=None, now=None) -> dict | None:
+    """오늘 AI 발행 명세표 중 번호가 경리나라 목록에 없는 것을 거래일·거래처로 다시 찾아 갱신 (gyeongri.renumber.check_today).
+    발행기 바퀴(경리나라 잠금을 쥔 동안)마다 부르되 renumber.CHECK_GAP_SEC(10분) 간격으로만, 목록은 한 번만 읽는다.
+    오늘 발행한 것이 없으면 브라우저를 열지 않는다. 화면 없는 세션이면 건너뜀."""
+    import time
+    from datetime import datetime
+
+    from gyeongri import renumber
+    from gyeongri.web import STEP_SEC, GyeongriWeb, headless_session
+    last = getattr(issuer, "_renumber_at", None)
+    if last is not None and time.monotonic() - last < renumber.CHECK_GAP_SEC:
+        return None
+    issuer._renumber_at = time.monotonic()
+    now = now or datetime.now()
+    if not renumber.today_blocks(issuer.con, now.date()):
+        return None
+    if (headless or headless_session)():
+        return None
+    import hangwatch
+    web = (web_factory or GyeongriWeb)()
+    try:
+        hangwatch.progress("명세표번호 점검")
+        with web.limit(STEP_SEC):
+            web.begin_step("renumber")
+            res = web.open()
+            if res.ok:
+                res = web.ensure_logged_in()
+            if not res.ok:
+                logger.warning("명세표번호 점검: 경리나라 열기 실패 {}", res.note)
+                return None
+            return renumber.check_today(issuer.con, issuer.cfg, web, today=now.date(), now=now)
+    except Exception as e:  # noqa: BLE001 — StepTimeout 포함, 다음 간격에 다시
+        logger.warning("명세표번호 점검 예외: {}", e)
         return None
     finally:
         try:

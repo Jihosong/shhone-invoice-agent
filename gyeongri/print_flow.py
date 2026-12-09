@@ -51,6 +51,11 @@ def apply_color(con: sqlite3.Connection, cfg: dict, web, nos: list[str], dates: 
         return [], []
     try:
         res = web.set_color(nos, print_color(cfg), dates)
+        if isinstance(res, list):   # 번호가 바뀐 명세표 → 거래일·거래처로 다시 찾아 새 번호로 한 번 더
+            from gyeongri import renumber
+            res, m = renumber.redo_missing(con, cfg, web, res, lambda ns, ds: web.set_color(ns, print_color(cfg), ds),
+                                           key="note")
+            nos = [m.get(n, n) for n in nos]
     except Exception as e:  # noqa: BLE001
         logger.warning("인쇄 뒤 색 {} 예외: {}", print_color(cfg), e)
         return [], list(nos)
@@ -64,6 +69,22 @@ def apply_color(con: sqlite3.Connection, cfg: dict, web, nos: list[str], dates: 
             logger.warning("인쇄 뒤 색 {} 실패 {} {}", print_color(cfg), r["no"], r.get("note", ""))
     record.record_print_colored(con, good)
     return good, bad
+
+
+def renumbered(con, cfg: dict, web, results: list[dict], blocks: dict[str, dict], wss=None,
+               clients=None) -> tuple[list[dict], dict[str, dict]]:
+    """인쇄 결과 중 '목록에서 못 찾음' → 거래일·거래처로 새 번호를 찾으면(gyeongri.renumber) 새 번호로 한 번 더 인쇄.
+    이미 인쇄됐던 묶음은 다시 인쇄하지 않고 결과에서 뺌. → (결과, 새 번호까지 넣은 blocks)."""
+    from gyeongri import record, renumber
+
+    def redo(nos, dates):
+        bs = record.blocks_by_numbers(con, nos)
+        return web.print_statements(nos, dates, clients={n: b["client"] for n, b in bs.items() if b.get("client")})
+
+    results, m = renumber.redo_missing(con, cfg, web, results, redo, key="reason", skip_printed=True, wss=wss)
+    if m:
+        blocks = {**{k: v for k, v in blocks.items() if k not in m}, **record.blocks_by_numbers(con, list(m.values()))}
+    return results, blocks
 
 
 def finish(con: sqlite3.Connection, cfg: dict, web, results: list[dict], blocks: dict[str, dict],

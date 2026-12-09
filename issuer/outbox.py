@@ -80,6 +80,7 @@ class Issuer:
         self._lock_busy_logged = None
         self.web_headless = None           # 테스트용 (None = 실제 세션 판정)
         self.color_retry_web = None        # 테스트용 (None = GyeongriWeb) — 인쇄 뒤 색 재시도
+        self.renumber_web = None           # 테스트용 (None = GyeongriWeb) — 명세표번호 변경 점검
         self._handoff_swept = False        # 시작 1회: outbox에 남은 실패 파일 → 드롭박스 인계
 
     def log_mode_once(self) -> None:
@@ -221,6 +222,10 @@ class Issuer:
                 web_mode.retry_print_colors(self, self.color_retry_web, self.web_headless)
             except Exception:
                 logger.exception("인쇄 뒤 색 재시도 실패")
+            try:   # 경리나라에서 수정 저장해 번호가 바뀐 오늘 명세표 — 10분마다 (오늘 발행한 것 없으면 브라우저 안 엶)
+                web_mode.renumber_check(self, self.renumber_web, self.web_headless)
+            except Exception:
+                logger.exception("명세표번호 점검 실패")
         return path
 
     def handoff_tick(self) -> None:

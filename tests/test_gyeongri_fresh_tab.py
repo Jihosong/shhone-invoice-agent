@@ -191,6 +191,7 @@ class Browser:
         return CDP(self.log)
 
 
+@pytest.mark.real_gyeongri_open
 def test_open_launches_chrome_with_local_network_presets(web, monkeypatch, tmp_path):
     import playwright.sync_api as sapi
     ctx, log, launched = Context([Page()]), [], []
