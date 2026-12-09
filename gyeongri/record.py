@@ -32,6 +32,8 @@ UPLOAD_BLOCK_COLUMNS = {"statement_no": "TEXT", "gy_date": "TEXT", "gy_total": "
                         "gy_checked_at": "TEXT", "printed_at": "TEXT",   # printed_at: 그 명세표 인쇄 확인 시각
                         "print_color_at": "TEXT"}   # print_color_at: 인쇄 뒤 색(초록) 바꾼 시각 — 비면 색 재시도 대상
 SKIP_STATES = ("", None, "제외-월말일괄")
+# 월말 결산(month_end — 삼화연마 말일자 명세표 한 장) 묶음 id 머리. 이 묶음의 행은 제외-월말일괄이어도 발행 기록
+MONTH_END_PREFIX = "월말-"
 
 
 def require_upload_columns(con: sqlite3.Connection) -> None:
@@ -98,7 +100,7 @@ def record_upload_db(con: sqlite3.Connection, file_name: str, assigned: list[dic
                     (b["no"], ts, b["block_id"]))
         for i, rid in enumerate(b["row_ids"]):
             st = con.execute("SELECT status FROM rows WHERE row_id=?", (rid,)).fetchone()
-            if st is None or st[0] in SKIP_STATES:
+            if st is None or (st[0] in SKIP_STATES and not str(b["block_id"]).startswith(MONTH_END_PREFIX)):
                 continue
             if i == 0:
                 con.execute("UPDATE rows SET status=?, author=?, issued_at=COALESCE(issued_at, ?) WHERE row_id=?",

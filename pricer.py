@@ -1,8 +1,8 @@
 """단가 산출 모듈.
 
 v1: 호닝파이프(kind: pipe) — 구글 시트 단가표(price_sheet.py, 5분 캐시 → 지난 캐시 → data/price_table.xlsx 예비)로 결정적 계산.
-    단가 = round10(1M당단가 × 가격인상상수 × 길이/1000), 소관이면 × 0.9 (1M당 소관가격 열이 있는 표는 그 값, ×0.9 없음).
-    거래처별 표: sheets.pipe.price_clients (대성연마·삼화연마 / 한국유압·영성기공), 나머지는 삼화호닝
+    단가 규칙은 config/pipe_rules.yaml (pipe_rules.quote — 월말 결산과 같은 계산): 기본표 '삼화호닝', 소관 × 0.9.
+    월말 거래처 그룹(대성·삼화연마 / 한국하이드로릭·영성기공)은 그룹 탭 → 없으면 기본표 × 비율, 5m 초과 가산
 임가공(kind: job) — pricer_job 사다리(사전단가·동일품) → 미결은 pricer_ai(Claude, 일일 상한).
     confidence high만 견적완료. mid/low는 단가 + '[가견적-mid]'/'[가견적-low]' + 견적확인필요(발행 차단).
     사람이 상태 칸을 비우면 적힌 단가로 '견적완료(사람확인)', 단가를 고치면 고친 값으로 '견적완료(사람수정)'
@@ -316,6 +316,20 @@ class Pricer:
         """거래처별 단가표 (빈칸·매핑에 없는 거래처 → 기본 '삼화호닝')."""
         return self.price_tables(scfg).for_client(client)[1]
 
+    def quote_row(self, scfg: dict, client: str, size, length, qty, pipe_type) -> tuple[int, str]:
+        """config/pipe_rules.yaml 규칙으로 (단가, 산출근거) — 월말 결산(month_end)과 같은 계산. 실패는 QuoteError."""
+        import price_sheet
+        import pipe_rules
+        rules = pipe_rules.load()
+        default_tab = rules.get("default_table") or price_sheet.DEFAULT_TAB
+
+        def tables(tab):   # 기본표는 table_for(scfg) — 테스트가 갈아 끼우는 자리
+            if tab == default_tab:
+                return self.table_for(scfg)
+            return pipe_rules.tables_from(self.price_tables(scfg))(tab)
+        q = pipe_rules.quote(rules, tables, client, size, length, qty, pipe_type)
+        return q.price, q.basis
+
     def table_of_row(self, scfg: dict, client: str) -> dict[str, PriceEntry]:
         """행 거래처의 표 — 거래처별 표 매핑에 걸리는 거래처만 따로 찾고, 나머지는 table_for(scfg)."""
         import price_sheet
@@ -394,7 +408,11 @@ class Pricer:
 
             tag = r.get("block_tag") or ""
             price_cell, body = cell(row, "unit_price"), strip_block_tag(cell(row, "basis"))
-            table = self.table_of_row(scfg, r.get("client_resolved") or cell(row, "client"))
+            row_client = r.get("client_resolved") or cell(row, "client")
+
+            def quote_row(row=row, row_client=row_client):
+                return self.quote_row(scfg, row_client, cell(row, "size"), cell(row, "length"),
+                                      cell(row, "qty"), cell(row, "pipe_type"))
 
             def set_basis(text, tag=tag):
                 set_cell(rownum, "basis", with_block_tag(tag, text) if tag else text)
@@ -405,8 +423,7 @@ class Pricer:
                 if (price_cell and not body) or same_fp:
                     continue  # 사람이 적은 가격 / 이미 가견적함 (보류 중 사람이 고친 단가는 해제 때 사람수정)
                 try:
-                    price, basis = quote_pipe(table, cell(row, "size"), cell(row, "length"),
-                                              cell(row, "qty"), cell(row, "pipe_type"))
+                    price, basis = quote_row()
                     method = "단가표"
                 except QuoteError as e:
                     price, basis, method = "", str(e), "실패"
@@ -442,8 +459,7 @@ class Pricer:
                 msg = f"사람 단가 {hp} 복원 ({day} 사람 확정, 사양 같음 — 다시 계산 안 함)"
             else:
                 try:
-                    price, basis = quote_pipe(table, cell(row, "size"), cell(row, "length"),
-                                              cell(row, "qty"), cell(row, "pipe_type"))
+                    price, basis = quote_row()
                     if body.startswith(UNREG_TAG):  # 보류-미등록 가견적 행의 거래처가 해석됨 → 다시 계산해 확정
                         basis += " | 거래처 등록 후 확정"
                     set_cell(rownum, "unit_price", price)

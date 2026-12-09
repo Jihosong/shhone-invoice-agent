@@ -1,0 +1,92 @@
+# 호닝파이프 단가 규칙 + 월말 결산 거래처 (config/pipe_rules.yaml)
+#
+# 이 파일 하나를 두 곳이 같이 쓴다:
+#   1) 평소 견적 — 호닝파이프 행의 단가(S열)를 에이전트가 계산할 때 (pricer.py)
+#   2) 월말 결산 — 시트 Q1을 체크하면 만드는 거래명세표의 "(계산)" 단가 (month_end.py)
+# 표 값(1M당 가격 × 가격인상 상수)은 구글 시트 단가표(sheets.yaml pipe.price_sheet_id)에서 읽는다 — 여기엔 비율만.
+# 고치면 다음 견적·다음 결산부터 반영 (재시작 필요 없음).
+#
+# 단가 계산 = 표 값 × 길이(mm)/1000 × 비율 [× 긴 파이프 가산] → 10원 단위 반올림.  세액 = 공급가액의 10%.
+
+round_to: 10        # 10원 단위 반올림
+vat_rate: 0.1       # 세액 10%
+
+# 기본표 = 단가표 시트의 '삼화호닝' 탭 (아래 그룹에 없는 거래처는 전부 이 규칙)
+default_table: 삼화호닝
+default:
+  hp:     {rate: 1.0}     # H.P.  = 기본표 그대로 (기본표에 규격 없으면 '확인 필요')
+  sogwan: {rate: 0.9}     # 소관  = 기본표 × 0.9
+
+# 거래처 그룹별 규칙. clients 의 이름이 거래처 칸에 있으면 (공백 무시, 1글자 틀림까지) 그 그룹.
+#   table:        이 탭에서 먼저 찾음 (column: hp = 1M당 호닝가격 G열, sogwan = 1M당 소관가격 H열)
+#   missing_rate: 그 탭에 규격이 없으면 기본표 × 이 비율 (table 이 없으면 처음부터 기본표 × 이 비율)
+#   long_mm / long_rate: 길이가 long_mm 를 넘으면(초과) × long_rate
+groups:
+  대성·삼화연마:
+    clients: [대성연마, 대성특수철강, 삼화연마]
+    hp:     {table: 대성연마/삼화연마, missing_rate: 0.82}   # '대성연마/삼화연마' 탭, 없으면 기본 × 0.82
+    sogwan: {missing_rate: 0.75}                             # 소관은 기본 × 0.75
+  한국하이드로릭·영성기공:
+    clients: [한국하이드로릭, 한국유압, 영성기공]
+    hp:     {table: 한국유압/영성기공, column: hp, missing_rate: 0.85, long_mm: 5000, long_rate: 1.15}
+    #        '한국유압/영성기공' 탭 G열(1M당 호닝가격), 없으면 기본 × 0.85, 5m 넘으면 × 1.15
+    sogwan: {table: 한국유압/영성기공, column: sogwan, missing_rate: 0.78, long_mm: 5000, long_rate: 1.05}
+    #        같은 탭 H열(1M당 소관가격), 없으면 기본 × 0.78, 5m 넘으면 × 1.05
+
+# ---------------------------------------------------------------- 월말 결산
+# 시트 Q1 체크 → 그 탭의 달 말일자로 거래처별 결산. 여기 있는 거래처는 평소 개별 발행(작업완료 체크)에서 빠진다
+#   (sheets.yaml common.skip_clients 와 같이 — 상태 '제외-월말일괄').
+# form: true  → 거래명세표 PDF(A4 한 장) + 같은 내용 xlsx
+# gyeongri: true → 양식 없이 경리나라에 말일자 명세표 1장으로 등록·인쇄 (기존 업로드·인쇄 흐름)
+# deduction: true → 탭 W1 차감액 / X1 항목명 적용 (합계 아래 '항목명 : 차감액')
+month_end:
+  folder: 월말            # issue.handoff_dir\월말\YYYY-MM\ 에 저장
+  deduction_label: 호닝 툴 및 기타 가공 도움   # X1 이 비었을 때 항목명
+  clients:
+    - name: 한국하이드로릭
+      aliases: [한국유압]
+      form: true
+      deduction: true
+      official: 한국하이드로릭
+      reg_no: 714-37-01332
+      ceo: 이지현
+      address: 경기도 시흥시 옥구천동로 98, F동 103호
+      tel: 031-499-9754
+      fax: 031-499-9752
+    - name: 대성연마
+      aliases: [대성특수철강]
+      form: true
+      official: 대성특수철강
+      reg_no: 107-14-66294
+      ceo: 송시호
+      address: 서울 영등포구 문래동3가 56-1
+      tel: 02-2675-2833
+      fax: 02-2672-0340
+    - name: 영성기공
+      form: true
+      official: 영성기공
+      reg_no: 136-07-77490
+      ceo: 조관옥
+      address: 경기도 시흥시 공단1대로 156번지 104호(정왕동)
+      tel: 031-432-1450
+      fax: 031-319-1450
+    - name: 삼화연마
+      gyeongri: true
+      official: 삼화연마
+      reg_no: 134-18-95334
+      ceo: 송원선
+      address: 경기도 시흥시 옥구천동로 98, H-104
+      tel: 031-433-3639
+      fax: 031-434-3639
+
+# 거래명세표 오른쪽 공급자 칸
+supplier:
+  name: 주식회사 삼화호닝
+  reg_no: 247-81-03793
+  ceo: 송세정
+  address: 경기도 시흥시 공단2대로 139번길 28 (정왕동)
+  biz_type: 제조업
+  biz_item: 호닝, 연마
+  tel: 031-497-0898
+  fax: 031-497-0897
+  stamp: assets/stamp.jpg      # 성명 칸 오른쪽에 겹쳐 찍음

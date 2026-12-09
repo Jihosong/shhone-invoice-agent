@@ -4,7 +4,7 @@
   삼화호닝          A 규격, B 길이, C 단가(수식), D 상수, E 1M당 가격
   대성연마/삼화연마  A 규격, B 길이, C 단가(수식), D 상수, E 빈칸, F 1M당 가격
   한국유압/영성기공  A 규격, B 길이, C 소관 단가, D 호닝 단가, E 상수, F 빈칸, G 1M당 호닝가격, H 1M당 소관가격
-거래처별 표 선택: sheets.pipe.price_clients (대성연마·삼화연마 → 둘째 탭, 한국유압·영성기공 → 셋째 탭), 나머지는 삼화호닝.
+거래처별 표 선택·비율은 config/pipe_rules.yaml (pipe_rules.quote). tab_for_client 는 예전 매핑(price_clients/DEFAULT_CLIENTS) — 보조용.
 
 읽기: 세 탭을 values_batch_get 한 번 (탭 이름의 '/'는 A1 표기 따옴표로 그대로), 5분 캐시(CACHE_SEC).
   머리글 확인 — 2행 '규격'·'상수'·'1M당' 글자가 기대 열에 없으면 그 탭은 시트 값을 쓰지 않음 (WARNING + 문자 하루 1회).

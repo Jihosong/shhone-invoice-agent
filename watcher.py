@@ -1455,6 +1455,7 @@ class Watcher:
         except Exception:
             books.pop(key, None)
             raise
+        self.__dict__.setdefault("_tabs", {})[key] = tabs   # 월말 결산(month_end) Q1 확인용 — 탭 목록 다시 안 읽음
         today = getattr(self, "today_fn", date.today)()
         quote_ids: set[str] = set()
         if scfg.get("kind") == "job":
@@ -1634,7 +1635,7 @@ class Watcher:
         rx = (self.cfg.get("raydex_filter") or {}) if isinstance(getattr(self, "cfg", None), dict) else {}
         rx_key = master.norm.key(str(rx.get("client") or ""))[0] if rx.get("enabled") else ""
         ai = self.common["author_ai_value"]
-        skip_clients = [norm_text(c) for c in self.common.get("skip_clients") or []]
+        skip_clients = SkipClients(self.common.get("skip_clients") or [], pipe=scfg.get("kind") == "pipe")
         now = datetime.now()
         # 발행 파일에 담긴 묶음: block_id → (파일명, removed_at, issued_at) — 산출근거 '[→ 파일]' 표시·발행후수정-확인 판정
         filed_map, human_map = {}, {}
@@ -2712,9 +2713,10 @@ class Watcher:
         (작성자 AI인 기존건은 아래 일반 규칙 — 발행 후보 여부는 work_end_flipped_at으로 이미 막혀 있음)
         changed·age는 묶음 단위 값(묶음 안 어느 행이든 변경 / 묶음 최신 last_change 이후 경과).
         """
-        nclient = norm_text(client) or ""
-        if any(s and s in nclient for s in skip_clients):
-            return ST_SKIP
+        if skip_clients(client) if callable(skip_clients) else \
+                any(s and s in (norm_text(client) or "") for s in skip_clients):
+            # 월말 결산(month_end)으로 등록된 행(삼화연마 말일자 명세표)은 발행 상태를 그대로 — 발행 뒤 변경은 위 판정 결과
+            return status if status in (*ISSUED_STATES, ST_POST_EDIT) else ST_SKIP
         if author and author != ai:
             return None
         if status == ST_POST_EDIT or (status == ST_PENDING and filed):
@@ -2733,6 +2735,38 @@ class Watcher:
             return status
         # 신규/입력중/확정, 또는 견적 이후 단계에서 내용이 바뀐 행 → 안정화 규칙
         return ST_TYPING if age < settle else ST_CONFIRMED
+
+
+class SkipClients:
+    """월말 일괄 거래처 판정 (common.skip_clients). 공백 무시 포함 일치. 호닝파이프 시트는 config/pipe_rules.yaml
+    month_end 거래처(이름·별칭)까지 더하고, 이름 뒤 날짜·메모('대성연마 12/10')와 1글자 차이('연성기공')도 월말 거래처로 본다
+    — 월말 결산(month_end)이 잡는 행과 개별 발행에서 빠지는 행이 같아야 하므로 같은 판정(pipe_rules.match_name)."""
+
+    def __init__(self, names, pipe: bool = False):
+        import pipe_rules
+        self.names = [str(n) for n in names if str(n or "").strip()]
+        self.keys = [pipe_rules.compact(n) for n in self.names]
+        self.pipe = pipe
+        self.by_name: dict[str, str] = {}
+        if pipe:
+            self.by_name = {n: n for n in self.names}
+            try:
+                for c in (pipe_rules.load().get("month_end") or {}).get("clients") or []:
+                    for n in [c.get("name"), c.get("official"), *(c.get("aliases") or [])]:
+                        if n:
+                            self.by_name[str(n)] = str(n)
+            except Exception as e:  # noqa: BLE001 — 규칙 파일 문제로 감시가 멈추면 안 됨 (skip_clients만으로)
+                logger.warning("pipe_rules.yaml 월말 거래처 읽기 실패 — skip_clients만 사용: {}", e)
+
+    def __call__(self, client) -> bool:
+        import pipe_rules
+        key = pipe_rules.compact(client)
+        if any(k and k in key for k in self.keys):
+            return True
+        return bool(self.pipe and pipe_rules.match_name(client, self.by_name)[0])
+
+    def __iter__(self):
+        return iter(self.names)
 
 
 def run(once: bool = False, dry_run: bool = False) -> None:

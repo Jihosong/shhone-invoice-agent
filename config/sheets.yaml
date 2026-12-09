@@ -22,8 +22,11 @@ common:
   active_tab_rule: current_month
   month_tab_pattern: '^\d{1,2}월$'
   author_ai_value: AI            # 작성자 칸에 에이전트가 쓰는 값
-  skip_clients:                  # 월말 일괄 처리 거래처 → 에이전트 제외 (상태: 제외-월말일괄)
+  skip_clients:                  # 월말 일괄 처리 거래처 → 에이전트 제외 (상태: 제외-월말일괄). 공백 무시.
+    #   호닝파이프 시트는 config/pipe_rules.yaml month_end 거래처(별칭 포함)도 더하고 1글자 차이('연성기공')까지 제외
+    #   — 월말 결산(Q1)이 잡는 행과 같게. 삼화연마 월말 명세표로 등록된 행은 명세표발행완료(AI)/인쇄완료 그대로 둠
     - 대성연마
+    - 대성특수철강
     - 삼화연마
     - 한국유압
     - 한국하이드로릭
@@ -272,12 +275,7 @@ sheets:
       대성연마/삼화연마: 대성연마/삼화연마
       한국유압/영성기공: 한국유압/영성기공
     price_default_tab: 삼화호닝
-    price_clients:                # 거래처(포함 일치) → 탭. 없으면 기본 탭
-      대성연마: 대성연마/삼화연마
-      삼화연마: 대성연마/삼화연마
-      한국유압: 한국유압/영성기공
-      한국하이드로릭: 한국유압/영성기공
-      영성기공: 한국유압/영성기공
+    # 거래처별 표 선택·할인 비율·5m 가산은 config/pipe_rules.yaml (견적과 월말 결산이 같이 씀)
     price_table: data/price_table.xlsx   # 예비
 
 # 경리나라 웹(크롬) 자동화 — gyeongri/web.py · agent.py gyeongri check

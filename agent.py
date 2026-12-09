@@ -38,6 +38,7 @@
     python agent.py gyeongri print-pending  # 우리가 올린 것 중 인쇄 기록 없는 노랑만 인쇄 + 초록 (재실행해도 중복 없음)
     python agent.py envelope test [--origin 52.5,0] [--pdf-only]  # A4 좌표 시험지 (10mm 눈금·좌표·봉투 자리·견본)
     python agent.py envelope print <거래처> [--pdf-only]  # 택배주소 탭에서 찾아 봉투 1장 (수동)
+    python agent.py monthend <탭> [--out 폴더] [--upload]  # 호닝파이프 월말 결산을 Q1 체크 없이 (Q1·문자 안 건드림)
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
@@ -211,6 +212,8 @@ def _run_loop(args: argparse.Namespace) -> None:
     cycles = 0
     import unreg_sync
     unreg = unreg_sync.UnregSync()
+    import month_end
+    monthly = month_end.MonthEndWatch(cfg) if "pipe" in (cfg.get("sheets") or {}) else None
     while True:
         started = time.monotonic()
         _guarded(lambda: _quote_cycle(w, p))
@@ -221,6 +224,12 @@ def _run_loop(args: argparse.Namespace) -> None:
         iss.run_once(w.snapshots, bundle=due)
         if due and not getattr(iss, "lock_skipped", False):   # CLI가 경리나라를 쓰느라 건너뛴 묶기는 다음 바퀴에 다시
             last_bundle = started
+        if monthly is not None:   # 호닝파이프 당월·직전 달 탭 Q1 체크 → 월말 결산 (Q1:X1 읽기 1회)
+            try:
+                monthly.tick(w, iss, dry_run=args.dry_run)
+            except Exception:
+                logger.exception("월말 결산 확인 실패")
+            hangwatch.progress("월말 결산 확인 끝")
         if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 잠금 규칙 그대로) → 다음 바퀴에 해제
             unreg.maybe_run(w.snapshots)
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
@@ -688,18 +697,55 @@ def cmd_pipe_price(args: argparse.Namespace) -> None:
 
     import price_sheet
     import watcher
-    from pricer import SOGWAN, H_P, QuoteError, quote_pipe
+    from pricer import SOGWAN, H_P, QuoteError
 
     cfg = watcher.load_config()
     scfg = cfg["sheets"]["pipe"]
     pt = price_sheet.PriceTables(scfg, price_sheet.sheet_reader(cfg) if scfg.get("price_sheet_id") else None)
-    tab, table = pt.for_client(args.client or "")
+    import pipe_rules
     try:
-        price, basis = quote_pipe(table, args.size, args.length, "1", SOGWAN if args.sogwan else H_P)
+        q = pipe_rules.quote(pipe_rules.load(), pipe_rules.tables_from(pt), args.client or "", args.size,
+                             args.length, "1", SOGWAN if args.sogwan else H_P)
     except QuoteError as e:
-        print(f"견적 불가 [{tab} · {pt.source.get(tab, '-')}]: {e}")
+        print(f"견적 불가: {e}")
         sys.exit(1)
-    print(f"{price:,}원  [{tab} · {pt.source.get(tab, '-')}]  {basis}")
+    print(f"{q.price:,}원  [{q.table} · {pt.source.get(q.table, '-')}]  {q.basis}")
+
+
+def cmd_monthend(args: argparse.Namespace) -> None:
+    """agent.py monthend <탭> [--out 폴더] [--no-upload] — Q1 체크 없이 그 탭으로 월말 결산 (확인·재생성용).
+    기본은 Q1 을 건드리지 않고 문자도 안 보냄. 삼화연마 경리나라 등록은 --upload 를 줄 때만 (에이전트가 돌고 있으면
+    경리나라 잠금을 기다림)."""
+    import sys
+    from pathlib import Path
+
+    import month_end
+    import watcher
+
+    cfg = watcher.load_config()
+    scfg = cfg["sheets"]["pipe"]
+    gc = watcher.sheets_client(cfg["common"]["credentials_file"])
+    sh = gc.open_by_key(scfg["spreadsheet_id"])
+    ws = sh.worksheet(args.tab)
+    trig = (sh.values_batch_get([month_end._a1(ws.title, month_end.TRIGGER_RANGE)],
+                                params={"valueRenderOption": "UNFORMATTED_VALUE"})
+            .get("valueRanges", [{}])[0].get("values") or [[]])[0]
+    issuer = None
+    if args.upload:
+        from issuer.outbox import Issuer
+        con = _db()
+        issuer = Issuer(cfg, con)
+    mw = month_end.MonthEndWatch(cfg)
+    rep = mw.run_tab(ws, trig, issuer, folder=Path(args.out) if args.out else None, upload=bool(args.upload),
+                     reset=False)
+    if rep is None:
+        print("월말 결산 실패 — logs/agent.log 확인")
+        sys.exit(1)
+    for s in rep.lines():
+        print(s)
+    for name, lay in rep.layout.items():
+        print(f"  {name}: 표 {lay['rows']}줄, 글자 {lay['pt']}pt, {lay['pages']}쪽")
+    print(f"파일: {rep.folder}")
 
 
 def cmd_calibrate(args: argparse.Namespace) -> None:
@@ -840,6 +886,11 @@ def main() -> None:
     p_ppp.add_argument("--client", default="", help="거래처 (대성연마·한국유압 등은 그 표)")
     p_ppp.add_argument("--sogwan", action="store_true", help="소관 (기본 H.P)")
     p_ppp.set_defaults(func=cmd_pipe_price)
+    p_me = sub.add_parser("monthend", help="호닝파이프 월말 결산 (Q1 체크 없이 탭 지정): monthend <탭> [--out 폴더]")
+    p_me.add_argument("tab", help="호닝파이프 시트 탭 이름 (예: 11월, 당월)")
+    p_me.add_argument("--out", help="저장 폴더 (기본 issue.handoff_dir\\월말\\YYYY-MM)")
+    p_me.add_argument("--upload", action="store_true", help="삼화연마 말일자 명세표를 경리나라에 등록·인쇄까지 (기본은 안 함)")
+    p_me.set_defaults(func=cmd_monthend)
     p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
     p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")
     p_ait.add_argument("--timeout", type=float, default=45.0, help="요청 timeout 초 (재시도 없음, 기본 45)")
