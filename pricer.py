@@ -145,6 +145,17 @@ def plus_tag(inp) -> str:
     return f"[+ 누락 추정: {n}품목] " if n else ""
 
 
+def with_hole_tag(basis: str, inp) -> str:
+    """산출근거에 '[다홀 N] ' — 맨 앞 (가견적 표시 '[가견적-mid] '가 있으면 그 바로 뒤). 이미 있으면 그대로."""
+    from pricer_job import hole_tag
+
+    tag = hole_tag(inp)
+    if not tag or tag in basis:
+        return basis
+    g = GAGYEON_RE.match(basis)
+    return f"{g.group(0)}{tag}{basis[g.end():]}" if g else f"{tag}{basis}"
+
+
 def gagyeon_tag(conf: str) -> str:
     return f"[가견적-{conf}]"
 
@@ -665,6 +676,8 @@ class Pricer:
             out = self.quote_job_multi(inp, segs, index, cutoff, rx, max_conf)
         else:
             out = self._quote_job_one(inp, index, cutoff, max_conf, rx[0])
+            if inp.holes > 1:   # 다홀품: 산출근거 앞 '[다홀 N]' (가견적 표시가 있으면 그 뒤 — 사람 확인 판정 유지)
+                out = (out[0], with_hole_tag(out[1], inp)) + tuple(out[2:])
         if not any(rx):
             return out
         price, basis, status, method, conf = out

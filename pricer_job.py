@@ -96,16 +96,25 @@ class JobInput:
     chidae: float | None = None   # 치대(연마량) mm, 절댓값
     change_note: str = ""         # 견적완료 후 큰 변경으로 재견적할 때 (watcher requote) — AI 프롬프트에 명시
     unreg_name: str = ""          # 보류-미등록 가견적: 시트 거래처 표기 — 같은 표기의 미등록 학습 줄을 AI 참고 맨 앞에
+    holes: int = 1                # 다홀품(한 물건에 구멍 여럿)이면 구멍 수 (multi_hole)
+    hole_dims: list = field(default_factory=list)   # 구멍별 치수 글 ('Ø25.1 +0~+0.03')
+    hole_dias: list = field(default_factory=list)   # 구멍별 구경
 
     @classmethod
     def from_raw(cls, raw: dict, client: str = "", reg_no: str = "", on_date: date | None = None) -> "JobInput":
         raw = {f: str(raw.get(f) or "").strip() for f in RAW_FIELDS}
         p = parse_row(raw)
-        return cls(client or "", reg_no or "", on_date, raw, p["dia"],
-                   [float(x) for x in p["dia_all"].split()] if p["dia_all"] else [],
-                   p["tol_lo"], p["tol_hi"], p["length"], p["qty"],
-                   [x for x in p["material"].split(",") if x], [x for x in p["specials"].split(",") if x],
-                   p["chidae"])
+        inp = cls(client or "", reg_no or "", on_date, raw, p["dia"],
+                  [float(x) for x in p["dia_all"].split()] if p["dia_all"] else [],
+                  p["tol_lo"], p["tol_hi"], p["length"], p["qty"],
+                  [x for x in p["material"].split(",") if x], [x for x in p["specials"].split(",") if x],
+                  p["chidae"])
+        if mh := multi_hole(raw):
+            inp.holes, inp.hole_dims, inp.hole_dias = mh.n, list(mh.dims), list(mh.dias)
+            inp.qty = mh.qty   # 'N개'만 (구멍 수 표기를 수량으로 읽지 않음)
+            if mh.length:
+                inp.length = mh.length
+        return inp
 
     @classmethod
     def from_sheet_row(cls, row: list[str], cols: dict, client: str, reg_no: str,
@@ -261,7 +270,7 @@ def same_item_lines(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_
     out = [ln for ln in index.client_lines(inp.reg_no, inp.client)
            if ln.date < cutoff_date and ln.id not in exclude_ids and ln.unit_price and ln.unit_price > 0
            and ln.dia is not None and abs(ln.dia - inp.dia) <= SAME_DIA_TOL
-           and _tol_same(inp, ln) and _len_same(inp, ln) and _chidae_same(inp, ln)
+           and _tol_same(inp, ln) and _len_same(inp, ln) and _chidae_same(inp, ln) and holes_same(inp, ln)
            and (line_keywords(ln) == kw or (loose_kw and kw < line_keywords(ln)))]
     out.sort(key=lambda ln: (line_keywords(ln) == kw, ln.date, ln.id), reverse=True)
     return out
@@ -580,8 +589,92 @@ def _item_src_field(raw: dict) -> str:
     return "spec_qty" if parse_dias(raw.get("spec_qty", "")) else "main_msg"
 
 
+@dataclass(frozen=True)
+class Holes:
+    """다홀품: 한 물건에 구멍 n개 — 한 품목, 수량은 줄의 'N개' 하나, 단가는 물건 1개당 하나."""
+    n: int
+    dims: tuple        # 구멍별 치수 글 (Ø·공차, 'Ø25.1 +0~+0.03')
+    dias: tuple        # 구멍별 구경
+    specs: tuple       # 구멍별 규격 글 (머리말, 구간) — 명세표 규격 ' + ' 병기용
+    qty: int | None
+    length: float | None
+    marked: bool       # '2HOLE'·'3구멍' 같은 표기로 확정
+
+
+def multi_hole(raw: dict) -> Holes | None:
+    """다홀품 판정 (아니면 None).
+    1) D·E 어디든 구멍 수 표기('2HOLE'·'4 HOLE'·'2홀'·'3구멍', 합 2 이상) → 수량 위치와 관계없이 다홀품, 구멍 수 = 표기.
+    2) 표기 없음: '+'로 나뉜 구경 조각이 2개 이상인데 'N개' 수량 표기가 줄 끝(마지막 조각)에 하나뿐 → 다홀품,
+       구멍 수 = 조각 수. (조각엔 수량이 없고 E에만 수량이 있는 D 행은 줄 끝 수량이 아님 → 지금처럼 갯수 불명.)
+    조각마다 수량이 있으면('1개 + 1개') 지금처럼 다품목. '+' 누락 추정(수량 2회 이상)은 해당 없음."""
+    from job_parse import _head_core, hole_marks, item_segments, parse_length, parse_qty, qty_marks, strip_hole_marks
+
+    field_ = _item_src_field(raw)
+    other = "main_msg" if field_ == "spec_qty" else "spec_qty"
+    src = raw.get(field_, "") or ""
+    marks = hole_marks(src) or hole_marks(raw.get(other, ""))
+    clean = strip_hole_marks(src)
+    segs = item_segments(clean)
+    if not segs:
+        return None
+    qs = qty_marks(clean)
+    seg_q = [bool(qty_marks(seg)) for _, seg in segs]
+    e_qty = parse_qty(raw.get("spec_qty", "")) if field_ == "main_msg" else None
+    if marks >= 2:
+        n, marked = marks, True
+    elif (len(segs) >= 2 and len(qs) == 1 and seg_q[-1] and not any(seg_q[:-1])
+          and not re.search(r"각\s*\d+\s*\D{0,3}\s*$", clean)):   # '/ 각10개' = 품목마다 10개 → 다품목
+        n, marked = len(segs), False
+    else:
+        return None
+    if qs:   # 조각마다 합('/ 2개+2개' = 4), 구멍 조각마다 같은 수량이 적혀 있으면 그 하나('Ø225 / 1개 + Ø64.7 / 1개')
+        per = [sum(q) for q in (qty_marks(seg) for _, seg in segs) if q]
+        qty = per[0] if len(set(per)) == 1 else sum(per)
+    else:
+        qty = e_qty or (qty_marks(raw.get(other, "")) or [None])[-1]
+    from job_parse import parse_dias as _pd
+    dims = tuple(_head_core(seg) for _, seg in segs)
+    dias = tuple(d for seg in dims for d in _pd(seg)[:1])
+    lens = [x for x in (parse_length(seg) for _, seg in segs) if x]
+    return Holes(n, dims, dias, tuple(segs), qty, lens[-1] if lens else None, marked)
+
+
+def hole_tag(inp) -> str:
+    """다홀품 산출근거 머리 '[다홀 N] ' (아니면 '')."""
+    return f"[다홀 {inp.holes}] " if getattr(inp, "holes", 1) > 1 else ""
+
+
+def text_holes(spec: str, item: str = "") -> tuple[int, list[float]]:
+    """명세표 줄 → (구멍 수, 구멍별 구경). 구멍 수 표기('2HOLE'·'2구멍')가 품목명·규격에 있으면 그 수,
+    없으면 규격의 괄호 밖 구경 수 (품목명의 Ø는 세지 않음 — 'Ø110 뚜껑 …' + 'Ø111'). 규격에 Ø가 없으면 품목명에서."""
+    from job_parse import _DIA_RE, _dia_spans, _outside_parens, hole_marks, strip_hole_marks
+
+    marks = hole_marks(f"{item or ''} {spec or ''}")
+    s = strip_hole_marks(spec or "")
+    if not _DIA_RE.search(s):
+        s = strip_hole_marks(item or "")
+    if not _DIA_RE.search(s):   # Ø 표기 없는 줄 — 맨 숫자(기장 등)를 구멍으로 세지 않음
+        return (marks if marks >= 2 else 1), []
+    dias = [d for d, st, _ in _dia_spans(s)   # 괄호 안 치수 메모·'~Ø' 범위 끝은 구멍이 아님
+            if _outside_parens(s, st) and not s[max(0, st - 2):st].strip().endswith("~")]
+    return (marks if marks >= 2 else max(len(dias), 1)), dias
+
+
+def holes_same(inp, ln: DbLine) -> bool:
+    """동일품 구멍 조건: 구멍 수와 구멍별 구경이 모두 같아야 (한 구멍짜리끼리는 지금 비교 그대로)."""
+    n, dias = text_holes(ln.spec or "", ln.item or "")
+    if getattr(inp, "holes", 1) <= 1:
+        return n <= 1
+    if n != inp.holes:
+        return False
+    mine = sorted(inp.hole_dias)
+    return len(dias) == len(mine) and all(abs(a - b) <= SAME_DIA_TOL for a, b in zip(sorted(dias), mine))
+
+
 def item_count(raw: dict) -> int:
-    """행의 품목 수 (발행 줄 수와 같음). 구경 없는 행은 1."""
+    """행의 품목 수 (발행 줄 수와 같음). 구경 없는 행·다홀품은 1."""
+    if multi_hole(raw):
+        return 1
     return len(item_texts(raw.get(_item_src_field(raw), ""))) or 1
 
 
@@ -596,6 +689,8 @@ def item_qtys(raw: dict) -> list[int | None]:
     (E 수량 하나를 여러 품목이 나눠 가질 수는 없음 → 그대로 None → multi_problem '갯수 불명')."""
     from job_parse import item_segments, parse_qty
 
+    if mh := multi_hole(raw):
+        return [mh.qty]
     field_ = _item_src_field(raw)
     qtys = [parse_qty(seg) for _, seg in item_segments(raw.get(field_, ""))]
     missing = [i for i, q in enumerate(qtys) if not q]
@@ -641,7 +736,7 @@ def split_items(inp: JobInput) -> list[JobInput]:
     (D '6/5.5/5', D '개당 5000원 / 개당 6000원'). 수량은 item_qtys (D에서 나눈 행의 E 수량 보충). 품목이 하나면 [inp]."""
     field_ = _item_src_field(inp.raw)
     texts = item_texts(inp.raw.get(field_, ""))
-    if len(texts) <= 1:
+    if len(texts) <= 1 or inp.holes > 1:   # 다홀품은 한 품목 (from_raw가 구멍 수·치수를 채움)
         return [inp]
     n = len(texts)
     per: dict[str, list[str]] = {}

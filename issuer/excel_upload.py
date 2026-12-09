@@ -173,6 +173,17 @@ def job_name(text: str) -> str:
     return " ".join(words + [JOB_FACE if "면작업" in labels else JOB_BASE])
 
 
+HOLE_NAME_RE = re.compile(r"\d+\s*(?:HOLE|홀|구멍)", re.I)
+
+
+def hole_name(name: str, holes: int) -> str:
+    """다홀품 품목명: 구멍 수 표기가 없으면 앞에 'NHOLE ' ('2HOLE 시린더호닝'). '다공' 낱말은 구멍 수로 대신."""
+    if holes <= 1 or HOLE_NAME_RE.search(name or ""):
+        return name
+    rest = " ".join(w for w in (name or "").split() if w != "다공")
+    return f"{holes}HOLE {rest}".strip()
+
+
 def job_segments(text: str) -> list[str]:
     """E(구경 없으면 D) 글 → 품목 구간들 (job_parse.item_segments: 수량 뒤 '+'·구경마다, 공통 머리 상속)."""
     from job_parse import item_segments
@@ -243,7 +254,8 @@ class ItemPart:
     length: float | None = None
     tokens: list = field(default_factory=list)     # 반드시 남길 품번·모델명 (E·D)
     keywords: list = field(default_factory=list)   # 반드시 남길 행 키워드 (막힘·수리품 …)
-    merged: bool = False   # 한 부품에 구경 여럿 (갯수 불명 + 단가 하나) — 한 줄
+    merged: bool = False   # 한 부품에 구경 여럿 (갯수 불명 + 단가 하나, 또는 다홀품) — 한 줄
+    holes: int = 1         # 다홀품 구멍 수 (pricer_job.multi_hole) — 기본 품목명 앞 '2HOLE'
 
     @property
     def default_name(self) -> str:
@@ -251,7 +263,8 @@ class ItemPart:
         from item_text import clean_name
         if self.dia is None and not self.merged:
             return clean_name(self.plain) or clean_name(self.seg) or JOB_BASE
-        return job_name(self.name_text)
+        name = job_name(self.name_text)
+        return hole_name(name, self.holes)
 
 
 def job_items(get) -> list[ItemPart]:
@@ -259,7 +272,7 @@ def job_items(get) -> list[ItemPart]:
     '명세표에 쓰지 말 것'·'//' 뒤 글은 품목명·규격에 안 씀 (견적은 원문). 다품목인데 갯수 불명 + 단가 하나면 한 품목."""
     from item_text import model_tokens, row_keywords, strip_indonesian, strip_private
     from job_parse import RAW_FIELDS, item_segments, norm, parse_dias
-    from pricer_job import JobInput, merged_qty
+    from pricer_job import JobInput, merged_qty, multi_hole
 
     d_raw, e_raw = norm(get("main_msg")), norm(get("spec_qty"))
     src = e_raw if parse_dias(e_raw) else d_raw
@@ -279,11 +292,15 @@ def job_items(get) -> list[ItemPart]:
         text = strip_qty(e or d)
         return [ItemPart("", e or d, f"{d} {e}", "", text, tokens=model_tokens(f"{e} {d}"),
                          keywords=row_keywords(f"{d} {e} {q}"))]
-    if len(items) == 1:
+    if len(items) == 1 and not multi_hole({"main_msg": get("main_msg"), "spec_qty": get("spec_qty")}):
         prefix, seg = items[0]
         return [ItemPart(prefix, src, f"{d} {e}", spec_of(seg, prefix), strip_qty(strip_private(src)),
                          tokens=model_tokens(f"{e} {d}"), keywords=row_keywords(f"{d} {e} {q}"), **parsed(src))]
     raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
+    if mh := multi_hole(raw):   # 다홀품: 한 품목, 규격은 구멍별 치수 ' + ' 병기 (기장은 마지막 조각 — 공통)
+        spec = " + ".join(spec_of(seg, prefix) for prefix, seg in mh.specs)
+        return [ItemPart("", src, f"{d} {e}", spec, strip_qty(strip_private(src)), tokens=model_tokens(f"{e} {d}"),
+                         keywords=row_keywords(f"{d} {e} {q}"), merged=True, holes=mh.n, **parsed(src))]
     if merged_qty(raw, get("unit_price")):   # 갯수 불명 + 사람 단가 하나 → 한 품목 (구경 여럿)
         spec = " + ".join(spec_of(seg, prefix) for prefix, seg in items)
         return [ItemPart("", src, f"{d} {e}", spec, strip_qty(strip_private(src)), tokens=model_tokens(f"{e} {d}"),
@@ -323,7 +340,7 @@ def job_lines(get, ctx: LineCtx) -> list[Line]:
 
     from item_text import clean_name, fit_name, fit_spec, memo_note, split_y
     from job_parse import RAW_FIELDS, norm, parse_qty
-    from pricer_job import item_qtys, merged_qty, multi_problem
+    from pricer_job import item_qtys, merged_qty, multi_hole, multi_problem
 
     d, e = norm(get("main_msg")), norm(get("spec_qty"))
     parts = job_items(get)
@@ -337,7 +354,8 @@ def job_lines(get, ctx: LineCtx) -> list[Line]:
     if len(parts) <= 1:
         if parts and parts[0].merged:
             raw = {f: get(f) if f in ("main_msg", "spec_qty") else "" for f in RAW_FIELDS}
-            qtys = [merged_qty(raw, get("unit_price"))]
+            mh = multi_hole(raw)
+            qtys = [mh.qty if mh else merged_qty(raw, get("unit_price"))]
         else:
             qtys = [parse_qty(e) or parse_qty(d)]
     else:

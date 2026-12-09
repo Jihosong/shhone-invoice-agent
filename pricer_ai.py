@@ -220,7 +220,10 @@ def build_user_message(inp: JobInput, index: LineIndex, cutoff: date, exclude_id
               f"특이사항 {','.join(inp.specials)}" if inp.specials else "특이사항 없음",
               f"치대 {inp.chidae:g}mm" if inp.chidae is not None else "치대 없음"]
     parts.append("- 파싱: " + " / ".join(parsed))
-    if len(inp.dia_all) > 1:
+    if inp.holes > 1:   # 다홀품: 한 물건에 구멍 여럿 — 물건 1개당 단가 하나
+        parts.append(f"- ※ 한 물건에 구멍 {inp.holes}개(치수 {' + '.join(inp.hole_dims)}). 품목은 하나다 — "
+                     f"구멍 {inp.holes}개를 모두 가공한 물건 1개당 단가(개당 단가)를 답한다.")
+    elif len(inp.dia_all) > 1:
         parts.append(f"- 한 행에 품목이 {len(inp.dia_all)}개다. 첫 품목(Ø{inp.dia_all[0]:g})의 개당 단가를 답한다.")
 
     same = same_client_cases(inp, index, cutoff, exclude_ids)

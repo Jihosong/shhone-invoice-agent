@@ -254,15 +254,16 @@ def test_issue_holds_and_releases_lock(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------- 갯수 불명 + 사람 단가 하나 = 한 품목 (구경 여럿)
-ONE = "SUS Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400 / 2개"   # 한 부품에 구경 셋, 수량 표기는 끝에 하나
+# 수량 표기가 첫 조각에만 → 갯수 불명 (사람 단가 하나면 한 품목). 끝에 하나뿐이면 다홀품 (test_multi_hole.py)
+UNK = "SUS Ø50 +0~+0.02 / 300 / 2개 + Ø60 + Ø70 / 400"
 
 
 @pytest.mark.parametrize("raw,price,want", [
-    ({"spec_qty": ONE}, "5000", 2),                                          # 마지막 조각의 수량
-    ({"spec_qty": ONE}, "5,000원", 2),
+    ({"spec_qty": UNK}, "5000", 2),                                          # 수량 있는 조각 하나의 수량
+    ({"spec_qty": UNK}, "5,000원", 2),
     ({"main_msg": "Ø50 / 300 + Ø60 / 400", "spec_qty": "4개"}, "9000", 4),    # D에서 나눔 → E 수량
-    ({"spec_qty": ONE}, "5000/4000/3000", None),                             # '/' 여러 단가 → 여전히 갯수 불명
-    ({"spec_qty": ONE}, "", None),
+    ({"spec_qty": UNK}, "5000/4000/3000", None),                             # '/' 여러 단가 → 여전히 갯수 불명
+    ({"spec_qty": UNK}, "", None),
     ({"spec_qty": "Ø67 / 1개 + Ø45 + Ø25 / 3개"}, "1", None),                 # 수량 표기 둘 → 어느 것인지 모름
     ({"spec_qty": EX3 + " + 800L / 1개"}, "1", None),                        # 3개 초과는 단가와 무관
     ({"spec_qty": EX3}, "1", None),                                          # 갯수 아는 다품목은 해당 없음
@@ -272,12 +273,12 @@ def test_merged_qty(raw, price, want):
 
 
 def test_statement_merged_one_line():
-    assert job_lines(get(ONE, price="5,000"), ctx()) == [
+    assert job_lines(get(UNK, price="5,000"), ctx()) == [
         Line("SUS 시린더호닝", "Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400", 2, 5000)]
     assert job_lines(get("4개", d="Ø50 / 300 + Ø60 / 400", price="9000"), ctx()) == [
         Line("시린더호닝", "Ø50 / 300 + Ø60 / 400", 4, 9000)]
     with pytest.raises(LineError, match="갯수 불명"):
-        job_lines(get(ONE, price="5000/4000/3000"), ctx())
+        job_lines(get(UNK, price="5000/4000/3000"), ctx())
 
 
 @pytest.fixture
@@ -295,7 +296,7 @@ def _unknown_row(p, scfg):
     from tests.test_pricer_ai import FakeWriter, sheet_row
     from tests.test_sheet_lines import row_snap
 
-    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=ONE), "확정")))
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=UNK), "확정")))
     w = FakeWriter.last.writes
     assert (w[(5, "unit_price")], w[(5, "status")]) == ("", pricer.ST_CHECK)
     assert w[(5, "basis")].startswith(f"{MULTI_QTY_UNKNOWN} | 다품목 3품목")
@@ -309,11 +310,11 @@ def test_human_single_price_on_unknown_row_is_one_item(human_env, status, snap_s
 
     p, scfg, con = human_env
     basis = _unknown_row(p, scfg)
-    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=ONE, status=status, price="5,000", basis=basis),
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=UNK, status=status, price="5,000", basis=basis),
                                                snap_st)))
     w = FakeWriter.last.writes
     assert w[(5, "status")] == pricer.ST_QUOTED_EDIT
-    assert w[(5, "basis")] == f"사람 수정 5,000 (에이전트 없음) | 한 품목(구경 3개) | 다품목 3품목: {ONE}"
+    assert w[(5, "basis")] == f"사람 수정 5,000 (에이전트 없음) | 한 품목(구경 3개) | 다품목 3품목: {UNK}"
     # 즉시 학습: 한 품목(합친 규격) 한 줄
     assert [(r[4], r[5], r[6], r[7]) for r in sheet_rows(con)] == [
         ("SUS 시린더호닝", "Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400", 2.0, 5000)]
@@ -326,7 +327,7 @@ def test_human_slash_prices_on_unknown_row_stays_unknown(human_env):
 
     p, scfg, con = human_env
     basis = _unknown_row(p, scfg)
-    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=ONE, status="견적확인필요", price="5000/4000/3000",
+    p.process_job("imgagong", scfg, row_snap((5, "R1", sheet_row(e=UNK, status="견적확인필요", price="5000/4000/3000",
                                                                basis=basis), "견적확인필요")))
     assert FakeWriter.last.writes == {}   # 같은 표시 그대로 — 견적확인필요 유지
     assert sheet_rows(con) == []
@@ -348,7 +349,7 @@ def test_human_single_price_on_too_many_row_still_blocked(human_env):
 
 def test_statement_file_merged_one_line(tmp_path):
     iss = issuer(con_db(), {"imgagong": JOB})
-    path = iss.bundle({"imgagong": snap([job_row(ONE, "5000")], "가사", REG)}, out_dir=tmp_path)
+    path = iss.bundle({"imgagong": snap([job_row(UNK, "5000")], "가사", REG)}, out_dir=tmp_path)
     sh = xlrd.open_workbook(str(path)).sheet_by_index(0)
     got = [[sh.cell_value(r, c) for c in (9, 10, 11, 13, 14)] for r in range(1, sh.nrows)]
     assert got == [["SUS 시린더호닝", "Ø50 +0~+0.02 / 300 + Ø60 + Ø70 / 400", 2, 5000, 10000]]

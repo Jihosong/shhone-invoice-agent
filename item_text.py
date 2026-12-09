@@ -838,6 +838,9 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
         if not dims_ok:
             nm = strip_dims(nm)
         nm = enforce(clean_name(nm), p.tokens, p.keywords)
+        if getattr(p, "holes", 1) > 1 and i not in fixed:   # 다홀품 + 이력 양식 없음 → '2HOLE 시린더호닝'
+            from issuer.excel_upload import hole_name
+            nm = hole_name(nm, p.holes)
         out.append(clean_name(nm) or clean_name(p.default_name) or "시린더호닝")
     # 검사: 시트 D·E·Q의 한국어 낱말이 (제외 규칙에 안 걸리면) 품목명에서 빠지지 않게 — 빠졌으면 끝에 다시 붙임
     own = [sheet_words(p.plain, path) for p in parts]

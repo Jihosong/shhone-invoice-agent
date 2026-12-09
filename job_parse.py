@@ -420,6 +420,29 @@ def _with_head(own: str, head: str) -> str:
     return " ".join(add + ([own] if own else []))
 
 
+# ---------------------------------------------------------------- 다홀품 (한 물건에 구멍 여럿)
+# '2HOLE'·'4 HOLE'·'2홀'·'3구멍' — 한 물건의 구멍 수. 'Ø40 / 1Hole + Ø28 / 8Hole'처럼 여럿이면 합 (9구멍)
+# '2구멍중1개 스크랏치'(두 구멍 중 하나)는 구멍 수 표기가 아님
+HOLE_MARK_RE = re.compile(r"(?<![\d.])(\d{1,2})\s*(?:HOLE|홀(?![더딩])|구멍)(?!\s*중)", re.I)
+
+
+def hole_marks(text) -> int:
+    """구멍 수 표기 합 (없으면 0)."""
+    return sum(int(m.group(1)) for m in HOLE_MARK_RE.finditer(norm(text)))
+
+
+def strip_hole_marks(text) -> str:
+    """구멍 수 표기를 뺀 글 (빈 괄호도 뺌) — 구멍마다 나누기용."""
+    s = HOLE_MARK_RE.sub(" ", norm(text))
+    return re.sub(r"\s+", " ", re.sub(r"\(\s*\)", " ", s)).strip()
+
+
+def qty_marks(text) -> list[int]:
+    """괄호 밖 'N개' 수량 표기들."""
+    s = norm(text)
+    return [int(m.group(1)) for m in _QTY_RE.finditer(s) if _outside_parens(s, m.start())]
+
+
 def item_texts(text) -> list[str]:
     """품목 구간마다 견적용 글 (머리말 + 구간). 구간이 하나 이하면 []."""
     segs = item_segments(text)
