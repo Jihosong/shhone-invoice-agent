@@ -12,6 +12,7 @@ import watcher
 from tests.test_human_quote_status import StubAi
 from tests.test_issuer_job import JOB_COLS, REG
 from tests.test_status_rename_cycle import JOB_SCFG, RecWS
+QSCFG = dict(JOB_SCFG, quote_tab="견적")   # 견적 탭 기능은 quote_tab 을 줄 때만 켜짐
 from tests.test_watcher_legacy import make_watcher
 from tests.test_watcher_settle import age_all
 from watcher import QUOTE_SUFFIX, ST_DELETED, ST_LEGACY, ST_QUOTED, ST_QUOTED_EDIT
@@ -40,23 +41,23 @@ class GC:
 
 class Rig:
     def __init__(self, quote_rows, month_rows=()):
-        self.w = make_watcher([], clients=[("가사", REG, 5)], scfg=JOB_SCFG, header=[""] * 28)
+        self.w = make_watcher([], clients=[("가사", REG, 5)], scfg=QSCFG, header=[""] * 28)
         self.month = RecWS([[""] * 28, *month_rows], [""] * 28)
         self.month.title, self.month.index = f"{TODAY.month}월", 0
         self.quote = RecWS([[""] * 28, *quote_rows], [""] * 28)
         self.quote.title, self.quote.index = "견적", 1
         self.w.gc = GC(self.month, self.quote)
         self.w.today_fn = lambda: TODAY
-        self.w.cfg = {"sheets": {"imgagong": JOB_SCFG}}
+        self.w.cfg = {"sheets": {"imgagong": QSCFG}}
         self.w.common["status_values"] = watcher.load_config()["common"]["status_values"]
         self.w.post_quote = watcher.post_quote_states(self.w.common["status_values"])
         self.w.defer_flush = True
         schema.migrate(self.w.con)
-        self.p = pricer.Pricer({"sheets": {"imgagong": JOB_SCFG}}, self.w.con)
+        self.p = pricer.Pricer({"sheets": {"imgagong": QSCFG}}, self.w.con)
         self.p._ai = StubAi()   # 이력 없음 → AI 20000 low → 견적확인필요
 
     def cycle(self):
-        self.w.process_sheet("imgagong", JOB_SCFG)
+        self.w.process_sheet("imgagong", QSCFG)
         self.p.run_once(self.w.snapshots)
         self.w.flush_writes()
         self.w.con.commit()
@@ -109,7 +110,7 @@ def test_row_copied_with_id_to_month_gets_new_id():
 
 def test_quote_tab_never_issued(tmp_path):
     rig = confirmed_rig()
-    iss = ob.Issuer({"sheets": {"imgagong": JOB_SCFG}, "common": {"author_ai_value": "AI"}, "issue": {}}, rig.w.con,
+    iss = ob.Issuer({"sheets": {"imgagong": QSCFG}, "common": {"author_ai_value": "AI"}, "issue": {}}, rig.w.con,
                     dry_run=True, today=TODAY)
     iss.run_once(rig.w.snapshots)
     assert iss.candidates(rig.w.snapshots) == []
@@ -157,3 +158,42 @@ def test_no_quote_tab_unchanged():
     rig.month.values.append(job_row(TODAY))
     rig.settle()
     assert "imgagong" + QUOTE_SUFFIX not in rig.w.snapshots and rig.m()[S] == pricer.ST_CHECK
+
+
+# ---------------------------------------------------------------- quote_tab 비움 (기본) = 견적 탭 기능 꺼짐
+@pytest.mark.parametrize("quote_tab, with_quote_tab", [("", False), ("", True), (None, False), ("견적", False)])
+def test_no_quote_tab_month_unaffected_and_silent(monkeypatch, quote_tab, with_quote_tab):
+    """견적 탭이 지워졌거나(quote_tab 비움) 이름만 남고 탭이 없어도: 당월 처리 그대로, 경고·문자·견적 스냅샷 없음."""
+    from loguru import logger
+
+    import notifier
+    warns = []
+    sink = logger.add(lambda m: warns.append(m.record["message"]), level="WARNING")
+    calls = []
+    monkeypatch.setattr(notifier, "notify", lambda m: calls.append(("notify", m)))
+    monkeypatch.setattr(notifier, "error", lambda m, plain=False: calls.append(("error", m)))
+    scfg = dict(JOB_SCFG)
+    if quote_tab is None:
+        scfg.pop("quote_tab", None)
+    else:
+        scfg["quote_tab"] = quote_tab
+    rig = Rig([job_row(TODAY, e="Ø60+0.0~+0.05 / 200 / 1개")], [job_row(TODAY)])
+    if not with_quote_tab:
+        rig.w.gc = GC(rig.month)
+    rig.w.cfg = {"sheets": {"imgagong": scfg}}
+    rig.p = pricer.Pricer({"sheets": {"imgagong": scfg}}, rig.w.con)
+    rig.p._ai = StubAi()
+    try:
+        for _ in range(2):
+            rig.w.process_sheet("imgagong", scfg)
+            rig.p.run_once(rig.w.snapshots)
+            rig.w.flush_writes()
+            rig.w.con.commit()
+            age_all(rig.w)
+    finally:
+        logger.remove(sink)
+    assert "imgagong" + QUOTE_SUFFIX not in rig.w.snapshots      # 견적 탭 안 읽음
+    assert rig.m()[ID] and rig.m()[S] not in ("", None)          # 당월 행은 평소대로 행ID·상태
+    assert rig.quote.values[1][S] == ""                          # (탭이 있어도) 견적 탭은 안 건드림
+    assert calls == []
+    assert not [w for w in warns if "견적" in w and "탭" in w]

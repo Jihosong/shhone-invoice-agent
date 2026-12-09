@@ -616,9 +616,10 @@ def column_hints(values: list[list[str]], scfg: dict, today: date | None = None)
 
 
 CURRENT_TAB = "당월"  # 이 이름의 탭이 있으면 위치·달과 무관하게 그것을 감시
-# 임가공 시트의 '견적' 탭 (sheets.yaml 시트 설정 quote_tab으로 이름 변경 가능): 당월 탭과 같은 열 배치로 견적만
+# 임가공 시트의 견적 탭 (sheets.yaml 시트 설정 quote_tab에 탭 이름 — 비우면(기본) 기능 꺼짐, 2026-12-09 '견적' 탭 삭제):
+# 당월 탭과 같은 열 배치로 견적만
 # (사다리·지시문·사람 확인·즉시 학습 동일, 작업완료·발행·명세표 처리 없음). 스냅샷 키는 '<시트>#견적'.
-QUOTE_TAB = "견적"
+QUOTE_TAB = "견적"   # 예전 탭 이름 (참고용 — 기본값 아님)
 QUOTE_SUFFIX = "#견적"
 QUOTE_TAB_SETTLE_SEC = 15     # common.quote_tab_settle_sec 기본값 (초)
 QUOTE_SETTLE_SEC = 15         # common.quote_settle_sec 기본값 (초)
@@ -1458,8 +1459,8 @@ class Watcher:
         self.__dict__.setdefault("_tabs", {})[key] = tabs   # 월말 결산(month_end) Q1 확인용 — 탭 목록 다시 안 읽음
         today = getattr(self, "today_fn", date.today)()
         quote_ids: set[str] = set()
-        if scfg.get("kind") == "job":
-            qname = scfg.get("quote_tab") or QUOTE_TAB
+        qname = str(scfg.get("quote_tab") or "").strip()   # 비우면(기본) 견적 탭 기능 꺼짐 — 경고·문자 없음
+        if scfg.get("kind") == "job" and qname:
             qtabs = [ws for ws in tabs if ws.title.strip() == qname]
             if len(qtabs) > 1:
                 self._log_on_change((key, "quote_tab"), "ERROR", "sheet={} '{}' 탭이 {}개 → 견적 탭 처리 안 함 "
