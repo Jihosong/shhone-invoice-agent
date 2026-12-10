@@ -1,7 +1,7 @@
 """호닝파이프 재고 자동 차감 + 최소재고 경고 (stock.py).
 
 길이 선택(이상 중 최소·초과 시 최대), 소수 반올림, 중복 차감 방지, 취소·수정 조정, 입고 더한 값 보존,
-경고 1회·해제, 재고표 없음, '1본' 보류, 켤 때 기존 완료 행 제외, CLI(status·moves·undo), 문자 큐 규칙.
+부족 상태 판정(노랑·문자 1회·M 빨간 글씨·해제·예전 빨강 정리), 행 번호 대신 규격+길이 키, 무시 탭, 재고표 없음, '1본' 보류, 켤 때 기존 완료 행 제외, CLI(status·moves·undo), 문자 큐 규칙.
 """
 import copy
 import sqlite3
@@ -27,6 +27,7 @@ class FakeWs:
     def __init__(self, title, sid, values):
         self.title, self.id, self.values = title, sid, values
         self.bg: dict[tuple[int, int], dict | None] = {}
+        self.runs: dict[tuple[int, int], list] = {}   # (행, 열) → textFormatRuns
         self.reads = 0
         self.on_read = None   # 읽을 때마다 부름 (읽기 순번) — 읽기 사이 사람 수정 흉내
 
@@ -73,6 +74,8 @@ class FakeBook:
                     ws.set(row, col, next(iter(v.values())) if v else "")
                 if "userEnteredFormat.backgroundColor" in u["fields"]:
                     ws.bg[(row, col)] = (cell.get("userEnteredFormat") or {}).get("backgroundColor")
+                if "textFormatRuns" in u["fields"].split(","):
+                    ws.runs[(row, col)] = cell.get("textFormatRuns")
             elif "repeatCell" in req:
                 r = req["repeatCell"]["range"]
                 ws = self.wss[r["sheetId"]]
@@ -161,6 +164,22 @@ class Env:
     def m_bg(self, rid):
         return self.pipe.bg.get((self.row_of(rid), self.cols["note1"]))
 
+    def m_red(self, rid):
+        """M 글에서 빨간 글씨인 부분들."""
+        text = self.m(rid)
+        runs = self.pipe.runs.get((self.row_of(rid), self.cols["note1"])) or []
+        out = []
+        for i, r in enumerate(runs):
+            if r["format"].get("foregroundColor") == stock.RED_TEXT:
+                end = runs[i + 1]["startIndex"] if i + 1 < len(runs) else len(text)
+                out.append(text[r["startIndex"]:end])
+        return out
+
+    def row_bg(self, stock_row):
+        """재고현황 그 줄 A~J 배경 (모두 같으면 그 색, 다르면 'mixed')."""
+        got = {str(self.stock.bg.get((stock_row, c))) for c in range(1, 11)}
+        return self.stock.bg.get((stock_row, 1)) if len(got) == 1 else "mixed"
+
     def started(self, *rows):
         """켠 첫 바퀴(기준) 뒤 새 행을 더함."""
         self.tick()
@@ -178,7 +197,7 @@ def _notifier_sent():
 
 
 def stock_sms():
-    return [s for s in notifier.sent if "재고 경고" in s]
+    return [s for s in notifier.sent if "재고 부족" in s]
 
 
 # ---------------------------------------------------------------- 순수 함수
@@ -364,57 +383,241 @@ def test_size_with_paren_matches_stock_spec():
     assert e.c(6) == 9
 
 
-# ---------------------------------------------------------------- 경고
-def test_alert_once_paint_and_clear_when_restocked():
+# ---------------------------------------------------------------- 경고 (현재 상태 기준)
+OLD_RED = {"red": 0.96, "green": 0.45, "blue": 0.45}   # 예전 버전이 칠하던 빨강
+
+
+def bg_reqs(call):
+    """batchUpdate 본문의 재고현황(시트 2) 배경 칠하기 → [(행, 색)]."""
+    out = []
+    for req in call["requests"]:
+        if "repeatCell" in req and req["repeatCell"]["range"]["sheetId"] == 2:
+            r = req["repeatCell"]
+            out.append((r["range"]["startRowIndex"] + 1, r["cell"]["userEnteredFormat"].get("backgroundColor")))
+    return out
+
+
+def test_low_state_yellow_red_text_note_and_sms_once_per_entry():
     vals = stock_rows_default()
     vals[1][2] = "11"     # 30x40 3000: 11본, 최소 10
-    e = Env([prow("aaaa0001", "30x40", "3000", "2개"), prow("aaaa0002", "30x40", "1500", "2개", date="")], vals)
+    e = Env([prow("aaaa0001", "30x40", "3000", "2개"),
+             prow("aaaa0002", "30x40", "1500", "2개", date="", note="급함")], vals)
     e.tick()
     e.set_pipe("aaaa0001", "work_end", "TRUE")
     e.tick()
     assert e.c(2) == 9
-    assert stock_sms() == ["재고 경고 30x40 3000: 9본 (최소 10)"]
-    assert all(e.stock.bg.get((2, c)) == stock.RED for c in range(1, 11))
-    assert e.m("aaaa0001") == "재고주문 확인 요망 (30x40)" and e.m_bg("aaaa0001") == stock.RED
-    # 이미 경고 중인 줄에서 또 뺌 → 문자 없음, 그 행 M 은 표시
+    assert stock_sms() == ["재고 부족 1종: 30x40 3000 9본/최소 10"]
+    assert e.row_bg(2) == stock.YELLOW and e.row_bg(3) is None
+    assert e.m("aaaa0001") == "재고주문 확인 요망 (30x40)" and e.m_bg("aaaa0001") is None
+    assert e.m_red("aaaa0001") == ["재고주문 확인 요망 (30x40)"]
+    # 부족인 동안 또 자르면 → 문자 없음, 그 행 M 에도 (사람 글 뒤에 이어 붙임, 그 부분만 빨강)
     e.set_pipe("aaaa0002", "work_end", "TRUE")
     e.tick()
     assert e.c(2) == 8 and len(stock_sms()) == 1
-    assert e.m("aaaa0002") == "재고주문 확인 요망 (30x40)" and e.m_bg("aaaa0002") == stock.RED
+    assert e.m("aaaa0002") == "급함 / 재고주문 확인 요망 (30x40)"
+    assert e.m_red("aaaa0002") == ["재고주문 확인 요망 (30x40)"]
     assert stock.summary_line(e.con) == "재고 경고 1종 (30x40 3000)"
-    # 작업자가 입고분을 더함 → 빨강 지움, M 글은 남김
+    calls = len(e.book.calls)
+    e.tick()
+    assert len(e.book.calls) == calls          # 상태가 그대로면 쓰기 없음
+    # 입고 → 노랑 지움, M 글은 남김
     e.stock.set(2, 3, "20")
     e.tick()
-    assert all(e.stock.bg.get((2, c)) is None for c in range(1, 11))
-    assert e.m_bg("aaaa0001") is None and e.m_bg("aaaa0002") is None
+    assert e.row_bg(2) is None
     assert e.m("aaaa0001") == "재고주문 확인 요망 (30x40)"
     assert stock.summary_line(e.con) is None
-    # 다시 내려가면 또 한 번
+    # 다시 부족해지면 또 한 번
     e.add_pipe(prow("aaaa0003", "30x40", "3000", "11개", done=True))
     e.tick()
-    assert e.c(2) == 9 and len(stock_sms()) == 2
+    assert e.c(2) == 9 and len(stock_sms()) == 2 and e.row_bg(2) == stock.YELLOW
 
 
-def test_no_alert_without_min():
-    e = Env([prow("aaaa0001", "60x70", "3900", "1개")])
+def test_already_low_at_start_one_bundled_sms_and_no_resend_after_restart():
+    vals = stock_rows_default()
+    vals[1][2] = "5"      # 30x40 3000: 5 / 최소 10
+    vals[5][2] = "2"      # 25x33 4000: 2 / 최소 5
+    e = Env([prow("aaaa0001", "30x40", "1000", "1개", done=True)], vals)
+    e.tick()              # 켠 첫 바퀴 (차감 기준 잡기) 에서도 판정
+    assert stock_sms() == ["재고 부족 2종: 30x40 3000 5본/최소 10, 25x33 4000 2본/최소 5"]
+    assert e.row_bg(2) == stock.YELLOW and e.row_bg(6) == stock.YELLOW and e.row_bg(3) is None
+    assert e.c(2) == 5    # 기준 행은 안 뺌
+    calls = len(e.book.calls)
     e.tick()
-    e.set_pipe("aaaa0001", "work_end", "TRUE")
+    assert len(stock_sms()) == 1 and len(e.book.calls) == calls
+    # 재시작 (같은 DB) — 누가 배경을 지웠어도 노랑은 다시, 문자는 다시 안 보냄
+    e.stock.bg.clear()
+    e.sw = stock.StockWatch(e.cfg, e.con, now_fn=lambda: e.clock[0])
     e.tick()
-    assert e.c(4) == 0 and not stock_sms()
+    assert len(stock_sms()) == 1
+    assert e.row_bg(2) == stock.YELLOW and e.row_bg(6) == stock.YELLOW
+    calls = len(e.book.calls)
+    e.tick()
+    assert len(e.book.calls) == calls
 
 
-def test_cancel_lifts_above_min_clears_alert():
+def test_cancel_lifts_above_min_clears_low():
     vals = stock_rows_default()
     vals[1][2] = "11"
     e = Env([prow("aaaa0001", "30x40", "3000", "2개")], vals)
     e.tick()
     e.set_pipe("aaaa0001", "work_end", "TRUE")
     e.tick()
-    assert e.stock.bg.get((2, 1)) == stock.RED
+    assert e.row_bg(2) == stock.YELLOW
     e.set_pipe("aaaa0001", "work_end", "FALSE")
     e.tick()
-    assert e.c(2) == 11 and e.stock.bg.get((2, 1)) is None
+    assert e.c(2) == 11 and e.row_bg(2) is None
+    assert not stock.alert_lines(e.con) and len(stock_sms()) == 1
+
+
+def test_min_written_later_and_cleared():
+    e = Env([])           # 60x70 3900: 1본, 최소 빈칸
+    e.tick()
+    assert not stock_sms() and e.row_bg(4) is None
+    e.stock.set(4, 9, "3")
+    e.tick()
+    assert stock_sms() == ["재고 부족 1종: 60x70 3900 1본/최소 3"] and e.row_bg(4) == stock.YELLOW
+    e.stock.set(4, 9, "")  # 최소를 비우면 판정 안 함 → 표시 지움
+    e.tick()
+    assert e.row_bg(4) is None and not stock.alert_lines(e.con)
+    e.stock.set(4, 9, "2")
+    e.tick()
+    assert len(stock_sms()) == 2
+
+
+def test_non_numeric_count_keeps_previous_state():
+    vals = stock_rows_default()
+    vals[1][2] = "5"
+    e = Env([], vals)
+    e.tick()
+    assert len(stock_sms()) == 1
+    e.stock.set(2, 3, "확인중")
+    e.tick()
+    assert e.row_bg(2) == stock.YELLOW and [r[0] for r in stock.alert_lines(e.con)] == ["30x40 3000"]
+    e.stock.set(2, 3, "4")
+    e.tick()
+    assert len(stock_sms()) == 1
+
+
+def test_legacy_red_backgrounds_cleared_without_resend():
+    vals = stock_rows_default()
+    vals[5][2] = "3"      # 25x33 4000: 아직 부족
+    e = Env([prow("aaaa0001", "30x40", "1000", "1개")], vals)
+    since = "2026-12-01T09:00:00"
+    e.con.executemany("INSERT INTO stock_alerts(line, since, c, min) VALUES(?,?,?,?)",
+                      [("30x40 6000", since, 8, 10), ("25x33 4000", since, 3, 5)])
+    e.con.execute("INSERT INTO stock_alert_rows(line, row_id, at) VALUES('30x40 6000', 'aaaa0001', ?)", (since,))
+    e.con.commit()
+    for r in (3, 6):
+        for c in range(1, 11):
+            e.stock.bg[(r, c)] = OLD_RED
+    e.pipe.bg[(e.row_of("aaaa0001"), e.cols["note1"])] = OLD_RED
+    e.tick()
+    assert e.row_bg(3) is None                    # 30x40 6000: 18본 → 정상, 빨강 지움
+    assert e.row_bg(6) == stock.YELLOW            # 25x33: 부족 그대로 → 노랑
+    assert e.m_bg("aaaa0001") is None
+    assert not stock_sms()                        # 예전에 이미 문자 보낸 줄
+    assert not e.con.execute("SELECT COUNT(*) FROM stock_alerts").fetchone()[0]
+    assert not e.con.execute("SELECT COUNT(*) FROM stock_alert_rows").fetchone()[0]
+    st = stock.low_states(e.con)
+    assert st["25x33 4000"].low and st["25x33 4000"].sms_at == since
+    assert not st["30x40 6000"].low and st["30x40 6000"].sms_at == since
+    assert stock.meta(e.con, stock.LEGACY_META)
+
+
+def test_order_runs_only_order_note_is_red():
+    red = {"foregroundColor": stock.RED_TEXT}
+    n1 = "재고주문 확인 요망 (30x40)"
+    assert stock.order_runs("급함") == []
+    assert stock.order_runs(n1) == [{"startIndex": 0, "format": red}]
+    assert stock.order_runs("급함 / " + n1) == [{"startIndex": 0, "format": {}}, {"startIndex": 5, "format": red}]
+    assert stock.order_runs(n1 + " / 재고 길이 초과") == [{"startIndex": 0, "format": red},
+                                                         {"startIndex": len(n1), "format": {}}]
+    n2 = "재고주문 확인 요망 (25x33(32))"
+    runs = stock.order_runs("a / " + n2 + " / " + n1)
+    assert runs == [{"startIndex": 0, "format": {}}, {"startIndex": 4, "format": red},
+                    {"startIndex": 4 + len(n2), "format": {}}, {"startIndex": 7 + len(n2), "format": red}]
+
+
+# ---------------------------------------------------------------- 행 번호가 아니라 규격+길이 키
+def test_inserted_rows_and_deleted_total_row_keep_deduct_undo_and_alerts():
+    e = Env([prow("aaaa0001", "30x40", "1500", "4개"), prow("aaaa0002", "30x40", "3000", "31개", date="")])
+    e.tick()
+    e.set_pipe("aaaa0001", "work_end", "TRUE")
+    e.tick()
+    assert e.c(2) == 38
+    # 맨 위에 줄 끼워 넣기 + 합계 줄 지우기 + 규격 아닌 줄들 (무시)
+    e.stock.values.insert(1, ["50x65", "3000", "7", "", "", "", "", "", "5"])
+    e.stock.values.pop()   # '재고 합계:' 줄
+    e.stock.values += [["합계", "12000", "999", "", "", "", "", "", "1000"],
+                       ["", "3000", "5", "", "", "", "", "", "10"],
+                       ["30x40", "합계", "58", "", "", "", "", "", "100"]]
+    assert e.c(3) == 38    # 30x40 3000 이 3행으로
+    e.set_pipe("aaaa0001", "work_end", "FALSE")
+    e.tick()
+    assert e.c(3) == 40 and e.c(2) == 7 and "+2 취소" in e.j(3)
+    e.set_pipe("aaaa0001", "work_end", "TRUE")
+    e.tick()
+    assert e.c(3) == 38
+    msg = stock.undo(e.cfg, e.con, "aaaa0001", gc=FakeGc(e.book), now_fn=lambda: NOW)
+    assert msg.startswith("되돌림") and e.c(3) == 40 and e.c(2) == 7
+    e.set_pipe("aaaa0002", "work_end", "TRUE")   # 40 − 31 = 9 < 10 → 부족
+    e.tick()
+    assert e.c(3) == 9 and e.row_bg(3) == stock.YELLOW and e.row_bg(2) is None
+    assert stock_sms() == ["재고 부족 1종: 30x40 3000 9본/최소 10"]   # 합계·빈 규격 줄은 판정 안 함
+    # 줄을 하나 더 끼워 넣은 뒤 입고 → 지우기는 지금 자리(4행)에
+    e.stock.values.insert(1, ["45x55", "6000", "3", "", "", "", "", "", ""])
+    e.stock.set(4, 3, "20")
+    e.tick()
+    assert bg_reqs(e.book.calls[-1]) == [(4, None)]
+    assert {r[0] for r in e.con.execute("SELECT DISTINCT line FROM stock_moves")} == {"30x40 3000"}
     assert not stock.alert_lines(e.con)
+
+
+def test_parse_table_ignores_blank_and_non_spec_rows():
+    vals = stock_rows_default() + [["합계", "12000", "999", "", "", "", "", "", "1000"],
+                                   ["", "3000", "5", "", "", "", "", "", "10"]]
+    t = stock.parse_table(vals)
+    assert set(t.lines) == {"30x40 3000", "30x40 6000", "60x70 3900", "60x70 7000", "25x33 4000"}
+    assert stock.low_set(t, set()) == set()
+
+
+# ---------------------------------------------------------------- 무시 탭 (HP재고현황 등)
+class Tab:
+    def __init__(self, title, index):
+        self.title, self.index, self.id = title, index, index
+
+
+def test_hp_stock_tab_is_ignored_everywhere():
+    import month_end
+    cfg = watcher.load_config()
+    ign = cfg["sheets"]["pipe"]["ignore_tabs"]
+    assert {"재고", "HP재고현황", "재고현황"} <= set(ign)
+    pat = cfg["common"]["month_tab_pattern"]
+    tabs = [Tab(t, i) for i, t in enumerate(["HP재고현황", " HP재고현황 ", "재고현황", "재고", "12월", "11월"])]
+    pick = watcher.pick_active_tab(tabs, pat, ign, NOW.date())
+    assert pick.ws.title == "12월" and not pick.error
+    only = [Tab(t, i) for i, t in enumerate(["HP재고현황", "재고현황", "재고"])]
+    pick = watcher.pick_active_tab(only, pat, ign, NOW.date())
+    assert pick.ws is None and not pick.error
+    sw = stock.StockWatch(cfg, Env([]).con)
+    assert sw.stock_ws(tabs[:3]).title == "재고현황"
+    mew = month_end.MonthEndWatch(cfg, today_fn=lambda: NOW.date())
+    assert [t.title for t in mew.tabs_to_check(tabs, tabs[4])] == ["12월", "11월"]
+
+
+# ---------------------------------------------------------------- 상태 보기
+def test_cli_status_shows_low_ok_and_last_sms():
+    vals = stock_rows_default()
+    vals[1][2] = "5"
+    e = Env([], vals)
+    e.tick()
+    out = stock.cmd_status(e.con, stock.parse_table(e.stock.get_all_values()))
+    assert out[0] == "재고현황 5줄 — 부족 1 · 정상 3 · 갯수 칸 비어 보류 0 · 최소재고 비어 판정 안 함 1"
+    assert out[1] == "  [부족] 30x40 3000: 5본 / 최소 10, 12-10 10:00부터 — 마지막 문자 12-10 10:00"
+    assert out[2] == "  [정상] 30x40 6000: 18본 / 최소 10 — 문자 없음"
+    assert "  [판정 안 함] 60x70 3900: 1본" in out
+    db = stock.cmd_status(e.con)
+    assert db[0].startswith("부족 상태 줄 1개") and "마지막 문자 12-10 10:00" in db[1]
 
 
 # ---------------------------------------------------------------- CLI
@@ -425,7 +628,7 @@ def test_cli_status_moves_undo():
     e.tick()
     assert "차감" in stock.cmd_moves(e.con, "aaaa0001")[0]
     assert "30x40 3000" in stock.cmd_moves(e.con, "30x40")[0]
-    assert stock.cmd_status(e.con)[0] == "경고 중인 재고 줄 0개"
+    assert stock.cmd_status(e.con)[0].startswith("부족 상태 줄 0개")
     e.stock.set(2, 3, "45")   # 입고 뒤 되돌려도 그 순간 값 기준
     msg = stock.undo(e.cfg, e.con, "aaaa0001", gc=FakeGc(e.book), now_fn=lambda: NOW)
     assert msg.startswith("되돌림") and e.c(2) == 47

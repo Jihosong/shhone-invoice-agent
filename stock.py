@@ -23,14 +23,21 @@
   - 켠 첫 바퀴(DB stock_meta.baseline 없음)에 이미 G TRUE 인 행은 '기준'으로만 기록하고 빼지 않음.
   - J(최근 변동)에 마지막 변동 한 칸 덮어쓰기: '12/10 −0.7 영성기공 60x70 1995×1'.
 
-경고:
-  - 차감 후 C < 최소재고수량 → ① 문자 '[삼화AI] 재고 경고 30x40 3000: 4.7본 (최소 15)' — 그 줄이 처음 내려갈 때만
-    (DB stock_alerts; 올라갔다 다시 내려가면 또 한 번). 파일 생성 문자와 같은 조용시간·일일 한도 규칙.
-    ② 재고현황 그 줄 A~J 배경 빨강 ③ 차감을 일으킨 당월 행 M 에 '재고주문 확인 요망 (30x40)' + M 배경 빨강
-    (M 에 글이 있으면 ' / ' 로 이어 붙임).
-  - 바퀴마다 재고표를 읽어 C ≥ 최소재고수량(또는 최소재고 칸을 비움)으로 돌아온 경고 줄은 빨간 배경을 지운다
-    (그 줄 때문에 칠한 당월 행 M 배경도). M 의 글은 기록으로 남긴다.
+경고 (교차 순간이 아니라 '현재 상태' 기준 — 바퀴마다 재고표를 읽을 때 판정, 켠 직후 첫 읽기 포함):
+  - 줄마다 C < 최소재고수량이면 '부족', 아니면 '정상'. 최소재고 칸이 비면 판정 안 함(정상 취급 — 표시 지움),
+    C 칸이 숫자가 아니면 이전 상태 유지. 최소수량을 나중에 적어 처음부터 부족한 줄도 부족.
+  - ① 재고현황 그 줄 A~J 배경 연한 노랑(#fff2cc), 정상으로 돌아오면 지움 (빨강 배경은 쓰지 않음 — 글씨에 빨강이 있음).
+    켠 뒤 첫 판정 때 부족한 줄은 한 번 더 노랑으로 칠함. 예전 버전이 칠한 빨강 배경(경고 줄·당월 M)은 첫 판정 때 지움.
+  - ② 문자: 줄이 부족 상태에 '들어갈 때' 1회 (정상 복귀 뒤 다시 부족해지면 또 1회). 한 바퀴에 들어간 줄은 한 통으로
+    '재고 부족 3종: 50x65 3000 2.5본/최소 5, …'. 상태·마지막 문자 시각은 DB stock_low (재시작해도 중복 없음).
+    파일 생성 문자와 같은 조용시간·일일 한도 규칙.
+  - ③ 부족 상태인 줄에서 빼는 당월 행(절단완료 G)마다 M 에 '재고주문 확인 요망 (규격)' 빨간 글씨 (그 부분만,
+    M 에 글이 있으면 ' / ' 로 이어 붙이고 사람 글은 지우지 않음).
   - 일일 요약 '재고 경고 N종 (30x40 3000, …)'.
+
+재고표 줄은 행 번호가 아니라 '규격 길이' 키(line_key)로 찾는다 — stock_rows·stock_moves·stock_low 에도 키만 저장하고,
+행 번호는 쓰기 직전에 다시 읽은 표에서 그때그때 찾는다 (줄을 끼워 넣거나 합계 줄을 지워도 그대로).
+규격이 비었거나 규격 모양이 아닌 줄(합계 등)·길이가 숫자가 아닌 줄은 무시.
 
 시트 읽기: 바퀴마다 재고표 1회 (+ 바꿀 게 있으면 쓰기 직전 재고표·당월 탭 다시 읽기), 쓰기 batchUpdate 1회.
 도구: agent.py stock status / stock moves <행ID|규격> / stock undo <행ID>.
@@ -46,12 +53,15 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from loguru import logger
 
 MINUS = "−"
-RED = {"red": 0.96, "green": 0.45, "blue": 0.45}
+YELLOW = {"red": 1.0, "green": 242 / 255, "blue": 204 / 255}   # #fff2cc 부족 줄 배경
+RED_TEXT = {"red": 1.0, "green": 0.0, "blue": 0.0}             # M '재고주문 확인 요망' 글씨
 NOTE_HEADER = "최근 변동"
 JOIN = " / "
 NOTE_MISSING = "재고표 없음 ({})"
 NOTE_OVER = "재고 길이 초과"
 NOTE_ORDER = "재고주문 확인 요망 ({})"
+ORDER_PREFIX = NOTE_ORDER.split("{")[0]
+LEGACY_META = "paint_v2"   # 예전 빨강 배경(stock_alerts·stock_alert_rows) 지우고 stock_low 로 옮김
 DEFAULTS = {"enabled": True, "tab": "재고현황", "note_col": 10, "paint_cols": 10}
 BASELINE_WAIT = 10     # 켠 첫 기준 잡기: 행ID 없는 완료 행이 있으면 이만큼 바퀴까지 기다림 (watcher가 ID를 씀)
 TENTH = Decimal("0.1")
@@ -65,9 +75,13 @@ CREATE TABLE IF NOT EXISTS stock_moves(
 CREATE TABLE IF NOT EXISTS stock_alerts(line TEXT PRIMARY KEY, since TEXT, c REAL, min REAL);
 CREATE TABLE IF NOT EXISTS stock_alert_rows(line TEXT, row_id TEXT, at TEXT, PRIMARY KEY(line, row_id));
 CREATE TABLE IF NOT EXISTS stock_meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS stock_low(
+  line TEXT PRIMARY KEY, low INTEGER, since TEXT, c REAL, min REAL, sms_at TEXT, updated_at TEXT);
 """
 # stock_rows.state: baseline(켤 때 이미 완료 — 안 뺌) / applied(뺌, bon·line) / idle(완료 아님) / hold(길이·갯수 숫자 아님)
 #   / missing(재고표에 없는 규격) / undone(stock undo 로 되돌림 — G 를 풀 때까지 다시 안 뺌)
+# stock_low: 줄(규격 길이)마다 부족(low=1)/정상(0) 상태, since=그 상태가 된 때, sms_at=마지막 부족 문자 시각
+# stock_alerts·stock_alert_rows: 예전 버전 (교차 경고·빨강 배경) — 첫 판정 때 stock_low 로 옮기고 비움
 # stock_moves.bon: 재고 변화 (음수 = 뺌). kind: 차감 / 취소(G 풀림) / 조정(입력 변경) / 되돌림(stock undo)
 
 
@@ -402,8 +416,48 @@ def note_text(day: datetime, m: Move) -> str:
             f"{m.row.length_text}×{parse_qty(m.row.qty_text) or m.row.qty_text}").replace("  ", " ")
 
 
-def alert_sms(line: Line, c: Decimal) -> str:
-    return f"재고 경고 {line.key}: {fmt(c)}본 (최소 {fmt(line.min)})"
+def low_set(table: StockTable, prev: set[str], cur: dict[str, Decimal] | None = None) -> set[str]:
+    """지금 부족인 줄 키. C < 최소 → 부족, 최소 비움 → 판정 안 함(정상), C 숫자 아님 → prev 그대로.
+    cur = 이번에 바꿔 쓸 C (표 값 대신). 표에서 없어진 줄은 빠짐."""
+    out = set()
+    for key, ln in table.lines.items():
+        if ln.min is None:
+            continue
+        c = (cur or {}).get(key, ln.c)
+        if c is None:
+            if key in prev:
+                out.add(key)
+        elif c < ln.min:
+            out.add(key)
+    return out
+
+
+def low_sms(items: list[tuple[Line, Decimal | None]]) -> str:
+    parts = [f"{ln.key} {'?' if c is None else fmt(c)}본/최소 {fmt(ln.min)}" for ln, c in items]
+    return f"재고 부족 {len(parts)}종: " + ", ".join(parts)
+
+
+def _u16(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def order_runs(text: str) -> list[dict]:
+    """M 글에서 '재고주문 확인 요망 (…)' 부분만 빨간 글씨인 textFormatRuns (없으면 [])."""
+    runs: list[dict] = []
+    pos = 0
+    parts = text.split(JOIN)
+    for i, part in enumerate(parts):
+        end = pos + _u16(part)
+        if part.strip().startswith(ORDER_PREFIX):
+            if pos > 0 and not runs:
+                runs.append({"startIndex": 0, "format": {}})
+            if runs and runs[-1]["startIndex"] == pos:
+                runs.pop()
+            runs.append({"startIndex": pos, "format": {"foregroundColor": RED_TEXT}})
+            if i < len(parts) - 1:
+                runs.append({"startIndex": end, "format": {}})
+        pos = end + _u16(JOIN)
+    return runs
 
 
 # ---------------------------------------------------------------- DB
@@ -422,8 +476,36 @@ def meta(con, key: str) -> str | None:
     return r[0] if r else None
 
 
+@dataclass
+class LowState:
+    line: str
+    low: bool
+    since: str = ""
+    c: float | None = None
+    min: float | None = None
+    sms_at: str = ""
+
+
+def low_states(con) -> dict[str, LowState]:
+    try:
+        rows = con.execute("SELECT line, low, since, c, min, sms_at FROM stock_low").fetchall()
+    except sqlite3.OperationalError:   # stock status 를 마이그레이션 전 DB 로 (에이전트 재시작 전)
+        return {}
+    return {r[0]: LowState(r[0], bool(r[1]), r[2] or "", r[3], r[4], r[5] or "") for r in rows}
+
+
 def alert_lines(con) -> list[tuple[str, str, float, float]]:
-    return con.execute("SELECT line, since, c, min FROM stock_alerts ORDER BY line").fetchall()
+    """부족 상태인 줄 (line, since, c, min)."""
+    return con.execute("SELECT line, since, c, min FROM stock_low WHERE low=1 ORDER BY line").fetchall()
+
+
+def legacy_alerts(con) -> tuple[list[tuple[str, str, float, float]], list[str]] | None:
+    """예전 버전 경고 기록 (빨강 배경 칠한 줄, M 배경 칠한 행ID). 이미 옮겼으면 None."""
+    if meta(con, LEGACY_META) is not None:
+        return None
+    lines = con.execute("SELECT line, since, c, min FROM stock_alerts ORDER BY line").fetchall()
+    rows = sorted({r[0] for r in con.execute("SELECT row_id FROM stock_alert_rows")})
+    return lines, rows
 
 
 def summary_line(con) -> str | None:
@@ -457,6 +539,17 @@ def _cell_req(sheet_id: int, row: int, col: int, value=None, bg=None, clear_bg: 
                             "start": {"sheetId": sheet_id, "rowIndex": row - 1, "columnIndex": col - 1}}}
 
 
+def _note_req(sheet_id: int, row: int, col: int, text: str) -> dict:
+    """M 칸 글 쓰기 — '재고주문 확인 요망 (…)' 부분만 빨간 글씨 (그 밖의 글은 칸 기본 서식)."""
+    req = _cell_req(sheet_id, row, col, text)
+    runs = order_runs(text)
+    if runs:
+        u = req["updateCells"]
+        u["rows"][0]["values"][0]["textFormatRuns"] = runs
+        u["fields"] += ",textFormatRuns"
+    return req
+
+
 def _range_bg(sheet_id: int, row: int, ncols: int, bg=None) -> dict:
     fmt_ = {"backgroundColor": bg} if bg is not None else {}
     return {"repeatCell": {"range": {"sheetId": sheet_id, "startRowIndex": row - 1, "endRowIndex": row,
@@ -479,6 +572,7 @@ class StockWatch:
         self._last_values = None
         self._logged: dict[str, str] = {}
         self._baseline_waits = 0
+        self._painted = False   # 켠 뒤 부족 줄 노랑을 한 번 칠했는지
         require_tables(con)
 
     @property
@@ -525,55 +619,68 @@ class StockWatch:
         clients = {r["row_id"]: r.get("client_resolved") or "" for r in snap.get("rows") or [] if r.get("row_id")}
         rows, no_id = pipe_rows(values, self.scfg["columns"], self.scfg["data_start_row"], clients)
         baseline = meta(self.con, "baseline") is None
+        p: Plan | None = None
         if baseline and no_id and self._baseline_waits < BASELINE_WAIT:
             self._baseline_waits += 1
             logger.info("재고 차감 기준 잡기: 행ID 없는 완료 행 {}개 — 다음 바퀴에 ({}/{})", no_id,
                         self._baseline_waits, BASELINE_WAIT)
-            return None
-        p = plan(rows, table, load_states(self.con), baseline)
-        clears = self.recovered(table)
-        for s in p.logs:
-            self._once("log:" + s, "INFO", "재고 차감: " + s)
+        else:
+            p = plan(rows, table, load_states(self.con), baseline)
+            for s in p.logs:
+                self._once("log:" + s, "INFO", "재고 차감: " + s)
         if dry_run:
-            for m in p.moves:
+            for m in (p.moves if p else []):
                 logger.info("재고 차감(dry-run): {} {} {} {}", m.row.row_id, m.line, fmt_delta(m.change), m.kind)
+            prev = {k for k, v in low_states(self.con).items() if v.low}
+            logger.info("재고 부족(dry-run): {}", ", ".join(sorted(low_set(table, prev))) or "없음")
             return p
         now = self.now_fn()
         at = now.isoformat(timespec="seconds")
-        if baseline:
+        work = Plan()
+        if p is not None and baseline:
             for s in p.states.values():
                 save_state(self.con, s, at)
             self.con.execute("INSERT OR REPLACE INTO stock_meta(key, value) VALUES('baseline', ?)", (at,))
             self.con.commit()
             logger.info("재고 차감 시작: 이미 절단완료된 {}행은 빼지 않음 (기준 {})", len(p.states), at)
-            return p
-        if p.moves or p.notes or clears:
+        elif p is not None:
+            work = p
+        if work.moves or work.notes or self.alerts_dirty(table):
             try:
-                self.apply(sh, sws, snap, p, clears, now)
+                self.apply(sh, sws, snap, work, now)
             except Exception as e:  # noqa: BLE001 — 시트·DB 안 바뀜 → 다음 바퀴에 다시 (같은 오류는 로그 한 번)
                 self.con.rollback()
                 self._once("apply", "ERROR", f"재고 차감 쓰기 실패 — 다음 바퀴에 다시: {type(e).__name__}: {e}")
                 return p
             self._logged.pop("apply", None)
-        else:
-            for s in p.states.values():
+        elif work.states:
+            for s in work.states.values():
                 save_state(self.con, s, at)
-            if p.states:
-                self.con.commit()
+            self.con.commit()
         return p
 
-    def recovered(self, table: StockTable) -> list[str]:
-        """경고 중인 줄 중 C ≥ 최소(또는 최소 비움·줄 없어짐)로 돌아온 줄."""
-        out = []
-        for line, _since, _c, _m in alert_lines(self.con):
-            ln = table.lines.get(line)
-            if ln is None or ln.min is None or (ln.c is not None and ln.c >= ln.min):
-                out.append(line)
-        return out
+    def alerts_dirty(self, table: StockTable) -> bool:
+        """부족 상태 판정이 DB 와 다르거나, 켠 뒤 아직 노랑을 안 칠했거나, 예전 빨강 배경이 남았으면 True."""
+        legacy = legacy_alerts(self.con)
+        if legacy is not None:
+            if legacy[0] or legacy[1]:
+                return True
+            self.con.execute("INSERT OR REPLACE INTO stock_meta(key, value) VALUES(?, ?)",
+                             (LEGACY_META, self.now_fn().isoformat(timespec="seconds")))
+            self.con.commit()
+        prev = {k for k, v in low_states(self.con).items() if v.low}
+        want = low_set(table, prev)
+        if want != prev:
+            return True
+        if not self._painted:
+            if want:
+                return True
+            self._painted = True
+        return False
 
     # ------------------------------------------------------------
-    def apply(self, sh, sws, snap, p: Plan, clears: list[str], now: datetime) -> None:
-        """그 순간의 재고표·당월 탭을 다시 읽어 C 계산 → batchUpdate 1회 → 성공하면 DB 기록·문자."""
+    def apply(self, sh, sws, snap, p: Plan, now: datetime) -> None:
+        """그 순간의 재고표·당월 탭을 다시 읽어 C 계산·부족 판정 → batchUpdate 1회 → 성공하면 DB 기록·문자."""
         import notifier
 
         at = now.isoformat(timespec="seconds")
@@ -588,7 +695,6 @@ class StockWatch:
         before: dict[str, Decimal] = {}
         records: list[tuple] = []
         last_note: dict[str, str] = {}
-        lows: dict[str, list[Move]] = {}
         skip_rows: set[str] = set()
         for m in p.moves:   # 숫자가 아닌 갯수 칸 → 그 행의 변동은 전부 다음 바퀴로 (반쪽만 기록되지 않게)
             ln = fresh.lines.get(m.line)
@@ -611,8 +717,6 @@ class StockWatch:
             records.append((at, m.row.row_id, m.spec, m.line, float(m.change), m.kind, float(b),
                             float(cur[m.line]), f"{m.row.spec_text} {m.row.length_text}×{m.row.qty_text}"))
             last_note[m.line] = note_text(now, m)
-            if m.change < 0 and ln.min is not None and cur[m.line] < ln.min:
-                lows.setdefault(m.line, []).append(m)
         if fresh.note_header_blank and fresh.note_ok and last_note:
             reqs.append(_cell_req(sid, fresh.header_row, fresh.cols["note"] + 1, NOTE_HEADER))
         for key, c in cur.items():
@@ -621,36 +725,31 @@ class StockWatch:
                 reqs.append(_cell_req(sid, ln.rownum, fresh.cols["count"] + 1, cell_number(c)))
             if fresh.note_ok and key in last_note:
                 reqs.append(_cell_req(sid, ln.rownum, fresh.cols["note"] + 1, last_note[key]))
-        alerted = {r[0] for r in alert_lines(self.con)}
-        new_alerts, sms = [], []
-        for key in lows:
-            ln = fresh.lines[key]
-            reqs.append(_range_bg(sid, ln.rownum, ncols, RED))
-            for m in lows[key]:
-                p.note(m.row.row_id, NOTE_ORDER.format(ln.spec_text))
-            if key not in alerted:
-                new_alerts.append((key, at, float(cur[key]), float(ln.min)))
-                sms.append(alert_sms(ln, cur[key]))
-        # 회복: 이번 차감 결과로 다시 올라간 줄 + 바퀴 처음 표에서 이미 회복된 줄
-        for key, c in cur.items():
-            ln = fresh.lines[key]
-            if key in alerted and (ln.min is None or c >= ln.min) and key not in clears:
-                clears.append(key)
-        clears = [k for k in clears if k not in lows]
-        clear_rows: list[tuple[str, str]] = []
-        for key in clears:
+        # 부족 상태 판정 (이번에 쓸 C 기준) — 행 번호는 지금 읽은 표에서 키로 찾음
+        prev_states = low_states(self.con)
+        legacy = legacy_alerts(self.con)
+        legacy_lines, legacy_rows = legacy if legacy is not None else ([], [])
+        for line, since, c, mn in legacy_lines:   # 예전 경고 줄 = 이미 문자 보낸 부족 상태
+            if line not in prev_states:
+                prev_states[line] = LowState(line, True, since or at, c, mn, since or at)
+        prev = {k for k, v in prev_states.items() if v.low}
+        want = low_set(fresh, prev, cur)
+        enter = sorted(want - prev, key=lambda k: fresh.lines[k].rownum)
+        leave = prev - want
+        paint = set(enter) | (want if not self._painted else set())
+        clear = (leave | {r[0] for r in legacy_lines}) - want
+        for key in sorted(paint, key=lambda k: fresh.lines[k].rownum):
+            reqs.append(_range_bg(sid, fresh.lines[key].rownum, ncols, YELLOW))
+        for key in sorted(clear):
             ln = fresh.lines.get(key)
             if ln is not None:
                 reqs.append(_range_bg(sid, ln.rownum, ncols))
-            clear_rows += [(key, r[0]) for r in self.con.execute(
-                "SELECT row_id FROM stock_alert_rows WHERE line=?", (key,))]
-        # 당월 탭 M (비고1): 글 이어 붙이기 + 경고 행 배경 / 회복 줄 행 배경 지움
-        red_rows = {m.row.row_id for ms in lows.values() for m in ms}
+        for m in p.moves:   # 부족 상태인 줄에서 빼는 행마다 M '재고주문 확인 요망'
+            if m.row.row_id not in skip_rows and m.change < 0 and m.line in want:
+                p.note(m.row.row_id, NOTE_ORDER.format(fresh.lines[m.line].spec_text))
+        # 당월 탭 M (비고1): 글 이어 붙이기 (재고주문 부분만 빨간 글씨) + 예전 빨강 배경 지움
         notes = {rid: ts for rid, ts in p.notes.items() if rid not in skip_rows}
-        marks = ",".join("?" * len(clears))
-        still_red = {r[0] for r in self.con.execute(
-            f"SELECT row_id FROM stock_alert_rows WHERE line NOT IN ({marks})", clears)}   # 다른 경고 줄 때문에 칠한 행
-        unred = {rid for _, rid in clear_rows} - red_rows - still_red
+        unred = set(legacy_rows)
         if notes or unred:
             pws = snap["ws"]
             pvals = pws.get_all_values()
@@ -670,12 +769,11 @@ class StockWatch:
                 if i is None:
                     continue
                 curm = str(pvals[i][mcol - 1]) if mcol - 1 < len(pvals[i]) else ""
-                newm = curm
+                newm = curm.strip()
                 for t in texts:
                     newm = add_note(newm, t) or newm
-                red = RED if rid in red_rows else None
-                if newm != curm.strip() or red is not None:
-                    reqs.append(_cell_req(pws.id, i + 1, mcol, newm, bg=red, set_value=newm != curm.strip()))
+                if newm != curm.strip():
+                    reqs.append(_note_req(pws.id, i + 1, mcol, newm))
             for rid in unred:
                 i = where.get(rid)
                 if i is not None:
@@ -689,37 +787,101 @@ class StockWatch:
             save_state(con, s, at)
         con.executemany("INSERT INTO stock_moves(at, row_id, spec, line, bon, kind, c_before, c_after, detail)"
                         " VALUES(?,?,?,?,?,?,?,?,?)", records)
-        con.executemany("INSERT OR REPLACE INTO stock_alerts(line, since, c, min) VALUES(?,?,?,?)", new_alerts)
-        for key, ms in lows.items():
-            con.execute("UPDATE stock_alerts SET c=? WHERE line=?", (float(cur[key]), key))
-            con.executemany("INSERT OR IGNORE INTO stock_alert_rows(line, row_id, at) VALUES(?,?,?)",
-                            [(key, m.row.row_id, at) for m in ms])
-        for key in clears:
-            con.execute("DELETE FROM stock_alerts WHERE line=?", (key,))
-            con.execute("DELETE FROM stock_alert_rows WHERE line=?", (key,))
+        for key in want | prev:
+            old = prev_states.get(key)
+            ln = fresh.lines.get(key)
+            low = key in want
+            c = cur.get(key, ln.c) if ln else None
+            con.execute("INSERT OR REPLACE INTO stock_low(line, low, since, c, min, sms_at, updated_at)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (key, int(low), old.since if old and old.low == low and old.since else at,
+                         float(c) if c is not None else (old.c if old else None),
+                         float(ln.min) if ln and ln.min is not None else (old.min if old else None),
+                         at if key in enter else (old.sms_at if old else ""), at))
+        if legacy is not None:
+            con.execute("DELETE FROM stock_alerts")
+            con.execute("DELETE FROM stock_alert_rows")
+            con.execute("INSERT OR REPLACE INTO stock_meta(key, value) VALUES(?, ?)", (LEGACY_META, at))
         con.commit()
+        self._painted = True
         for r in records:
             logger.info("재고 {}: {} {} {} → {} ({}행 {})", r[5], r[3], fmt_delta(Decimal(str(r[4]))),
                         "?" if r[6] is None else fmt(r[6]), "?" if r[7] is None else fmt(r[7]), r[1], r[8])
-        for key in clears:
-            logger.info("재고 경고 해제: {} (최소재고 이상)", key)
-        for text in sms:
+        for key in sorted(leave):
+            logger.info("재고 부족 해제: {} (최소재고 이상·최소 비움·줄 없어짐)", key)
+        if legacy_lines or legacy_rows:
+            logger.info("재고 경고: 예전 빨강 배경 지움 (재고 줄 {}개, 당월 M {}칸)", len(legacy_lines), len(legacy_rows))
+        if enter:
+            text = low_sms([(fresh.lines[k], cur.get(k, fresh.lines[k].c)) for k in enter])
             logger.warning("{}", text)
             notifier.stock_alert(text)
 
 
 # ---------------------------------------------------------------- CLI
-def cmd_status(con) -> list[str]:
-    rows = alert_lines(con)
-    out = [f"경고 중인 재고 줄 {len(rows)}개"]
-    out += [f"  {line}: {fmt(c)}본 (최소 {fmt(mn)}) — {since[5:16].replace('T', ' ')}부터"
-            for line, since, c, mn in rows]
+def _short(at: str) -> str:
+    return at[5:16].replace("T", " ") if at else ""
+
+
+def cmd_status(con, table: StockTable | None = None) -> list[str]:
+    """줄마다 부족/정상 상태와 마지막 문자 시각. table(지금 읽은 재고현황)이 있으면 그 값으로 판정, 없으면 DB 기록."""
+    states = low_states(con)
+    out: list[str] = []
+    if table is not None and not table.error:
+        lows = low_set(table, {k for k, v in states.items() if v.low})
+        lines = sorted(table.lines.values(), key=lambda x: x.rownum)
+        judged = [x for x in lines if x.min is not None]
+        held = [x for x in judged if x.c is None and x.key not in lows]
+        out.append(f"재고현황 {len(lines)}줄 — 부족 {len(lows)} · 정상 {len(judged) - len(lows) - len(held)} · "
+                   f"갯수 칸 비어 보류 {len(held)} · 최소재고 비어 판정 안 함 {len(lines) - len(judged)}")
+        for ln in lines:
+            st = states.get(ln.key)
+            if ln.min is None:
+                tag = "판정 안 함"
+            elif ln.c is None:   # 갯수 칸 비었음/숫자 아님 → 이전 상태 유지
+                tag = "보류(부족 유지)" if ln.key in lows else "보류"
+            else:
+                tag = "부족" if ln.key in lows else "정상"
+            c = f"{fmt(ln.c)}본" if ln.c is not None else f"갯수 '{ln.c_text}'" if ln.c_text else "갯수 빈칸"
+            mn = f" / 최소 {fmt(ln.min)}" if ln.min is not None else ""
+            sms = f" — 마지막 문자 {_short(st.sms_at)}" if st and st.sms_at else (" — 문자 없음" if ln.min is not None else "")
+            since = f", {_short(st.since)}부터" if st and st.low and ln.key in lows and st.since else ""
+            out.append(f"  [{tag}] {ln.key}: {c}{mn}{since}{sms}")
+        gone = sorted(k for k, v in states.items() if v.low and k not in table.lines)
+        if gone:
+            out.append("  재고표에서 없어진 부족 줄 (다음 바퀴에 해제): " + ", ".join(gone))
+    else:
+        if table is not None:
+            out.append(f"재고현황 읽기 실패: {table.error} — DB 기록만")
+        rows = sorted(states.values(), key=lambda v: (not v.low, v.line))
+        out.append(f"부족 상태 줄 {sum(v.low for v in rows)}개 (DB 마지막 판정 — 에이전트가 켜져 있을 때 바퀴마다 갱신)")
+        for v in rows:
+            c = "?" if v.c is None else fmt(v.c)
+            mn = "?" if v.min is None else fmt(v.min)
+            out.append(f"  [{'부족' if v.low else '정상'}] {v.line}: {c}본 / 최소 {mn}, {_short(v.since)}부터"
+                       f" — 마지막 문자 {_short(v.sms_at) or '없음'}")
     base = meta(con, "baseline")
     out.append(f"차감 시작(기준): {base or '아직 — 에이전트가 켜지면 첫 바퀴에 잡음'}")
     cnt = dict(con.execute("SELECT state, COUNT(*) FROM stock_rows GROUP BY state").fetchall())
     if cnt:
         out.append("행 상태: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())))
     return out
+
+
+def open_stock(cfg: dict, key: str = "pipe", gc=None):
+    """(시트, 재고현황 탭, 재고 설정) — 재고현황 탭만 엶 (그 밖의 탭은 안 읽음)."""
+    scfg = cfg["sheets"][key]
+    opts = {**DEFAULTS, **(scfg.get("stock") or {})}
+    if gc is None:
+        import watcher
+        gc = watcher.sheets_client(cfg["common"]["credentials_file"])
+    sh = gc.open_by_key(scfg["spreadsheet_id"])
+    return sh, sh.worksheet(str(opts["tab"]).strip()), opts
+
+
+def read_table(cfg: dict, key: str = "pipe", gc=None) -> StockTable:
+    """재고현황 읽기 전용 (stock status)."""
+    _sh, sws, opts = open_stock(cfg, key, gc)
+    return parse_table(sws.get_all_values(), int(opts["note_col"]))
 
 
 def cmd_moves(con, ref: str, limit: int = 50) -> list[str]:
@@ -748,13 +910,7 @@ def undo(cfg: dict, con, row_id: str, key: str = "pipe", gc=None, now_fn=datetim
     st = states.get(row_id)
     if st is None or st.state != "applied" or not st.bon:
         return f"되돌릴 차감 없음: {row_id} (상태 {st.state if st else '기록 없음'})"
-    scfg = cfg["sheets"][key]
-    opts = {**DEFAULTS, **(scfg.get("stock") or {})}
-    if gc is None:
-        import watcher
-        gc = watcher.sheets_client(cfg["common"]["credentials_file"])
-    sh = gc.open_by_key(scfg["spreadsheet_id"])
-    sws = sh.worksheet(str(opts["tab"]).strip())
+    sh, sws, opts = open_stock(cfg, key, gc)
     t = parse_table(sws.get_all_values(), int(opts["note_col"]))
     ln = t.lines.get(st.line)
     if t.error or ln is None or ln.c is None:

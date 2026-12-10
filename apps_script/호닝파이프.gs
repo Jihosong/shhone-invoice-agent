@@ -89,6 +89,8 @@ function triggeredOnEdit(e) {
 
   var sheet = e.source.getActiveSheet();
   var range = e.range;
+  var n = sheet.getName();
+  if (n === "재고현황" || n === "재고" || n === "HP재고현황") return;  // 재고 탭은 스크립트 무시
 
   // B열: 거래처명 → 임가공 현황표의 "거래처번호" 시트에서 연락처 자동 기입
   if (range.getColumn() === customerCol) {

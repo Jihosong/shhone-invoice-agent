@@ -8,6 +8,7 @@ import backtest
 import notifier
 from issuer.excel_upload import block_date
 from tests.test_watcher_legacy import SCFG, FakeGC, FakeWS, make_watcher, poll, row
+import watcher as watcher_mod
 from watcher import pick_active_tab
 
 PAT = r"^\d{1,2}월$"
@@ -200,3 +201,27 @@ def test_backtest_tab_month_includes_current():
     assert backtest.tab_month("당월", NOV) == 11 and backtest.tab_month("3월") == 3
     assert backtest.tab_month("재고") is None
     assert backtest.tab_years(["당월", "3월", "12월"], 2026, NOV) == {"당월": 2026, "3월": 2026, "12월": 2025}
+
+
+def test_watcher_never_reads_hp_stock_tab(logs):
+    """작업자용 'HP재고현황'·'재고'·'재고현황' 탭 (config pipe.ignore_tabs) — 월 탭으로 오인하지 않고 값도 안 읽음."""
+    ignore = watcher_mod.load_config()["sheets"]["pipe"]["ignore_tabs"]
+    reads = []
+
+    class Counted(FakeWS):
+        def get_all_values(self):
+            reads.append(self.title)
+            return super().get_all_values()
+
+    def cws(title, index):
+        w = Counted([row("재")])
+        w.title, w.index, w.id = title, index, index
+        return w
+
+    scfg = {**SCFG, "ignore_tabs": ignore}
+    cur = ws("11월", [row("가")], index=3)
+    w = make_watcher([], scfg=scfg)
+    w.gc = Book([cws("HP재고현황", 0), cws("재고현황", 1), cws("재고", 2), cur])
+    w.today_fn = lambda: NOV
+    w.process_sheet("t", scfg)
+    assert w.snapshots["t"]["ws"] is cur and not reads

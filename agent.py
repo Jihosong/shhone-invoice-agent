@@ -39,7 +39,7 @@
     python agent.py envelope test [--origin 52.5,0] [--pdf-only]  # A4 좌표 시험지 (10mm 눈금·좌표·봉투 자리·견본)
     python agent.py envelope print <거래처> [--pdf-only]  # 택배주소 탭에서 찾아 봉투 1장 (수동)
     python agent.py monthend <탭> [--out 폴더] [--upload]  # 호닝파이프 월말 결산을 Q1 체크 없이 (Q1·문자 안 건드림)
-    python agent.py stock status            # 호닝파이프 재고: 최소재고 아래(경고 중) 줄 목록·차감 시작 시각
+    python agent.py stock status            # 호닝파이프 재고: 줄마다 부족/정상·마지막 문자 시각 (재고현황 읽기 전용)·차감 시작 시각
     python agent.py stock moves <행ID|규격>  # 재고 변동 기록 (차감·취소·조정·되돌림)
     python agent.py stock undo <행ID>        # 그 행 차감 되돌림 (재고 C += 본 수, 절단완료를 풀 때까지 다시 안 뺌)
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
@@ -767,7 +767,13 @@ def cmd_stock(args: argparse.Namespace) -> None:
     con = _db()
     try:
         if args.stock_cmd == "status":
-            lines = stock.cmd_status(con)
+            import watcher
+            table = None
+            try:   # 재고현황 탭 읽기 전용 — 못 읽으면 DB 마지막 판정만
+                table = stock.read_table(watcher.load_config())
+            except Exception as e:  # noqa: BLE001
+                print(f"재고현황 읽기 실패 ({type(e).__name__}: {e}) — DB 기록만")
+            lines = stock.cmd_status(con, table)
         elif args.stock_cmd == "moves":
             lines = stock.cmd_moves(con, args.ref, args.limit)
         else:
@@ -923,7 +929,7 @@ def main() -> None:
     p_me.add_argument("--upload", action="store_true", help="삼화연마 말일자 명세표를 경리나라에 등록·인쇄까지 (기본은 안 함)")
     p_me.set_defaults(func=cmd_monthend)
     p_st = sub.add_parser("stock", help="호닝파이프 재고 자동 차감").add_subparsers(dest="stock_cmd", required=True)
-    p_st.add_parser("status", help="경고 중인(최소재고 아래) 재고 줄 목록").set_defaults(func=cmd_stock)
+    p_st.add_parser("status", help="재고 줄마다 부족/정상 상태·마지막 문자 시각").set_defaults(func=cmd_stock)
     p_stm = p_st.add_parser("moves", help="변동 기록: moves <행ID 또는 규격(30x40)>")
     p_stm.add_argument("ref")
     p_stm.add_argument("--limit", type=int, default=50)
