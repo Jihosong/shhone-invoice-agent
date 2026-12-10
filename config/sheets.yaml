@@ -111,6 +111,7 @@ notify:
   summary_time: "17:30"         # 매일(주말 포함) 이 시각 넘은 뒤 한 번 (재시작해도 하루 한 번)
   errors: true                  # 4
   stock_alert: true             # 5 호닝파이프 재고 경고 (1번과 같은 한도·조용 시간)
+  unreg_alert: true             # 6 보류-미등록 행: 거래처 sync 2회 연속 '신규 0곳' → 한 통 (1번과 같은 한도·조용 시간)
   daily_limit: 30               # 1·2번 하루 최대 통수 (요약·오류 제외). 넘으면 로그만
   quiet_start: "19:00"          # 조용 시간 시작 ~
   quiet_end: "07:30"            #   ~ 끝 (= 다음 근무 시작)

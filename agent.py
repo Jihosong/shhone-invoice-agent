@@ -242,7 +242,7 @@ def _run_loop(args: argparse.Namespace) -> None:
                 w.con.rollback()
                 logger.exception("재고 차감 실패 — 다음 바퀴에 다시")
             hangwatch.progress("재고 차감 끝")
-        if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 잠금 규칙 그대로) → 다음 바퀴에 해제
+        if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 같은 행에 신규 0곳 2회 연속이면 2시간·문자 1통) → 다음 바퀴에 해제
             unreg.maybe_run(w.snapshots)
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
         notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약

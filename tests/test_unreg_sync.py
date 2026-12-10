@@ -96,3 +96,90 @@ def test_still_unregistered_after_sync_stays_on_hold():
     assert u.maybe_run(rig.w.snapshots) == "ok"
     rig.cycle()
     assert rig.row()[S] == ST_UNREG and u.maybe_run(rig.w.snapshots) == "wait" and len(calls) == 1
+
+
+def make_slow(results, sent=None):
+    """results: sync마다 낼 출력 줄 (순서대로, 끝나면 마지막 것 반복)."""
+    clock = Clock()
+    calls, sent = [], sent if sent is not None else []
+
+    def run():
+        calls.append(clock.t)
+        return 0, [results[min(len(calls), len(results)) - 1]]
+    u = unreg_sync.UnregSync(runner=run, lock_factory=lambda: Lock(), clock=clock, headless=False, alert=sent.append)
+    return u, clock, calls, sent
+
+
+def rows(*specs):
+    """specs: (row_id, rownum, 거래처표기)."""
+    return {"t": {"label": "임가공", "rows": [{"rownum": n, "row_id": rid, "status": ST_UNREG, "client_text": c}
+                                            for rid, n, c in specs]}}
+
+
+ZERO = "거래처 목록 120줄: 신규 0곳, 주소 새로 0곳·전화 새로 0곳"
+
+
+def test_two_zero_syncs_slow_to_2_hours_and_one_sms():
+    u, clock, calls, sent = make_slow([ZERO])
+    s = rows(("a1", 12, "신규정밀"))
+    assert u.maybe_run(s) == "ok" and sent == []                 # 1회째 0곳
+    clock.t += 30 * 60
+    assert u.maybe_run(s) == "ok" and len(calls) == 2            # 2회째 0곳 → 2시간·문자
+    assert sent == ["임가공 12행 신규정밀 경리나라 미등록 또는 이름 불일치 — 등록하거나 alias 추가"]
+    clock.t += 30 * 60
+    assert u.maybe_run(s) == "wait"
+    clock.t += 89 * 60
+    assert u.maybe_run(s) == "wait" and len(calls) == 2
+    clock.t += 61
+    assert u.maybe_run(s) == "ok" and len(calls) == 3 and len(sent) == 1   # 2시간 뒤 다시, 문자는 한 번만
+
+
+def test_new_unreg_row_returns_to_30_minutes_and_sms_only_new_rows():
+    u, clock, calls, sent = make_slow([ZERO])
+    one = rows(("a1", 12, "신규정밀"))
+    u.maybe_run(one)
+    clock.t += 30 * 60
+    u.maybe_run(one)
+    assert u.slow and len(sent) == 1
+    two = rows(("a1", 12, "신규정밀"), ("b2", 20, "대한상사"))
+    clock.t += 30 * 60
+    assert u.maybe_run(two) == "ok" and not u.slow and len(sent) == 1   # 새 행 → 30분, 연속 횟수 처음부터
+    clock.t += 30 * 60
+    assert u.maybe_run(two) == "ok" and u.slow
+    assert sent[1] == "임가공 20행 대한상사 경리나라 미등록 또는 이름 불일치 — 등록하거나 alias 추가"
+
+
+def test_nonzero_or_unreadable_result_does_not_count():
+    u, clock, calls, sent = make_slow([ZERO, "거래처 목록 121줄: 신규 1곳, 주소 새로 0곳", ZERO, "???", ZERO])
+    s = rows(("a1", 12, "신규정밀"), ("a2", 13, "신규정밀"))
+    for _ in range(4):                                             # 0 → 1(끊김) → 0 → 못 읽음(그대로)
+        assert u.maybe_run(s) == "ok"
+        clock.t += 30 * 60
+    assert not u.slow and sent == []
+    assert u.maybe_run(s) == "ok" and u.slow                       # 0 (연속 2회)
+    assert sent == ["임가공 12·13행 신규정밀 경리나라 미등록 또는 이름 불일치 — 등록하거나 alias 추가"]
+
+
+def test_failed_sync_not_counted_and_rows_gone_resets():
+    u, clock, calls, sent = make_slow([ZERO])
+    s = rows(("a1", 12, "신규정밀"))
+    u.maybe_run(s)
+    clock.t += 30 * 60
+    u.runner = lambda: (1, ["실패"])
+    assert u.maybe_run(s) == "fail" and u.zero_streak == 1 and not u.slow
+    assert u.maybe_run({}) == "none" and u.zero_streak == 0
+
+
+def test_unreg_alert_sms_follows_quiet_hours(tmp_path):
+    from datetime import datetime
+
+    from tests.test_notifier import make as make_notifier
+    n, con, clock, post = make_notifier(tmp_path, now=datetime(2026, 12, 10, 14, 0))
+    n.unreg_alert("임가공 12행 신규정밀 경리나라 미등록 또는 이름 불일치 — 등록하거나 alias 추가")
+    assert len(post.calls) == 1 and "임가공 12행 신규정밀" in post.bodies[0]
+    n2, _, clock2, post2 = make_notifier(tmp_path, now=datetime(2026, 12, 10, 20, 0))   # 조용 시간 → 이월
+    n2.unreg_alert("임가공 5행 대한 경리나라 미등록 또는 이름 불일치 — 등록하거나 alias 추가")
+    assert not post2.calls
+    clock2.t = datetime(2026, 12, 11, 7, 40)
+    n2.tick(summary=False)
+    assert len(post2.calls) == 1 and "임가공 5행 대한" in post2.bodies[0]
