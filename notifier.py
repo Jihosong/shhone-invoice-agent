@@ -8,6 +8,7 @@
                           한 번만 (DB notified). 다른 상태로 바뀌면 기록을 지워 다시 들어오면 다시 알림.
                           보내기 전 이미 다른 상태로 바뀐 행은 뺌.
   3. 일일 요약             매일(주말 포함) summary_time(17:30) 넘은 첫 tick() 한 번 (DB notify_daily — 재시작해도 한 번)
+  5. 재고 경고 (stock.py)  호닝파이프 재고 줄이 최소재고 아래로 처음 내려갈 때 — 1번과 같은 한도·조용 시간 규칙
   4. 오류 (즉시)           당월 탭 중복·없음, 대량 재견적 가드, 시트 읽기 3회 연속 실패, 치명적 예외로 run 종료 → error()/fatal()
 
 제한: 1·2번은 하루 daily_limit(30)통까지 (3·4번·test는 제외). 조용 시간(quiet_start~quiet_end, 기본 19:00~07:30)에는
@@ -593,6 +594,14 @@ class Notifier:
                          (self.now().isoformat(timespec="seconds"), "web", "", "", text))
         self.tick(summary=False)
 
+    def stock_alert(self, text: str) -> None:
+        """재고 경고 (stock.py — 줄이 최소재고 아래로 처음 내려갈 때). 파일 생성 문자와 같은 한도·조용 시간 규칙."""
+        if not self.on("stock_alert") or self.con is None:
+            return
+        self.con.execute("INSERT INTO notify_queue(at, kind, ref, status, text) VALUES(?,?,?,?,?)",
+                         (self.now().isoformat(timespec="seconds"), "stock", "", "", with_prefix(text)))
+        self.tick(summary=False)
+
     def upload_failed(self, text: str) -> None:
         """web 모드 자동 업로드 실패·보류 — 4번 오류처럼 즉시 (한도·조용 시간 무시). 접두 포함 완성 문구."""
         if self.on("errors"):
@@ -678,7 +687,7 @@ class Notifier:
         for i in fresh:
             if i[2] == "file":
                 out.append(("file", file_message(i[5]), [i]))
-            elif i[2] == "web":
+            elif i[2] in ("web", "stock"):   # 등록 성공·재고 경고 — 완성 문구 그대로
                 out.append(("file", i[5], [i]))
         checks = [i for i in fresh if i[2] in CHECK_KINDS]
         if checks:
@@ -695,7 +704,7 @@ class Notifier:
 
     def _send_group(self, items, header: str) -> None:
         files = [i for i in items if i[2] == "file"]
-        webs = [i for i in items if i[2] == "web"]
+        webs = [i for i in items if i[2] in ("web", "stock")]
         checks = [i for i in items if i[2] in CHECK_KINDS]
         self.dispatch("file" if (files or webs) and not checks else "check",
                       combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks], [i[5] for i in webs],
@@ -774,6 +783,11 @@ class Notifier:
         st["ai_calls"], st["ai_cost"] = ai_usage(self.ai_log, day)
         st["warnings"], st["errors"] = log_counts(self.log_dir, day)
         st["notes"] = list(self.notes.get(iso, []))
+        if con is not None:   # 호닝파이프 재고 경고 중인 줄 (stock.py)
+            import stock
+            line = stock.summary_line(con)
+            if line:
+                st["notes"].append(line)
         try:   # 경리나라 크롬 탭 크래시 (gyeongri/web.py — 파일에 날짜별, 다른 프로세스 것도)
             from gyeongri.web import crash_count
             n = crash_count(day)
@@ -899,6 +913,18 @@ def uploaded(text: str) -> None:
             logger.warning("등록 알림 실패: {}", e)
     else:
         logger.info("등록 알림(notifier 미설정): {}", text)
+
+
+def stock_alert(text: str) -> None:
+    """재고 경고 문자 (조용 시간·일일 한도 규칙). setup() 전엔 기록만."""
+    sent.append(text)
+    if _inst is not None:
+        try:
+            _inst.stock_alert(text)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("재고 경고 알림 실패: {}", e)
+    else:
+        logger.info("재고 경고(notifier 미설정): {}", text)
 
 
 def upload_failed(text: str) -> None:

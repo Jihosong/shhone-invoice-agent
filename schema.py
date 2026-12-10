@@ -32,6 +32,7 @@ def migrate(con: sqlite3.Connection) -> bool:
     import feedback
     import notifier
     import pricer
+    import stock
     import watcher
     from gyeongri import record
 
@@ -42,6 +43,7 @@ def migrate(con: sqlite3.Connection) -> bool:
     record.ensure_upload_columns(con)
     notifier.ensure_tables(con)
     pricer.ensure_job_quotes(con)
+    stock.ensure_tables(con)
     con.commit()
     if key is not None:
         _done.add(key)

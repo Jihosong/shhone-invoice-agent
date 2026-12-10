@@ -39,6 +39,9 @@
     python agent.py envelope test [--origin 52.5,0] [--pdf-only]  # A4 좌표 시험지 (10mm 눈금·좌표·봉투 자리·견본)
     python agent.py envelope print <거래처> [--pdf-only]  # 택배주소 탭에서 찾아 봉투 1장 (수동)
     python agent.py monthend <탭> [--out 폴더] [--upload]  # 호닝파이프 월말 결산을 Q1 체크 없이 (Q1·문자 안 건드림)
+    python agent.py stock status            # 호닝파이프 재고: 최소재고 아래(경고 중) 줄 목록·차감 시작 시각
+    python agent.py stock moves <행ID|규격>  # 재고 변동 기록 (차감·취소·조정·되돌림)
+    python agent.py stock undo <행ID>        # 그 행 차감 되돌림 (재고 C += 본 수, 절단완료를 풀 때까지 다시 안 뺌)
     python agent.py ai test     # Claude API 짧은 호출 1번: 응답 시간·모델·오류 (키·네트워크·프록시 확인)
     python agent.py calibrate   # 화면 좌표/비전 보정
 """
@@ -214,6 +217,8 @@ def _run_loop(args: argparse.Namespace) -> None:
     unreg = unreg_sync.UnregSync()
     import month_end
     monthly = month_end.MonthEndWatch(cfg) if "pipe" in (cfg.get("sheets") or {}) else None
+    import stock
+    stockw = stock.StockWatch(cfg, w.con) if "pipe" in (cfg.get("sheets") or {}) else None
     while True:
         started = time.monotonic()
         _guarded(lambda: _quote_cycle(w, p))
@@ -230,6 +235,13 @@ def _run_loop(args: argparse.Namespace) -> None:
             except Exception:
                 logger.exception("월말 결산 확인 실패")
             hangwatch.progress("월말 결산 확인 끝")
+        if stockw is not None:   # 호닝파이프 절단완료 → 재고현황 차감·최소재고 경고 (재고표 읽기 1회)
+            try:
+                stockw.tick(w, dry_run=args.dry_run)
+            except Exception:
+                w.con.rollback()
+                logger.exception("재고 차감 실패 — 다음 바퀴에 다시")
+            hangwatch.progress("재고 차감 끝")
         if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 잠금 규칙 그대로) → 다음 바퀴에 해제
             unreg.maybe_run(w.snapshots)
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
@@ -748,6 +760,25 @@ def cmd_monthend(args: argparse.Namespace) -> None:
     print(f"파일: {rep.folder}")
 
 
+def cmd_stock(args: argparse.Namespace) -> None:
+    """agent.py stock status | moves <행ID|규격> | undo <행ID>."""
+    import stock
+
+    con = _db()
+    try:
+        if args.stock_cmd == "status":
+            lines = stock.cmd_status(con)
+        elif args.stock_cmd == "moves":
+            lines = stock.cmd_moves(con, args.ref, args.limit)
+        else:
+            import watcher
+            lines = [stock.undo(watcher.load_config(), con, args.row_id.strip())]
+    finally:
+        con.close()
+    for s in lines:
+        print(s)
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -891,6 +922,15 @@ def main() -> None:
     p_me.add_argument("--out", help="저장 폴더 (기본 issue.handoff_dir\\월말\\YYYY-MM)")
     p_me.add_argument("--upload", action="store_true", help="삼화연마 말일자 명세표를 경리나라에 등록·인쇄까지 (기본은 안 함)")
     p_me.set_defaults(func=cmd_monthend)
+    p_st = sub.add_parser("stock", help="호닝파이프 재고 자동 차감").add_subparsers(dest="stock_cmd", required=True)
+    p_st.add_parser("status", help="경고 중인(최소재고 아래) 재고 줄 목록").set_defaults(func=cmd_stock)
+    p_stm = p_st.add_parser("moves", help="변동 기록: moves <행ID 또는 규격(30x40)>")
+    p_stm.add_argument("ref")
+    p_stm.add_argument("--limit", type=int, default=50)
+    p_stm.set_defaults(func=cmd_stock)
+    p_stu = p_st.add_parser("undo", help="그 행 차감 되돌림: undo <행ID>")
+    p_stu.add_argument("row_id")
+    p_stu.set_defaults(func=cmd_stock)
     p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
     p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")
     p_ait.add_argument("--timeout", type=float, default=45.0, help="요청 timeout 초 (재시도 없음, 기본 45)")
