@@ -591,18 +591,18 @@ def test_hp_stock_tab_is_ignored_everywhere():
     import month_end
     cfg = watcher.load_config()
     ign = cfg["sheets"]["pipe"]["ignore_tabs"]
-    assert {"재고", "HP재고현황", "재고현황"} <= set(ign)
+    assert set(ign) == {"HP재고현황", "재고현황"}
     pat = cfg["common"]["month_tab_pattern"]
-    tabs = [Tab(t, i) for i, t in enumerate(["HP재고현황", " HP재고현황 ", "재고현황", "재고", "12월", "11월"])]
+    tabs = [Tab(t, i) for i, t in enumerate(["HP재고현황", " HP재고현황 ", "재고현황", "12월", "11월"])]
     pick = watcher.pick_active_tab(tabs, pat, ign, NOW.date())
     assert pick.ws.title == "12월" and not pick.error
-    only = [Tab(t, i) for i, t in enumerate(["HP재고현황", "재고현황", "재고"])]
+    only = [Tab(t, i) for i, t in enumerate(["HP재고현황", "재고현황"])]
     pick = watcher.pick_active_tab(only, pat, ign, NOW.date())
     assert pick.ws is None and not pick.error
     sw = stock.StockWatch(cfg, Env([]).con)
     assert sw.stock_ws(tabs[:3]).title == "재고현황"
     mew = month_end.MonthEndWatch(cfg, today_fn=lambda: NOW.date())
-    assert [t.title for t in mew.tabs_to_check(tabs, tabs[4])] == ["12월", "11월"]
+    assert [t.title for t in mew.tabs_to_check(tabs, tabs[3])] == ["12월", "11월"]
 
 
 # ---------------------------------------------------------------- 상태 보기

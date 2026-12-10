@@ -204,7 +204,7 @@ def test_backtest_tab_month_includes_current():
 
 
 def test_watcher_never_reads_hp_stock_tab(logs):
-    """작업자용 'HP재고현황'·'재고'·'재고현황' 탭 (config pipe.ignore_tabs) — 월 탭으로 오인하지 않고 값도 안 읽음."""
+    """작업자용 'HP재고현황'·'재고현황' 탭 (config pipe.ignore_tabs) — 월 탭으로 오인하지 않고 값도 안 읽음."""
     ignore = watcher_mod.load_config()["sheets"]["pipe"]["ignore_tabs"]
     reads = []
 
@@ -221,7 +221,7 @@ def test_watcher_never_reads_hp_stock_tab(logs):
     scfg = {**SCFG, "ignore_tabs": ignore}
     cur = ws("11월", [row("가")], index=3)
     w = make_watcher([], scfg=scfg)
-    w.gc = Book([cws("HP재고현황", 0), cws("재고현황", 1), cws("재고", 2), cur])
+    w.gc = Book([cws("HP재고현황", 0), cws("재고현황", 1), cur])
     w.today_fn = lambda: NOV
     w.process_sheet("t", scfg)
     assert w.snapshots["t"]["ws"] is cur and not reads

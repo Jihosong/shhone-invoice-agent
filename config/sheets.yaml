@@ -243,7 +243,7 @@ sheets:
     data_start_row: 2
     # 무시 탭: 월 탭 탐색·월말 결산이 읽지도 쓰지도 않음. HP재고현황 = 작업자용 탭 (에이전트 절대 안 건드림).
     #   재고현황은 재고 차감(stock.tab)만 따로 읽음
-    ignore_tabs: [재고, 재고현황, HP재고현황]
+    ignore_tabs: [재고현황, HP재고현황]
     columns:
       date: 1                     # A 날짜
       client: 2                   # B 회사
