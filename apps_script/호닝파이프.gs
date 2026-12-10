@@ -1,6 +1,10 @@
 /**
  * 삼화호닝 호닝파이프 작업현황표 — Apps Script (2026-12-09)
  *
+ * 변경 요약 (2026-12-10)
+ *  - H 출고완료 체크 → A~I(거래명세표 열 포함) 진한 회색 3(#666666), 해제 → A~I 원래 색으로 되돌림.
+ *    에이전트는 출고완료 TRUE 줄의 I열 'AI' 칸을 파랗게 칠하지 않음 (회색 유지).
+ *
  * 변경 요약 (2026-12-09)
  *  - 월말 일괄(Q1 체크 → processTransactionData)·getPrice·단가표 제거.
  *    Q1 체크는 이제 에이전트(month_end.py)가 바퀴마다 읽어 거래명세표 PDF를 만들고 Q1을 FALSE로 되돌린다.
@@ -160,8 +164,27 @@ function checkSequentialCheckboxes(sheet, range) {
   if (sheet.getRange(range.getRow(), prevCheckboxCol).getValue() !== true) range.setValue(false);
 }
 
+/** H열 출고완료: 체크 → A~I(거래명세표 포함) 진한 회색 3, 해제 → A~I 원래 색으로 */
 function grayOutSent(sheet, row) {
-  sheet.getRange(row, 1, 1, sentOutCompleteCol).setBackground("#666666");
+  var value = sheet.getRange(row, sentOutCompleteCol).getValue();
+  if (value === true) {
+    sheet.getRange(row, 1, 1, receiptCol).setBackground("#666666");
+  } else if (value === false) {
+    restoreRowColors(sheet, row);
+  }
+}
+
+/** 출고완료 해제 시 A~I 원래 색: 줄무늬(짝수 흰색·홀수 #f3f3f3), G 작업완료 TRUE면 빨강, I 거래명세표는 값에 따라 */
+function restoreRowColors(sheet, row) {
+  var stripe = row % 2 === 0 ? '#ffffff' : '#f3f3f3';
+  var colors = [];
+  for (var c = 1; c <= receiptCol; c++) colors.push(stripe);
+  if (sheet.getRange(row, completeCol).getValue() === true) colors[completeCol - 1] = '#FF0000';
+  var author = sheet.getRange(row, receiptCol).getValue();
+  if (author === "사장" || author === "팀장") colors[receiptCol - 1] = '#b1ccf6';
+  else if (author === "AI") colors[receiptCol - 1] = '#4285f4';   // 에이전트가 'AI' 칸에 칠하는 파랑과 같게
+  else if (author !== "") colors[receiptCol - 1] = '#D3D3D3';
+  sheet.getRange(row, 1, 1, receiptCol).setBackgrounds([colors]);
 }
 
 /** J열 작업자 문자 / L열 거래처 문자 */

@@ -1122,7 +1122,8 @@ class SheetWriter:
       watcher의 중간 상태('확정')는 pricer의 최종 상태(견적완료(사람확인) 등)에 덮여 시트에 안 써짐.
     - 작성자 칸에 ai_value('AI')를 쓰면 그 칸 배경을 #4285f4로 같이 칠함 (Apps Script onEdit는 API 쓰기에 안 돌아서).
       그런 칸이 있는 묶음은 values API 대신 spreadsheets.batchUpdate(updateCells) 한 번으로 값+배경을 함께 씀 —
-      호출 수는 그대로 1회. 칠하기만 하고 색을 지우거나 되돌리는 쓰기는 없음 (사람 이름 칸·출고완료 검정 안 건드림).
+      호출 수는 그대로 1회. 칠하기만 하고 색을 지우거나 되돌리는 쓰기는 없음 (사람 이름 칸 안 건드림).
+      쓰기 직전 다시 읽은 줄의 출고완료가 TRUE면 'AI' 값만 쓰고 배경은 안 칠함 (스크립트가 A~I를 회색으로 칠한 줄).
     """
 
     def __init__(self, cols: dict, data_start_row: int, hash_columns: list[str], label: str = "",
@@ -1159,6 +1160,10 @@ class SheetWriter:
         if "author" in self.cols and self.ai_value:
             self.items.append((row_id, rownum, self._pad(row), "author", PAINT, expect_fp))
 
+    def shipped(self, row: list[str]) -> bool:
+        """그 줄의 출고완료 칸이 TRUE인가 (shipped 열 없는 탭은 늘 False)."""
+        return "shipped" in self.cols and self._pad(row)[self.cols["shipped"] - 1].strip().upper() == "TRUE"
+
     def mark_new_id(self, row_id: str) -> None:
         self.new_ids.add(row_id)
 
@@ -1191,8 +1196,9 @@ class SheetWriter:
             if target != rownum:
                 logger.info("sheet={} id={} 행 이동 {}→{} ({} 쓰기를 새 위치로)",
                             self.label, row_id, rownum, target, name)
-            if value is PAINT:   # 지금 그 칸이 여전히 AI일 때만 (사람이 이름으로 바꿨으면 안 칠함)
-                if self._pad(fresh[target - 1])[self.cols[name] - 1].strip() == self.ai_value:
+            if value is PAINT:   # 지금 그 칸이 여전히 AI이고 출고완료가 아닐 때만 (사람이 이름으로 바꿨으면 안 칠함)
+                if (self._pad(fresh[target - 1])[self.cols[name] - 1].strip() == self.ai_value
+                        and not self.shipped(fresh[target - 1])):
                     paint_only.add(target)
                 continue
             if callable(value):   # 지금 칸 글 → 새 글 (봉투 표시처럼 다시 읽은 값에 덧붙이는 쓰기). None·같은 글이면 안 씀
@@ -1215,10 +1221,12 @@ class SheetWriter:
             if name == "row_id":
                 self.landed_ids.add(str(value))
         # 배경 칠할 작성자 칸: 이번에 ai_value를 쓰는 칸 + 칠하기만 할 칸 (같은 칸에 다른 값을 쓰면 안 칠함)
+        # 다시 읽은 줄의 출고완료가 TRUE면 값만 쓰고 안 칠함 (스크립트가 칠한 회색을 파랗게 덮지 않음)
         self.paint_rows: list[int] = []
         if self.ai_value and "author" in self.cols:
             for (target, name), u in updates.items():
-                if name == "author" and u["values"][0][0] == self.ai_value:
+                if (name == "author" and u["values"][0][0] == self.ai_value
+                        and not self.shipped(fresh[target - 1])):
                     self.paint_rows.append(target)
             self.paint_rows += [t for t in sorted(paint_only)
                                 if (t, "author") not in updates and t not in self.paint_rows]
@@ -1524,7 +1532,7 @@ class Watcher:
     @staticmethod
     def paint_existing_ai(writer: "SheetWriter", ws, values: list[list[str]], scfg: dict, label: str) -> int:
         """시작 첫 바퀴 1회: 작성자 칸이 이미 'AI'인데 배경이 없는 줄 → 같은 writer에 배경 칠하기만 더함
-        (출고완료 TRUE 줄 제외 — 스크립트가 검정으로 칠한 줄). 해당 줄이 있을 때만 서식 읽기 1회. → 칠할 줄 수."""
+        (출고완료 TRUE 줄 제외 — 스크립트가 A~I를 회색으로 칠한 줄. 쓰기 직전에도 다시 확인). 해당 줄이 있을 때만 서식 읽기 1회. → 칠할 줄 수."""
         cols = scfg["columns"]
         ai = writer.ai_value
         if "author" not in cols or not ai:

@@ -182,3 +182,50 @@ def test_existing_paint_skipped_if_human_changed_before_flush():
     ws.values[1][4] = "고문"
     w.flush(ws)
     assert ws.sheet_batches == [] and ws.fills == {}
+
+
+# ---------------------------------------------------------------- 4) 출고완료 줄은 안 칠함 (스크립트 회색 A~I 유지)
+COLS7 = {"date": 1, "client": 2, "work_end": 3, "shipped": 4, "author": 5, "status": 6, "row_id": 7}
+
+
+def test_ai_write_on_shipped_row_writes_value_without_paint():
+    """출고완료 TRUE 줄: 'AI' 값은 쓰되 배경은 안 칠함. 같은 묶음의 출고 전 줄은 그대로 칠함."""
+    ws = CountingWS([["11/26", "가", "TRUE", "TRUE", "", "", "aaaaaaaa"],
+                     ["11/26", "가", "TRUE", "FALSE", "", "", "bbbbbbbb"]])
+    ws.fills[(2, 5)] = BLACK   # 스크립트 회색 (테스트에선 아무 색)
+    w = SheetWriter(COLS7, 2, ["client"], "t")
+    w.add(2, "author", "AI", [], row_id="aaaaaaaa")
+    w.add(3, "author", "AI", [], row_id="bbbbbbbb")
+    w.flush(ws)
+    assert [r[4] for r in ws.values[1:]] == ["AI", "AI"]
+    assert w.paint_rows == [3]
+    painted = [u["start"]["rowIndex"] + 1 for u in requests_of(ws) if "userEnteredFormat" in u["fields"]]
+    assert painted == [3]
+    assert ws.fills == {(2, 5): BLACK, (3, 5): AI_FILL}
+
+
+def test_ai_write_only_on_shipped_rows_uses_values_api():
+    ws = CountingWS([["11/26", "가", "TRUE", "true", "", "", "aaaaaaaa"]])   # 대소문자 무관
+    w = SheetWriter(COLS7, 2, ["client"], "t")
+    w.add(2, "author", "AI", [], row_id="aaaaaaaa")
+    assert w.flush(ws) == 1
+    assert ws.values[1][4] == "AI" and ws.sheet_batches == [] and ws.fills == {}
+
+
+def test_backfill_skipped_if_shipped_before_flush():
+    """첫 바퀴 기존 'AI' 칸 칠하기: 훑은 뒤 쓰기 직전 출고완료가 체크됐으면 안 칠함 (회색을 파랗게 덮지 않음)."""
+    ws = FakeWS(legacy_rows()[:1])
+    scfg = {"columns": COLS7, "data_start_row": 2, "hash_columns": ["client"]}
+    w = SheetWriter(COLS7, 2, ["client"], "t")
+    assert Watcher.paint_existing_ai(w, ws, ws.get_all_values(), scfg, "t") == 1
+    ws.values[1][3] = "TRUE"
+    w.flush(ws)
+    assert ws.sheet_batches == [] and ws.fills == {}
+
+
+def test_backfill_never_reads_or_paints_shipped_rows():
+    ws = FakeWS([legacy_rows()[1]])   # 출고완료 TRUE + AI + 배경 없음
+    scfg = {"columns": COLS7, "data_start_row": 2, "hash_columns": ["client"]}
+    w = SheetWriter(COLS7, 2, ["client"], "t")
+    assert Watcher.paint_existing_ai(w, ws, ws.get_all_values(), scfg, "t") == 0
+    assert ws.meta_calls == [] and len(w) == 0
