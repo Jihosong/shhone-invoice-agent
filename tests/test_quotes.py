@@ -93,6 +93,45 @@ def test_items_from_detail():
     assert qs.items_from_detail(body)[0]["unit_price"] == 70000
 
 
+# 실제 견적서 목록 응답(trgm_0000_01_r001, BILL_SET=17) 꼴 — 2026-12-14 덤프의 키 이름 그대로, 거래처 값은 가짜
+API_ROW = {"INVOICE_NO": "20261214-D001       ", "REGS_DATE": "20261214", "BUYR_CORP_NM": "가사",
+           "BUYR_CORP_NO": "1111111111", "TOTL_AMT": "143000", "CHRG_AMT": "130000", "TAX_AMT": "13000",
+           "SUM_AMT": "", "DTL_CNT": "1", "TRANS_STAT_SEQ": "202612141254410310013069", "BILL_SET": "17",
+           "SELR_CORP_NM": "(주)삼화호닝", "SELR_CORP_NO": "9999999999", "NOTE5": "부가세별도",
+           "ITEM_NM_INFM": "주물 연마량 0.5 / 개당 키자리×2 (키 200파이 맞게 제작하여 막고 작업)",
+           "ITEM_INFM": "Ø200 +0.05~+0.15 / 385L"}
+
+
+def _yaml_quote_cfg() -> dict:
+    import yaml
+    from pathlib import Path
+    cfg = yaml.safe_load((Path(qs.ROOT) / "config" / "sheets.yaml").read_text(encoding="utf-8"))
+    return cfg["gyeongri"]["quote_list"]
+
+
+def test_sheets_yaml_quote_fields_fixed():
+    qc = _yaml_quote_cfg()
+    assert qc["fields"] == {"no": "INVOICE_NO", "date": "REGS_DATE", "client": "BUYR_CORP_NM",
+                            "reg_no": "BUYR_CORP_NO", "total": "TOTL_AMT"}
+    assert not qc.get("detail_api")      # 응답 파일에 상세 API 없음 — 추측해서 적지 않음
+    assert qc.get("auto") is False       # 여전히 읽기 전용·자동 꺼짐
+
+
+def test_parse_real_list_response_with_yaml_fields():
+    body = {"TOTL_RSLT_CNT": 2, "COMMON_HEAD": {"ERROR": False},
+            "LIST": [API_ROW, dict(API_ROW, INVOICE_NO="", TRANS_STAT_SEQ="202612010000000000000001")]}
+    got = qs.parse_list([], [{"url": "https://ai.serp.co.kr/trgm_0000_01_r001.jct",
+                              "body": json.dumps(body, ensure_ascii=False)}], _yaml_quote_cfg()["fields"])
+    assert got["quotes"] == {"20261214-D001": {"quote_no": "20261214-D001", "quote_date": "2026-12-14", "client": "가사",
+                                               "reg_no": REG, "total": 143000}}   # 견적번호 빈 줄(명세표)은 안 받음
+    assert got["items"] == {}   # 목록의 첫 품목 요약(ITEM_NM_INFM·ITEM_INFM)엔 수량·단가·비고가 없어 품목으로 안 씀
+
+
+def test_fixed_no_key_still_needs_quote_number_shape():
+    got = qs.parse_list([{"INVOICE_NO": "ABC", "REGS_DATE": "20261214"}], fields={"no": "INVOICE_NO"})
+    assert got["quotes"] == {}
+
+
 # ---------------------------------------------------------------- 6개월 컷 · 저장
 def test_months_ago():
     assert qs.months_ago(date(2026, 12, 14)) == date(2026, 6, 14)

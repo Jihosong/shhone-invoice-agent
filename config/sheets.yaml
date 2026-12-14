@@ -321,9 +321,16 @@ gyeongri:
                                      #   'agent.py gyeongri quotes sync --dry-run' 결과(logs/web_quote_list_*)를 확인한 뒤 켠다
     row_data: ""                     # 줄 숨은 JSON (비우면 거래명세표 목록과 같은 list.row_data)
     row: ""                          # 줄 (비우면 list.row)
-    fields: {}                       # 목록 칸 키 고정 {no, date, client, reg_no, total} — 비우면 이름·값 모양으로 추정
+    fields:                          # 목록 칸 키 고정 ("no" 는 따옴표 — 맨 no 는 YAML 에서 False) — 목록 응답 trgm_0000_01_r001(BILL_SET=17) 줄 (2026-12-14 덤프 확인)
+      "no": INVOICE_NO               #   견적번호 '20261214-D001' (뒤 공백 붙어 옴 → 정리). 거래명세표 줄은 이 칸이 비어 있음
+      date: REGS_DATE                #   견적일자 YYYYMMDD
+      client: BUYR_CORP_NM           #   공급받는자 상호 (SELR_* 는 우리 회사)
+      reg_no: BUYR_CORP_NO           #   공급받는자 사업자번호 (하이픈 없이 옴)
+      total: TOTL_AMT                #   합계(부가세 포함). 공급가액은 CHRG_AMT, 세액 TAX_AMT. SUM_AMT 는 비어 있음
     item_fields: {}                  # 품목 칸 키 고정 {item, spec, qty, unit_price, remark} — 비우면 추정
-    detail_api: ""                   # 품목 읽기 API (덤프·응답 파일 확인 후 적음, 예 xxxx_r001.jct). 비우면 상세 안 읽음
+    detail_api: ""                   # 품목 읽기 API — 2026-12-14 응답 파일(quote_list_api_20261214_183600)엔 없음: 목록 줄엔
+                                     #   첫 품목 요약(ITEM_NM_INFM·ITEM_INFM)과 품목 줄 수(DTL_CNT)뿐, 수량·단가·비고 없음.
+                                     #   견적서 줄(popupcall)을 눌러 상세 팝업을 연 때의 응답을 잡은 뒤 적는다. 비우면 상세 안 읽음
     detail_query: {}                 # 그 API 요청 값 — 문자열의 {KEY} 는 목록 줄 숨은 JSON 값으로 채움
   list:                              # 매출거래명세표 목록 (2026-11-29 탐색)
     row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON: TRANS_STAT_SEQ(=명세표번호) · REGS_DATE · BUYR_CORP_NO ·

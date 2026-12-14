@@ -104,7 +104,8 @@ def _pick(raw: dict, key: str | None, pred=None, prefer=(), avoid=()):
 
 def quote_no_of(raw: dict, fields: dict | None = None) -> str:
     v, _ = _pick(raw, (fields or {}).get("no"), lambda k, v: bool(QUOTE_NO_RE.match(_s(v))))
-    return _s(v)
+    v = _s(v)
+    return v if QUOTE_NO_RE.match(v) else ""   # 칸을 고정해도 견적번호 꼴만 (빈 값·다른 응답의 같은 이름 칸 제외)
 
 
 def quote_of(raw: dict, fields: dict | None = None) -> tuple[dict | None, dict]:
