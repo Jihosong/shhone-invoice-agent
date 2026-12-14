@@ -213,6 +213,11 @@ AI를 부르면 프롬프트에 `※ 레이덱스 유사품: 과거 단가 150,0
 - `agent.py gyeongri quotes sync [--months 6] [--client 이름] [--dry-run]` — 화면 글자 `logs/web_quote_list_<시각>.txt`,
   응답 `logs/quote_list_api_<시각>.json`. 견적번호 줄을 못 찾으면 DB 안 바꾸고 종료 코드 1. 품목은 목록 응답에 있거나
   `gyeongri.quote_list.detail_api`(읽기 API, 덤프 확인 후 적음)가 있을 때만.
+- `agent.py gyeongri quotes capture [--timeout 300]` — 상세 API 찾기용. 견적서 목록(기간 오늘 하루)을 열고 응답 기록을 켠 채
+  기다림 → 사람이 견적서 한 줄을 눌러 상세 팝업을 열고 터미널에서 Enter(최대 5분) → 그 사이 응답 `logs/quote_detail_api_<시각>.json`,
+  모든 창 화면 글자·보이는 표(입력 칸 값 포함) `logs/web_quote_detail_<시각>.txt`. 에이전트는 메뉴·기간 칸 말고 아무것도 누르지 않음.
+  저장 뒤 품목(품목·단가 머리가 있는 JSON 목록 / HTML 표)이 든 응답을 찾아 `detail_api`·`detail_query`(목록 줄 값은 `{KEY}`)
+  후보를 출력 — 설정은 확인 후 사람이 적음. 상세 응답이 JSON 이든 HTML 조각이든 sync 가 읽음.
 - `agent.py gyeongri quotes find <거래처> [검색어]` — 6개월 내 견적 품목·단가·일자 (DB만).
 - 자동(`gyeongri.quote_list.auto: true`일 때만, 기본 꺼짐): 하루 1회 전체(오늘 아직이면 — 매일 06:00 재시작 뒤 첫 바퀴) +
   ③에서 '동일품 이력 없음 + 그 거래처 캐시가 오늘 것 아님'이면 그 행을 한 바퀴 미루고 바퀴 끝에 그 거래처만. 30분에 최대 1회,

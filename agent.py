@@ -33,6 +33,7 @@
     python agent.py gyeongri sync [--days 62] [--clients-only|--no-clients] [--dry-run]
         # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동) + 거래처조회 → clients 보강
     python agent.py gyeongri quotes sync [--months 6] [--client 이름] [--dry-run]  # 견적서 목록 → DB (읽기 전용)
+    python agent.py gyeongri quotes capture [--timeout 300]  # 사람이 견적서 상세 팝업을 여는 동안 응답 기록 (읽기 전용)
     python agent.py gyeongri quotes find <거래처> [검색어]  # 그 거래처 6개월 내 견적 품목·단가·일자 (DB 만)
     python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
     python agent.py gyeongri print-test     # 여백 눈금 시험지 1장 + 거래처명 스탬프 (print_margin_mm·stamp 로 조정)
@@ -638,6 +639,8 @@ def cmd_gyeongri_quotes(args: argparse.Namespace) -> None:
 
     if args.quotes_cmd == "sync":
         sys.exit(cli.cmd_quotes_sync(args.months, args.client, args.dry_run))
+    if args.quotes_cmd == "capture":
+        sys.exit(cli.cmd_quotes_capture(args.timeout))
     sys.exit(cli.cmd_quotes_find(" ".join(args.client), " ".join(args.query or [])))
 
 
@@ -931,6 +934,10 @@ def main() -> None:
     p_gqs.add_argument("--client", help="그 거래처 견적만 저장 (이름·사업자번호)")
     p_gqs.add_argument("--dry-run", action="store_true", help="DB 사본에만 해 보고 숫자만")
     p_gqs.set_defaults(func=cmd_gyeongri_quotes)
+    p_gqc = p_gq.add_parser("capture", help="견적서 상세가 어디서 오는지 기록: 목록(오늘)을 연 채 사람이 상세 팝업을 열고 Enter "
+                                           "→ logs/quote_detail_api_* · web_quote_detail_* (에이전트는 아무것도 안 누름)")
+    p_gqc.add_argument("--timeout", type=int, default=300, help="Enter 기다리는 최대 초 (기본 300)")
+    p_gqc.set_defaults(func=cmd_gyeongri_quotes)
     p_gqf = p_gq.add_parser("find", help="그 거래처 6개월 내 견적 품목·단가·일자: find <거래처> [검색어] (DB 만)")
     p_gqf.add_argument("client", nargs=1)
     p_gqf.add_argument("query", nargs="*")
@@ -986,8 +993,8 @@ def gyeongri_lock_owner(args: argparse.Namespace) -> str | None:
     if args.command == "gyeongri" and getattr(args, "gyeongri_cmd", None) in GY_LOCK_CMDS:
         return f"cli gyeongri {args.gyeongri_cmd}"
     if (args.command == "gyeongri" and getattr(args, "gyeongri_cmd", None) == "quotes"
-            and getattr(args, "quotes_cmd", None) == "sync"):   # quotes find 는 DB 만
-        return "cli gyeongri quotes sync"
+            and getattr(args, "quotes_cmd", None) in ("sync", "capture")):   # quotes find 는 DB 만
+        return f"cli gyeongri quotes {args.quotes_cmd}"
     if (args.command == "outbox" and getattr(args, "action", None) == "archive" and getattr(args, "files", None)
             and not getattr(args, "no_file", False)):
         return "cli outbox archive"

@@ -231,6 +231,221 @@ def items_from_detail(body, item_fields: dict | None = None) -> list[dict]:
     return []
 
 
+# ---------------------------------------------------------------- 상세: HTML 표 · 응답 분석 (quotes capture)
+TABLE_HEAD = {   # 표 머리 글자 → 칸 (공백 무시, 앞에서부터 처음 맞는 것)
+    "item": ("품목명", "품목", "품명"),
+    "spec": ("규격",),
+    "qty": ("수량",),
+    "unit_price": ("단가",),
+    "remark": ("비고", "적요"),
+}
+SKIP_ROW = re.compile(r"^(합계|소계|총계|계)$")
+
+
+def _head_map(cells: list[str]) -> dict[str, int]:
+    norm = [re.sub(r"\s+", "", c or "") for c in cells]
+    out: dict[str, int] = {}
+    for name, words in TABLE_HEAD.items():
+        for w in words:
+            i = next((i for i, c in enumerate(norm) if c == w or (c.startswith(w) and len(c) <= len(w) + 3)), None)
+            if i is not None and i not in out.values():
+                out[name] = i
+                break
+    return out
+
+
+def items_from_table(rows: list[list[str]]) -> list[dict]:
+    """표(줄마다 칸 글자) → 품목. 머리 줄에 '품목'·'단가'가 있어야 함. 품목 빈 줄·합계 줄은 건너뜀."""
+    for h, cells in enumerate(rows):
+        m = _head_map(cells)
+        if "item" not in m or "unit_price" not in m:
+            continue
+        out = []
+        for r in rows[h + 1:]:
+            get = (lambda n: _s(r[m[n]]) if n in m and m[n] < len(r) else "")
+            item = get("item")
+            if not item or SKIP_ROW.match(item.replace(" ", "")):
+                continue
+            if _head_map(r).keys() >= {"item", "unit_price"}:
+                break                                  # 다음 표 머리
+            out.append({"item": item, "spec": get("spec"), "qty": _num(get("qty")),
+                        "unit_price": _int(get("unit_price")), "remark": get("remark")})
+        if out:
+            return out
+    return []
+
+
+def html_tables(html: str) -> list[list[list[str]]]:
+    """HTML → 표들 (칸 글자; 입력 칸이면 value · textarea 글자 · 선택된 option). 표 안 표는 따로."""
+    from html.parser import HTMLParser
+
+    class P(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.tables: list[list[list[str]]] = []
+            self.stack: list[list[list[str]]] = []
+            self.cell: list[str] | None = None
+            self.cells_stack: list[list[str] | None] = []
+            self.in_ta = self.in_opt_sel = False
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            if tag == "table":
+                self.cells_stack.append(self.cell)
+                self.cell = None
+                self.stack.append([])
+            elif tag == "tr" and self.stack:
+                self.stack[-1].append([])
+            elif tag in ("td", "th") and self.stack:
+                if not self.stack[-1]:
+                    self.stack[-1].append([])
+                self.cell = []
+            elif tag == "input" and self.cell is not None and (a.get("type") or "text").lower() not in (
+                    "hidden", "checkbox", "radio", "button", "submit", "image"):
+                self.cell.append(a.get("value") or "")
+            elif tag == "textarea" and self.cell is not None:
+                self.in_ta = True
+            elif tag == "option" and self.cell is not None and "selected" in a:
+                self.in_opt_sel = True
+            elif tag == "br" and self.cell is not None:
+                self.cell.append(" ")
+
+        def handle_endtag(self, tag):
+            if tag in ("td", "th") and self.cell is not None and self.stack and self.stack[-1]:
+                self.stack[-1][-1].append(" ".join("".join(self.cell).split()))
+                self.cell = None
+            elif tag == "textarea":
+                self.in_ta = False
+            elif tag == "option":
+                self.in_opt_sel = False
+            elif tag == "table" and self.stack:
+                t = [r for r in self.stack.pop() if r]
+                if t:
+                    self.tables.append(t)
+                self.cell = self.cells_stack.pop() if self.cells_stack else None
+
+        def handle_data(self, data):
+            if self.cell is not None:
+                self.cell.append(data)
+
+    p = P()
+    try:
+        p.feed(html or "")
+        p.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return p.tables
+
+
+def items_from_html(html: str) -> list[dict]:
+    for t in html_tables(html):
+        got = items_from_table(t)
+        if got:
+            return got
+    return []
+
+
+def items_from_text(text: str, item_fields: dict | None = None) -> list[dict]:
+    """상세 응답 본문 → 품목: JSON 이면 dict 목록에서, 아니면 HTML 표에서."""
+    try:
+        return items_from_detail(json.loads(text), item_fields)
+    except (TypeError, ValueError):
+        return items_from_html(text or "")
+
+
+def api_name(url: str) -> str:
+    """'https://ai.serp.co.kr/xxxx_r001.jct?a=1' → 'xxxx_r001.jct'."""
+    return (url or "").split("?", 1)[0].rsplit("/", 1)[-1]
+
+
+def post_query(post: str | None) -> dict:
+    """'_JSON_=%257B…' (두 번 인코딩) → dict. 아니면 {}."""
+    from urllib.parse import unquote
+    s = post or ""
+    if not s.startswith("_JSON_="):
+        return {}
+    v = s[len("_JSON_="):]
+    for _ in range(3):
+        try:
+            got = json.loads(v)
+            return got if isinstance(got, dict) else {}
+        except ValueError:
+            v = unquote(v)
+    return {}
+
+
+def query_template(query: dict, list_rows: list[dict]) -> tuple[dict, dict | None]:
+    """상세 요청 값 중 목록 줄 숨은 값과 같은 것을 '{KEY}' 로 → (detail_query, 맞춘 목록 줄). 가장 많이 맞는 줄 기준.
+    고유한 값(번호·순번)만 맞춤 — 빈 값·짧은 값(1~2자)은 고정값 그대로."""
+    best, best_row, best_n = dict(query), None, 0
+    for row in list_rows or []:
+        vals = {}
+        for k, v in row.items():
+            sv = _s(v)
+            if len(sv) >= 3 and not isinstance(v, (dict, list)):
+                vals.setdefault(sv, k)
+        tmpl, n = {}, 0
+        for k, v in query.items():
+            sv = _s(v)
+            if isinstance(v, str) and len(sv) >= 3 and sv in vals:
+                key = k if _s(row.get(k)) == sv else vals[sv]
+                tmpl[k], n = "{" + key + "}", n + 1
+            else:
+                tmpl[k] = v
+        if n > best_n:
+            best, best_row, best_n = tmpl, row, n
+    return best, best_row
+
+
+STATIC_EXT = re.compile(r"\.(js|css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|map)(\?|$)", re.I)
+
+
+def analyze_capture(responses: list[dict], list_rows: list[dict] | None = None, dom_tables=None,
+                    marker: str = "5개인 경우", item_fields: dict | None = None) -> dict:
+    """quotes capture 결과 → 상세가 어디서 오는지.
+    kind: 'api'(JSON 응답) · 'html_api'(HTML 조각 응답) · 'screen'(응답엔 없고 화면 표에만) · 'none'.
+    → {kind, api, query, detail_query, items, has_marker, candidates:[{api, kind, n, has_marker}], note}"""
+    cands = []
+    rows = list(list_rows or [])
+    for b in bodies_json(responses):                 # 목록 응답 줄 (요청 값 → {KEY} 맞춤용)
+        for lst in dict_lists(b):
+            rows += [r for r in lst if quote_no_of(r)]
+    for r in responses or []:
+        body = r.get("body")
+        if not isinstance(body, str) or not body or STATIC_EXT.search(r.get("url") or ""):
+            continue
+        try:
+            obj = json.loads(body)
+            its, kind = items_from_detail(obj, item_fields), "api"
+            text = json.dumps(obj, ensure_ascii=False)          # \uXXXX 로 온 한글도 표식 찾기
+        except ValueError:
+            its, kind, text = items_from_html(body), "html_api", body
+        if its:
+            cands.append({"api": api_name(r.get("url")), "kind": kind, "n": len(its), "items": its,
+                          "has_marker": bool(marker) and marker in text, "query": post_query(r.get("post"))})
+    cands.sort(key=lambda c: (not c["has_marker"], c["kind"] != "api", -c["n"]))
+    brief = [{k: c[k] for k in ("api", "kind", "n", "has_marker")} for c in cands]
+    if cands:
+        c = cands[0]
+        tmpl, row = query_template(c["query"], rows)
+        note = "" if c["has_marker"] else f"응답에 '{marker}' 글자 없음 — 다른 견적서를 열었는지 확인"
+        if c["query"] and row is None:
+            note = (note + " · " if note else "") + "요청 값이 목록 줄 값과 안 맞음 — detail_query 직접 확인"
+        return {"kind": c["kind"], "api": c["api"], "query": c["query"], "detail_query": tmpl,
+                "matched_row": (quote_no_of(row) if row else ""), "items": c["items"],
+                "has_marker": c["has_marker"], "candidates": brief, "note": note}
+    for t in dom_tables or []:
+        its = items_from_table(t)
+        if its:
+            hit = bool(marker) and any(marker in (i["remark"] + i["item"] + i["spec"]) for i in its)
+            return {"kind": "screen", "api": "", "query": {}, "detail_query": {}, "matched_row": "", "items": its,
+                    "has_marker": hit, "candidates": brief,
+                    "note": "응답엔 품목이 없고 팝업 화면 표에만 있음 — 화면 글자 파싱으로 읽어야 함"}
+    return {"kind": "none", "api": "", "query": {}, "detail_query": {}, "matched_row": "", "items": [],
+            "has_marker": False, "candidates": brief,
+            "note": "응답·화면 표 어디에서도 품목(품목·단가 머리) 못 찾음 — 팝업이 열린 채 Enter 를 눌렀는지 확인"}
+
+
 # ---------------------------------------------------------------- 거래처
 def client_names(con: sqlite3.Connection, name: str, reg_no: str = "") -> set[str]:
     """정식명 + client_name_aliases(옛 이름) + 같은 사업자번호의 clients 이름 → compact_name 키 집합."""

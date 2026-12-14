@@ -716,10 +716,7 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
                 query = {k: (str(v).format(**raw) if isinstance(v, str) else v)
                          for k, v in (qcfg.get("detail_query") or {}).items()}
                 status, text = web.post_json(got["frame"], detail_api, query)
-                try:
-                    details[no] = qs.items_from_detail(json.loads(text), qcfg.get("item_fields"))
-                except ValueError:
-                    details[no] = []
+                details[no] = qs.items_from_text(text, qcfg.get("item_fields"))   # JSON 이든 HTML 표든
                 web.pause()
         elif not parsed["items"]:
             print("품목(품목·규격·수량·단가·비고)은 목록 응답에 없음 — 상세는 열지 않음(추측 클릭 안 함). "
@@ -739,6 +736,84 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
         print(f"  예) {no} {q['quote_date']} {q['client']} {q['reg_no']} 합계 {q['total'] or 0:,} 품목 {len(its)}줄"
               + (f" — {its[0]['item']} {its[0]['spec']} {its[0]['unit_price'] or 0:,}" if its else ""))
     return 0
+
+
+def cmd_quotes_capture(timeout_s: int = 300, wait_done=None) -> int:
+    """견적서 상세가 어디서 오는지 기록 (읽기 전용 — 에이전트는 메뉴·기간 칸 말고 아무것도 누르지 않음).
+    목록(기간 오늘 하루)을 연 뒤 응답 기록을 켠 채, 사람이 견적서 한 줄을 눌러 상세 팝업을 열고 터미널에서 Enter
+    (최대 timeout_s초) → 그 사이 응답 logs/quote_detail_api_<시각>.json · 화면 글자 logs/web_quote_detail_<시각>.txt.
+    저장 뒤 품목이 든 응답(JSON/HTML)·화면 표를 찾아 sheets.yaml 에 적을 값을 출력 (설정은 사람이 확인 후 적음)."""
+    import threading
+
+    from gyeongri import quotes_sync as qs
+    from gyeongri.web import GyeongriWeb, StepResult, headless_session
+
+    if headless_session():
+        print(_no_screen("gyeongri quotes capture"))
+        return 1
+    qcfg = ((_cfg().get("gyeongri") or {}).get("quote_list") or {})
+    if wait_done is None:
+        ev = threading.Event()
+        started: list[bool] = []
+
+        def wait_done() -> bool:
+            if not started:
+                started.append(True)
+                print(f"\n견적서 목록이 열렸습니다. 경리나라 창에서 견적서 한 줄을 눌러 상세 팝업을 연 뒤, "
+                      f"팝업을 연 채로 여기서 Enter (최대 {timeout_s // 60}분). 에이전트는 아무것도 누르지 않습니다.", flush=True)
+
+                def _read():
+                    try:
+                        input()
+                    except (EOFError, OSError):
+                        return
+                    ev.set()
+                threading.Thread(target=_read, daemon=True).start()
+            return ev.is_set()
+
+    web = GyeongriWeb()
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        got = web.capture_quote_detail(qs.LOG_DIR, wait_done, timeout_s)
+        if isinstance(got, StepResult):
+            print(f"실패 [{got.data.get('step', '')}] {got.note}")
+            return 1
+    finally:
+        web.detach()
+    print(("시간 초과 — Enter 없이 " if got["timed_out"] else "") + f"기록 저장 (기간: {got['period']})")
+    print(f"  응답 {len(got['responses'])}개 → {got['api']}")
+    print(f"  화면 글자 → {got['dump']}")
+    an = qs.analyze_capture(got["responses"], got["list_rows"], got["tables"], item_fields=qcfg.get("item_fields"))
+    for line in format_capture(an):
+        print(line)
+    return 0 if an["kind"] != "none" else 1
+
+
+def format_capture(an: dict) -> list[str]:
+    """analyze_capture 결과 → 출력 줄 (품목 · 어디서 왔는지 · sheets.yaml 에 적을 값)."""
+    kinds = {"api": "JSON 응답", "html_api": "HTML 조각 응답", "screen": "팝업 화면 표(응답엔 없음)", "none": "못 찾음"}
+    out = [f"상세 품목 출처: {kinds.get(an['kind'], an['kind'])}" + (f" — {an['api']}" if an["api"] else "")]
+    for c in an["candidates"][1:4]:
+        out.append(f"  (다른 후보 {c['api']} {c['kind']} 품목 {c['n']}줄{' · 표식 있음' if c['has_marker'] else ''})")
+    for i, it in enumerate(an["items"][:10], 1):
+        q = it["qty"]
+        out.append(f"  {i}. {it['item']} / {it['spec']} / {'' if q is None else (int(q) if q == int(q) else q)}"
+                   f" / {it['unit_price'] or 0:,} / {it['remark']}")
+    if an["kind"] != "none":
+        out.append(f"  비고 '5개인 경우' {'있음' if an['has_marker'] else '없음'}")
+    if an["kind"] in ("api", "html_api"):
+        out.append("sheets.yaml gyeongri.quote_list 에 적을 값:")
+        out.append(f"    detail_api: {an['api']}")
+        out.append("    detail_query: " + json.dumps(an["detail_query"], ensure_ascii=False)
+                   + (f"   # 목록 줄 {an['matched_row']} 값으로 맞춤" if an["matched_row"] else ""))
+    if an["note"]:
+        out.append(f"※ {an['note']}")
+    return out
 
 
 def cmd_quotes_find(client: str, query: str = "") -> int:

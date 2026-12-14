@@ -21,7 +21,7 @@ import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -2818,6 +2818,112 @@ class GyeongriWeb:
         api.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
         return {"rows": rows, "responses": got, "dump": str(dump), "api": str(api), "period": period.note,
                 "period_ok": period.ok, "frame": fr}
+
+    # 모든 창·프레임의 보이는 표 → 칸 글자 (입력 칸 value · textarea · 선택된 option 포함). 견적서 상세 팝업 기록용
+    _JS_TABLES = r"""() => {
+        const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+        const cellText = c => {
+            const parts = [];
+            const walk = n => {
+                if (n.nodeType === 3) { parts.push(n.textContent); return; }
+                if (n.nodeType !== 1) return;
+                const t = n.tagName;
+                if (t === 'TABLE') return;
+                if (t === 'INPUT') { const ty = (n.type || 'text').toLowerCase();
+                    if (!['hidden','checkbox','radio','button','submit','image'].includes(ty)) parts.push(n.value || '');
+                    return; }
+                if (t === 'TEXTAREA') { parts.push(n.value || ''); return; }
+                if (t === 'SELECT') { const o = n.options[n.selectedIndex]; parts.push(o ? o.text : ''); return; }
+                if (t === 'SCRIPT' || t === 'STYLE') return;
+                for (const k of n.childNodes) walk(k);
+            };
+            for (const k of c.childNodes) walk(k);
+            return parts.join(' ').replace(/\s+/g, ' ').trim();
+        };
+        const out = [];
+        for (const t of document.querySelectorAll('table')) {
+            if (!vis(t)) continue;
+            const rows = [];
+            for (const tr of t.rows) { if (!vis(tr)) continue;
+                const cells = [...tr.cells].map(cellText); if (cells.some(x => x)) rows.push(cells); }
+            if (rows.length) out.push(rows);
+            if (out.length >= 80) break;
+        }
+        return out; }"""
+
+    def capture_quote_detail(self, log_dir: Path, wait_done, timeout_s: int = 300) -> dict | StepResult:
+        """견적서 목록(기간 오늘 하루)을 연 뒤 응답 기록을 켠 채 사람이 상세 팝업을 여는 동안 기다림 — 에이전트는 메뉴·기간 칸
+        말고 아무것도 누르지 않는다. wait_done() 이 True(사람이 Enter)거나 timeout_s 지나면 그 사이 받은 응답 전부
+        → log_dir/quote_detail_api_<시각>.json, 모든 창 화면 글자 + 표 → log_dir/web_quote_detail_<시각>.txt.
+        → {'responses', 'tables': [표…], 'list_rows', 'api', 'dump', 'timed_out', 'period'}"""
+        got: list[dict] = []
+        skip_types = ("image", "stylesheet", "font", "media", "script", "manifest", "other")
+
+        def on_resp(r):
+            try:
+                if r.request.resource_type in skip_types:
+                    return
+                got.append({"url": r.url, "status": r.status, "type": r.request.resource_type,
+                            "post": r.request.post_data, "ct": (r.headers or {}).get("content-type", ""),
+                            "body": decode_body(r.body())[:2000000]})
+            except Exception as e:  # noqa: BLE001
+                got.append({"url": getattr(r, "url", ""), "error": type(e).__name__})
+
+        res = self.run_paths(self.cfg["menu"].get("quote_list") or [["거래처", "견적서"]])
+        if not res.ok:
+            return StepResult(False, f"견적서 메뉴 못 찾음({res.note})", data={"step": "quote_menu"})
+        self._settle(ms=1500)
+        fr = self.wait_for(self._quote_list_frame, timeout=10)
+        today = date.today().isoformat()
+        self.context.on("response", on_resp)      # 목록 조회 응답도 함께 (상세 요청 값 ↔ 목록 줄 값 맞춤용)
+        timed_out = True
+        try:
+            period = self._set_dates_in(fr, today, today) if fr is not None else StepResult(False, "목록 프레임 못 찾음")
+            rows = self._quote_rows(fr) if fr is not None else []
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if wait_done():
+                    timed_out = False
+                    break
+                _progress("견적서 상세 기다림")
+                try:
+                    self.page.wait_for_timeout(400)   # 이 동안 응답 이벤트가 처리됨
+                except Exception:  # noqa: BLE001
+                    time.sleep(0.4)
+            tables = []
+            for p in self.context.pages:
+                if p.url.startswith("devtools://"):
+                    continue
+                for f in p.frames:
+                    try:
+                        for t in f.evaluate(self._JS_TABLES):
+                            tables.append({"page": p.url, "frame": f.url, "rows": t})
+                    except Exception:  # noqa: BLE001
+                        continue
+            extra = [f"# 기간: {period.note}", f"# 응답 {len(got)}개 · 표 {len(tables)}개"
+                     + (" · 시간 초과(Enter 없음)" if timed_out else ""), "", "# ---- 보이는 표 (입력 칸 값 포함)"]
+            for i, t in enumerate(tables):
+                extra.append(f"## 표 {i} {t['frame']}")
+                extra += ["\t".join(c for c in r) for r in t["rows"]] + [""]
+            dump = self.write_screen_text("quote_detail", log_dir, extra)
+            for p in self.context.pages:            # 새 창(팝업)의 프레임 글자 — write_screen_text 는 작업 창만
+                if p is self.page or p.url.startswith("devtools://"):
+                    continue
+                with dump.open("a", encoding="utf-8") as fh:
+                    for f in p.frames:
+                        try:
+                            fh.write(f"\n## [다른 창] {f.url}\n{f.evaluate(self._JS_FRAME_TEXT)}\n")
+                        except Exception as e:  # noqa: BLE001
+                            fh.write(f"\n## [다른 창] {f.url} (읽기 실패 {type(e).__name__})\n")
+        finally:
+            try:
+                self.context.remove_listener("response", on_resp)
+            except Exception:  # noqa: BLE001
+                pass
+        api = log_dir / f"quote_detail_api_{_ts()}.json"
+        api.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"responses": got, "tables": [t["rows"] for t in tables], "list_rows": rows, "api": str(api),
+                "dump": str(dump), "timed_out": timed_out, "period": period.note}
 
     def lookup_numbers(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict | None] | StepResult:
         """번호마다 지금 경리나라 목록 값(없으면 None)."""

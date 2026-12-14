@@ -458,3 +458,123 @@ def test_lock_owner_only_for_sync():
     assert agent.gyeongri_lock_owner(ns) == "cli gyeongri quotes sync"
     assert agent.gyeongri_lock_owner(argparse.Namespace(command="gyeongri", gyeongri_cmd="quotes",
                                                         quotes_cmd="find")) is None
+
+
+# ---------------------------------------------------------------- 상세 찾기 (quotes capture)
+DETAIL_JSON = {"COMMON_HEAD": {"ERROR": False}, "TRSC_DTL": [
+    {"ITEM_NM": "주물 연마량 0.5 / 개당 키자리×2 (키 200파이 맞게 제작하여 막고 작업)", "STND": "Ø200 +0.05~+0.15 / 385L",
+     "QTY": "1", "UNIT_PRC": "130000", "RMRK": "5개인 경우"}]}
+DETAIL_HTML = """<div class="pop"><table><tr><th>견적일</th><td><input type="text" value="2026-12-14"></td></tr></table>
+<table class="grid"><thead><tr><th><input type="checkbox"></th><th>품목명</th><th>규격</th><th>수량</th><th>단가</th>
+<th>공급가액</th><th>비고</th></tr></thead><tbody>
+<tr><td><input type="checkbox"></td><td><input type="text" value="주물 연마량 0.5 / 개당 키자리×2"></td>
+<td><input value="Ø200 +0.05~+0.15 / 385L"></td><td><input value="1"></td><td><input value="130,000"></td>
+<td>130,000</td><td><textarea>5개인 경우</textarea></td></tr>
+<tr><td><input type="checkbox"></td><td><input value=""></td><td></td><td></td><td></td><td></td><td></td></tr>
+<tr><td></td><td>합계</td><td></td><td></td><td></td><td>130,000</td><td></td></tr></tbody></table></div>"""
+DETAIL_POST = "_JSON_=%257B%2522TRANS_STAT_SEQ%2522%253A%2522202612141254410310013069%2522%252C%2522BILL_SET%2522%253A%252217%2522%257D"
+
+
+def test_items_from_html_inputs_and_skip_rows():
+    its = qs.items_from_html(DETAIL_HTML)
+    assert its == [{"item": "주물 연마량 0.5 / 개당 키자리×2", "spec": "Ø200 +0.05~+0.15 / 385L", "qty": 1.0,
+                    "unit_price": 130000, "remark": "5개인 경우"}]      # 빈 줄·합계 줄 제외, 입력 칸 값으로 읽음
+
+
+def test_items_from_text_json_or_html():
+    assert qs.items_from_text(json.dumps(DETAIL_JSON, ensure_ascii=False))[0]["remark"] == "5개인 경우"
+    assert qs.items_from_text(DETAIL_HTML)[0]["unit_price"] == 130000
+    assert qs.items_from_text("") == [] and qs.items_from_text("<p>없음</p>") == []
+
+
+def test_post_query_and_template():
+    q = qs.post_query(DETAIL_POST)
+    assert q == {"TRANS_STAT_SEQ": "202612141254410310013069", "BILL_SET": "17"}
+    tmpl, row = qs.query_template(q, [dict(API_ROW, TRANS_STAT_SEQ="202612010000000000000001"), API_ROW])
+    assert tmpl == {"TRANS_STAT_SEQ": "{TRANS_STAT_SEQ}", "BILL_SET": "17"}   # 짧은 고정값은 그대로
+    assert row is API_ROW
+    raw = dict(API_ROW)
+    assert {k: v.format(**raw) for k, v in tmpl.items()}["TRANS_STAT_SEQ"] == API_ROW["TRANS_STAT_SEQ"]
+
+
+def _list_resp():
+    return {"url": "https://ai.serp.co.kr/trgm_0000_01_r001.jct", "post": "_JSON_=%257B%257D",
+            "body": json.dumps({"LIST": [API_ROW]}, ensure_ascii=False)}
+
+
+def test_analyze_capture_json_api_prefers_marker():
+    other = {"url": "https://ai.serp.co.kr/item_0001_01_r001.jct", "post": "",
+             "body": json.dumps({"L": [{"ITEM_NM": "a", "UNIT_PRC": 1}, {"ITEM_NM": "b", "UNIT_PRC": 2}]})}
+    det = {"url": "https://ai.serp.co.kr/trgm_0004_01_r002.jct?x=1", "post": DETAIL_POST,
+           "body": json.dumps(DETAIL_JSON, ensure_ascii=False)}
+    an = qs.analyze_capture([_list_resp(), other, det, {"url": "a.js", "body": "x"}, {"url": "e", "error": "E"}])
+    assert an["kind"] == "api" and an["api"] == "trgm_0004_01_r002.jct" and an["has_marker"]
+    assert an["detail_query"] == {"TRANS_STAT_SEQ": "{TRANS_STAT_SEQ}", "BILL_SET": "17"}
+    assert an["matched_row"] == "20261214-D001" and not an["note"]
+    it = an["items"][0]
+    assert (it["spec"], it["qty"], it["unit_price"], it["remark"]) == ("Ø200 +0.05~+0.15 / 385L", 1.0, 130000, "5개인 경우")
+    assert [c["api"] for c in an["candidates"]] == ["trgm_0004_01_r002.jct", "item_0001_01_r001.jct"]
+
+
+def test_analyze_capture_html_response_screen_and_none():
+    det = {"url": "https://ai.serp.co.kr/trgm_p004_01.act", "post": DETAIL_POST, "body": DETAIL_HTML}
+    an = qs.analyze_capture([_list_resp(), det])
+    assert an["kind"] == "html_api" and an["api"] == "trgm_p004_01.act" and an["has_marker"]
+    tables = qs.html_tables(DETAIL_HTML)
+    an = qs.analyze_capture([_list_resp()], dom_tables=tables)
+    assert an["kind"] == "screen" and an["has_marker"] and an["items"][0]["unit_price"] == 130000
+    an = qs.analyze_capture([_list_resp()], dom_tables=[[["견적일", "2026-12-14"]]])
+    assert an["kind"] == "none" and an["items"] == []
+
+
+def test_analyze_capture_without_marker_warns():
+    body = dict(DETAIL_JSON, TRSC_DTL=[dict(DETAIL_JSON["TRSC_DTL"][0], RMRK="")])
+    an = qs.analyze_capture([{"url": "x/d_r001.jct", "post": "", "body": json.dumps(body, ensure_ascii=False)}])
+    assert an["kind"] == "api" and not an["has_marker"] and "5개인 경우" in an["note"]
+
+
+class CaptureWeb(FakeWeb):
+    result = None
+    waited: list = []
+
+    def capture_quote_detail(self, log_dir, wait_done, timeout_s=300):
+        CaptureWeb.waited.append((wait_done(), timeout_s))
+        return CaptureWeb.result
+
+    def __getattr__(self, name):     # 메뉴·기간 말고 누르는 동작(클릭·저장·인쇄…)은 명령이 부르지 않아야 함
+        raise AssertionError(f"capture 가 {name} 를 부름")
+
+
+def test_cli_capture_reports_api_and_yaml(cli_env, monkeypatch, capsys):
+    from gyeongri import web
+    monkeypatch.setattr(web, "GyeongriWeb", CaptureWeb)
+    CaptureWeb.waited = []
+    CaptureWeb.result = {"responses": [_list_resp(), {"url": "https://ai.serp.co.kr/trgm_0004_01_r002.jct",
+                                                      "post": DETAIL_POST, "body": json.dumps(DETAIL_JSON)}],
+                         "tables": [], "list_rows": [], "api": "quote_detail_api_x.json",
+                         "dump": "web_quote_detail_x.txt", "timed_out": False, "period": "기간 ok"}
+    assert cli_env.cmd_quotes_capture(timeout_s=7, wait_done=lambda: True) == 0
+    out = capsys.readouterr().out
+    assert CaptureWeb.waited == [(True, 7)]
+    assert "quote_detail_api_x.json" in out and "web_quote_detail_x.txt" in out
+    assert "detail_api: trgm_0004_01_r002.jct" in out and '"TRANS_STAT_SEQ": "{TRANS_STAT_SEQ}"' in out
+    assert "주물 연마량 0.5 / 개당 키자리×2 (키 200파이 맞게 제작하여 막고 작업) / Ø200 +0.05~+0.15 / 385L / 1 / 130,000 / 5개인 경우" in out
+    assert "'5개인 경우' 있음" in out
+
+
+def test_cli_capture_nothing_found_exit_1(cli_env, monkeypatch, capsys):
+    from gyeongri import web
+    monkeypatch.setattr(web, "GyeongriWeb", CaptureWeb)
+    CaptureWeb.result = {"responses": [_list_resp()], "tables": [], "list_rows": [], "api": "a.json",
+                         "dump": "d.txt", "timed_out": True, "period": "기간 ok"}
+    assert cli_env.cmd_quotes_capture(wait_done=lambda: False) == 1
+    out = capsys.readouterr().out
+    assert "시간 초과" in out and "못 찾음" in out
+
+
+def test_lock_owner_capture():
+    import argparse
+
+    import agent
+    ns = argparse.Namespace(command="gyeongri", gyeongri_cmd="quotes", quotes_cmd="capture")
+    assert agent.gyeongri_lock_owner(ns) == "cli gyeongri quotes capture"
