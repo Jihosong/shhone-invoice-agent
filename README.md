@@ -209,15 +209,19 @@ AI를 부르면 프롬프트에 `※ 레이덱스 유사품: 과거 단가 150,0
 같은 거래처(사업자번호, 없으면 정식명·client_name_aliases 옛 이름) 견적만 — 다른 거래처 견적은 절대 안 씀.
 1차 동일품 규칙(구경·공차·치대·기장, 수량 무시) 일치 → high(견적완료), 2차 Haiku '같은 물건' → mid(견적확인필요),
 행당 1회·source=quote_match. 산출근거 앞 `[견적서 20261214-D001 2026-12-14 130,000 적용 / 5개인 경우]`(비고 그대로).
-다품목 행은 1차만. 견적서는 **읽기만** — 화면 조작은 메뉴(거래처 → 견적서)와 거래명세표 목록과 같은 기간 칸뿐.
+다품목 행은 1차만. 견적서는 **읽기만** — 화면 조작은 메뉴(거래처 → 견적서), 거래명세표 목록과 같은 기간 칸, 그리고
+견적서 **보기 팝업**뿐(저장·수정·삭제·복사·인쇄·PDF·이메일·팩스 단추는 절대 안 누름).
 - `agent.py gyeongri quotes sync [--months 6] [--client 이름] [--dry-run]` — 화면 글자 `logs/web_quote_list_<시각>.txt`,
-  응답 `logs/quote_list_api_<시각>.json`. 견적번호 줄을 못 찾으면 DB 안 바꾸고 종료 코드 1. 품목은 목록 응답에 있거나
-  `gyeongri.quote_list.detail_api`(읽기 API, 덤프 확인 후 적음)가 있을 때만.
-- `agent.py gyeongri quotes capture [--timeout 300]` — 상세 API 찾기용. 견적서 목록(기간 오늘 하루)을 열고 응답 기록을 켠 채
-  기다림 → 사람이 견적서 한 줄을 눌러 상세 팝업을 열고 터미널에서 Enter(최대 5분) → 그 사이 응답 `logs/quote_detail_api_<시각>.json`,
-  모든 창 화면 글자·보이는 표(입력 칸 값 포함) `logs/web_quote_detail_<시각>.txt`. 에이전트는 메뉴·기간 칸 말고 아무것도 누르지 않음.
-  저장 뒤 품목(품목·단가 머리가 있는 JSON 목록 / HTML 표)이 든 응답을 찾아 `detail_api`·`detail_query`(목록 줄 값은 `{KEY}`)
-  후보를 출력 — 설정은 확인 후 사람이 적음. 상세 응답이 JSON 이든 HTML 조각이든 sync 가 읽음.
+  응답 `logs/quote_list_api_<시각>.json`. 견적번호 줄을 못 찾으면 DB 안 바꾸고 종료 코드 1. 품목은 품목이 아직 없는 새
+  견적번호만 보기 팝업으로: `gyeongri.quote_list.detail_open.fn`(목록 화면 보기 함수, args `{TRANS_STAT_SEQ}`)이 있으면 그 함수를
+  부르고, 없으면 그 줄의 `.popupcall`(공급받는자상호)을 눌러 엶 → 팝업(`trgm_srch_etc`) 글자에 견적번호가 있으면 품목 표를 읽고
+  창을 닫음. 견적서 사이 1초, 한 번에 최대 100건(나머지는 다음 sync), 첫 건 실패·품목 표 없음이면 상세 중단(견적 줄만 저장).
+  폼 POST 를 직접 만드는 방식은 세션 값 때문에 500 → 버림.
+- `agent.py gyeongri quotes capture [--timeout 300]` — 상세가 어떻게 열리는지 기록. 견적서 목록(기간 오늘 하루)을 열고 응답 기록과
+  window.open·form.submit 호출 스택 기록(원래 동작 그대로)을 켠 채 기다림 → 사람이 견적서 한 줄을 눌러 상세 팝업을 열고 Enter
+  (최대 5분) → 응답 `logs/quote_detail_api_<시각>.json`, 화면 글자·보이는 표 `logs/web_quote_detail_<시각>.txt`, 목록 화면
+  스크립트 소스·window 전역 이름·줄 클릭 처리기·호출 스택 `logs/quote_list_scripts_<시각>.json`. 에이전트는 메뉴·기간 칸 말고
+  아무것도 누르지 않음. 팝업을 여는 함수 후보(`detail_open.fn`)와 품목 표를 출력 — 설정은 확인 후 사람이 적음.
 - `agent.py gyeongri quotes find <거래처> [검색어]` — 6개월 내 견적 품목·단가·일자 (DB만).
 - 자동(`gyeongri.quote_list.auto: true`일 때만, 기본 꺼짐): 하루 1회 전체(오늘 아직이면 — 매일 06:00 재시작 뒤 첫 바퀴) +
   ③에서 '동일품 이력 없음 + 그 거래처 캐시가 오늘 것 아님'이면 그 행을 한 바퀴 미루고 바퀴 끝에 그 거래처만. 30분에 최대 1회,

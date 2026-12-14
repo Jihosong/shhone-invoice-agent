@@ -712,6 +712,17 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^0-9A-Za-z_가-힣-]+", "_", name)[:40] or "x"
 
 
+def _fill_tmpl(v, raw: dict) -> str:
+    """'{KEY}' → 목록 줄 숨은 값(앞뒤 공백 정리), 그 밖의 글자는 그대로. 줄에 없는 KEY 는 KeyError."""
+    s = str(v)
+    m = re.fullmatch(r"\{(\w+)\}", s.strip())
+    if not m:
+        return s
+    if m.group(1) not in raw:
+        raise KeyError(m.group(1))
+    return str(raw[m.group(1)] if raw[m.group(1)] is not None else "").strip()
+
+
 # 요소 목록 (값은 읽지 않는다 — 입력칸은 placeholder/title/aria만)
 _JS_COLLECT = r"""
 () => {
@@ -2775,34 +2786,229 @@ class GyeongriWeb:
         got = fr.evaluate(self._JS_TRCO_PAGE, ["/" + url.lstrip("/"), q])
         return int(got.get("status") or 0), got.get("text") or ""
 
-    _JS_FORM_POST = r"""async ([url, q, pageKeys]) => {
-        // 일반 폼 POST (견적서 조회 팝업 trgm_srch_etc.jsp 와 같은 꼴) — 읽기만. pageKeys 값은 이 화면의 같은 이름
-        // 입력 칸(이미 인코딩된 문자열 그대로) → 없으면 같은 이름 전역 변수(객체면 JSON 후 인코딩)에서.
-        const p = new URLSearchParams();
-        for (const [k, v] of Object.entries(q)) p.append(k, v);
-        const missing = [];
-        for (const k of pageKeys) {
-            let v = null;
-            const el = document.querySelector('input[name="' + k + '"]');
-            if (el && el.value) v = el.value;
-            else if (window[k] !== undefined && window[k] !== null) {
-                v = typeof window[k] === 'string' ? window[k] : encodeURIComponent(JSON.stringify(window[k]));
-            }
-            if (v === null) missing.push(k); else p.append(k, v);
-        }
-        const r = await fetch(url, {method: 'POST', credentials: 'same-origin', body: p.toString(),
-            headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'}});
-        const buf = await r.arrayBuffer();
-        let t;
-        try { t = new TextDecoder('utf-8', {fatal: true}).decode(buf); }
-        catch (e) { t = new TextDecoder('euc-kr').decode(buf); }
-        return {status: r.status, text: t, missing}; }"""
+    # ---- 견적서 상세 = 보기 팝업 (목록 화면 함수 호출 또는 줄 클릭) — 저장·수정·삭제·인쇄 버튼은 절대 안 누름
+    DETAIL_BAD_TEXT = ("저장", "수정", "삭제", "인쇄", "복사", "PDF", "이메일", "팩스", "등록", "보내기", "발행", "메모")
+    DETAIL_BAD_CLASS = {"mod", "delete", "copy", "print", "pdf", "email", "fax", "save", "btn_style1", "btn_style1_b",
+                        "ico_memo", "btn_addfile"}
+    DETAIL_BAD_ID = {"btnDel", "btnReg", "print", "pdf", "email", "fax", "btnSave"}
 
-    def post_form(self, fr, url: str, q: dict, page_keys: list[str] | None = None) -> tuple[int, str, list[str]]:
-        """경리나라 읽기 화면 한 번 (일반 폼 POST) → (상태, 본문, 화면에서 못 찾은 page_keys)."""
-        got = fr.evaluate(self._JS_FORM_POST, ["/" + url.lstrip("/"), {k: str(v) for k, v in q.items()},
-                                               list(page_keys or [])])
-        return int(got.get("status") or 0), got.get("text") or "", list(got.get("missing") or [])
+    @classmethod
+    def unsafe_click(cls, info: dict) -> str:
+        """누르려는 요소가 보기 말고 다른 동작 버튼이면 이유 (빈 글자 = 눌러도 됨)."""
+        text = re.sub(r"\s+", "", str(info.get("text") or ""))
+        classes = set(str(info.get("cls") or "").split())
+        if text in cls.DETAIL_BAD_TEXT:
+            return f"글자 '{text}'"
+        if classes & cls.DETAIL_BAD_CLASS:
+            return f"class {' '.join(sorted(classes & cls.DETAIL_BAD_CLASS))}"
+        if str(info.get("id") or "") in cls.DETAIL_BAD_ID:
+            return f"id {info.get('id')}"
+        if str(info.get("tag") or "").upper() in ("BUTTON", "INPUT") and str(info.get("type") or "").lower() != "text":
+            return "버튼"
+        return ""
+
+    _JS_OPEN_HOOK = r"""() => {
+        // 보기 팝업이 어떻게 열리는지 기록만: window.open · form.submit 을 감싸 호출 스택을 남기고 원래 동작 그대로
+        if (window.__qcapHooked) return true;
+        window.__qcapHooked = true; window.__qcap = [];
+        const note = (kind, extra) => { try {
+            window.__qcap.push(Object.assign({kind, stack: String(new Error().stack || '').slice(0, 4000)}, extra));
+        } catch (e) {} };
+        const wo = window.open;
+        window.open = function (url, name) {
+            note('window.open', {url: String(url || ''), name: String(name || '')}); return wo.apply(this, arguments); };
+        const fs = HTMLFormElement.prototype.submit;
+        HTMLFormElement.prototype.submit = function () {
+            const f = {};
+            try { for (const el of this.elements) if (el.name) f[el.name] = String(el.value || '').slice(0, 80); } catch (e) {}
+            note('form.submit', {action: String(this.action || ''), target: String(this.target || ''), fields: f});
+            return fs.apply(this, arguments); };
+        return true; }"""
+
+    _JS_OPEN_CALLS = r"""() => (window.__qcap || []).slice(-20)"""
+
+    _JS_PAGE_SCRIPTS = r"""async ([rowSel, clickSel]) => {
+        // 목록 화면 스크립트 소스(인라인 + 같은 출처 외부 파일) · window 전역 이름 · 첫 줄 클릭 처리기 — 읽기만
+        const out = {url: location.href, inline: [], external: [], functions: [], values: [], handlers: []};
+        for (const s of document.scripts) {
+            if (s.src) {
+                const rec = {src: s.src, text: ''};
+                try { if (new URL(s.src).origin === location.origin) {
+                    const r = await fetch(s.src, {credentials: 'same-origin'}); rec.text = (await r.text()).slice(0, 400000); } }
+                catch (e) { rec.error = String(e); }
+                out.external.push(rec);
+            } else if (s.textContent.trim()) out.inline.push(s.textContent.slice(0, 400000));
+        }
+        let base = new Set();
+        try { const ifr = document.createElement('iframe'); ifr.style.display = 'none'; document.body.appendChild(ifr);
+              base = new Set(Object.getOwnPropertyNames(ifr.contentWindow)); ifr.remove(); } catch (e) {}
+        for (const k of Object.getOwnPropertyNames(window)) {
+            if (base.has(k) || k.startsWith('__qcap')) continue;
+            let t; try { t = typeof window[k]; } catch (e) { continue; }
+            if (t === 'function') out.functions.push(k); else out.values.push(k + ' : ' + t);
+        }
+        const tr = document.querySelector(rowSel);
+        const $ = window.jQuery;
+        if (tr) for (const el of [tr, ...tr.querySelectorAll(clickSel + ', [onclick]')]) {
+            const h = {tag: el.tagName, cls: String(el.className || ''), text: (el.innerText || '').trim().slice(0, 40),
+                       onclick: el.getAttribute('onclick') || '', jq: []};
+            if ($ && $._data) for (let n = el; n; n = n.parentNode) {
+                let ev; try { ev = $._data(n, 'events'); } catch (e) { ev = null; }
+                if (!ev) continue;
+                for (const [type, list] of Object.entries(ev)) for (const x of list) {
+                    let hit = n === el;
+                    if (!hit && x.selector) { try { hit = el.matches(x.selector); } catch (e) { hit = false; } }
+                    if (!hit) continue;
+                    h.jq.push({type, on: n === el ? 'self' : (n.nodeName + (n.id ? '#' + n.id : '')),
+                               selector: x.selector || '', src: String(x.handler).slice(0, 3000)});
+                }
+            }
+            out.handlers.push(h);
+        }
+        return out; }"""
+
+    def hook_open_calls(self, page=None) -> None:
+        """작업 창 모든 프레임에 window.open·form.submit 기록 (원래 동작 그대로)."""
+        for f in self._frames(page):
+            try:
+                f.evaluate(self._JS_OPEN_HOOK)
+            except Exception:  # noqa: BLE001
+                continue
+
+    def open_calls(self, page=None) -> list[dict]:
+        out: list[dict] = []
+        for f in self._frames(page):
+            try:
+                out += [dict(c, frame=f.url) for c in (f.evaluate(self._JS_OPEN_CALLS) or [])]
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def page_scripts(self, fr) -> dict:
+        qc = self.cfg.get("quote_list") or {}
+        row_sel = qc.get("row") or self.cfg["list"]["row"]
+        click = str((qc.get("detail_open") or {}).get("click") or ".popupcall")
+        try:
+            return fr.evaluate(self._JS_PAGE_SCRIPTS, [row_sel, click])
+        except Exception as e:  # noqa: BLE001
+            return {"url": getattr(fr, "url", ""), "error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+    _JS_CALL_FN = r"""([fn, args]) => {
+        const f = fn.split('.').reduce((o, k) => (o == null ? o : o[k]), window);
+        if (typeof f !== 'function') return 'nofn';
+        f(...args); return 'ok'; }"""
+
+    _JS_ROW_INDEX = r"""([rowSel, dataSel, key, val]) => {
+        const rows = [...document.querySelectorAll(rowSel)];
+        for (const inp of document.querySelectorAll(dataSel)) {
+            let o = null;
+            try { o = JSON.parse(decodeURIComponent(inp.value || '')); }
+            catch (e) { try { o = JSON.parse(inp.value || ''); } catch (e2) { continue; } }
+            if (o && String(o[key] == null ? '' : o[key]).trim() === val) return rows.findIndex(r => r.contains(inp));
+        }
+        return -1; }"""
+
+    _JS_EL_INFO = r"""e => ({text: (e.innerText || e.value || '').trim().slice(0, 40), cls: String(e.className || ''),
+                              id: e.id || '', tag: e.tagName, type: e.type || ''})"""
+
+    def _detail_frame(self, marker: str, before_urls: set[str]):
+        """열린 지 얼마 안 된 상세 화면 (주소에 marker, 열기 전엔 없던 주소) → (창, 프레임) 또는 None."""
+        for p in self.context.pages:
+            try:
+                frames = list(p.frames)
+            except Exception:  # noqa: BLE001
+                continue
+            for f in frames:
+                if marker in (f.url or "") and f.url not in before_urls:
+                    return p, f
+        return None
+
+    def _close_detail(self, page, frame, opt: dict) -> str:
+        """팝업 닫기: 새 창이면 창을 닫고, 작업 창 안 레이어면 닫기 단추(opt.close)만 — 다른 단추는 안 누름."""
+        if page is not self.page:
+            try:
+                page.close()
+                return "창 닫음"
+            except Exception as e:  # noqa: BLE001
+                return f"창 닫기 실패 {type(e).__name__}"
+        sel = str(opt.get("close") or "a.btn_close, button.btn_close, a.close, button.close, .layer_close")
+        for f in self._frames():
+            try:
+                loc = f.locator(sel)
+                for i in range(loc.count()):
+                    el = loc.nth(i)
+                    if not el.is_visible():
+                        continue
+                    info = el.evaluate(self._JS_EL_INFO)
+                    if info.get("text") not in ("", "닫기", "X", "x", "×") or self.unsafe_click(info):
+                        continue
+                    el.click(timeout=3000)
+                    return "레이어 닫음"
+            except Exception:  # noqa: BLE001
+                continue
+        return "레이어 닫기 단추 못 찾음"
+
+    def read_quote_detail(self, fr, no: str, raw: dict, opt: dict | None = None, timeout_s: float = 15) -> dict:
+        """견적서 한 건 보기 팝업 → 품목 표 HTML (읽기만). opt = sheets.yaml quote_list.detail_open:
+        fn 이 있으면 목록 화면 그 함수를 args({KEY}=목록 줄 값)로 부르고, 없거나 그 함수가 없으면 그 줄의 click 요소를 누름.
+        팝업(새 창·프레임 주소에 page) 글자에 견적번호가 있어야 성공. 읽은 뒤 팝업을 닫음.
+        → {'ok', 'how': fn|click, 'html', 'text', 'note', 'closed', 'calls'(줄 클릭 때 window.open 스택)}"""
+        opt = opt or {}
+        qc = self.cfg.get("quote_list") or {}
+        row_sel = qc.get("row") or self.cfg["list"]["row"]
+        data_sel = qc.get("row_data") or self.cfg["list"]["row_data"]
+        marker = str(opt.get("page") or "trgm_srch_etc")
+        before_urls = {f.url for p in self.context.pages for f in p.frames}
+        out = {"ok": False, "how": "", "html": "", "text": "", "note": "", "closed": "", "calls": []}
+        fn = str(opt.get("fn") or "").strip()
+        if fn:
+            args = [_fill_tmpl(a, raw) for a in (opt.get("args") or ["{TRANS_STAT_SEQ}"])]
+            if fr.evaluate(self._JS_CALL_FN, [fn, args]) == "ok":
+                out["how"] = "fn"
+            else:
+                out["note"] = f"목록 화면에 함수 {fn} 없음 — 줄 클릭으로. "
+        if not out["how"]:
+            seq = str(raw.get("TRANS_STAT_SEQ") or "").strip()
+            idx = fr.evaluate(self._JS_ROW_INDEX, [row_sel, data_sel, "TRANS_STAT_SEQ", seq]) if seq else -1
+            if idx is None or idx < 0:
+                out["note"] += f"목록에서 TRANS_STAT_SEQ {seq or '(없음)'} 줄 못 찾음"
+                return out
+            target = fr.locator(row_sel).nth(idx).locator(str(opt.get("click") or ".popupcall")).first
+            if not target.count():
+                out["note"] += f"줄 안에 누를 요소({opt.get('click') or '.popupcall'}) 없음"
+                return out
+            bad = self.unsafe_click(target.evaluate(self._JS_EL_INFO))
+            if bad:
+                out["note"] += f"누를 요소가 보기 말고 다른 단추({bad}) — 안 누름"
+                return out
+            self.hook_open_calls()
+            target.scroll_into_view_if_needed(timeout=3000)
+            target.click(timeout=5000)
+            out["how"] = "click"
+        found = self.wait_for(lambda: self._detail_frame(marker, before_urls), timeout=timeout_s)
+        if out["how"] == "click":
+            out["calls"] = self.open_calls()
+        if found is None:
+            out["note"] += f"{timeout_s:g}초 안에 상세 팝업({marker}) 안 열림"
+            return out
+        page, frame = found
+        try:
+            try:
+                frame.wait_for_load_state("domcontentloaded", timeout=10000)
+            except Exception:  # noqa: BLE001
+                pass
+            text_js = "() => document.body ? document.body.innerText : ''"
+            self.wait_for(lambda: no in frame.evaluate(text_js), timeout=10)
+            out["text"] = frame.evaluate(text_js)
+            out["html"] = frame.content()
+        finally:
+            out["closed"] = self._close_detail(page, frame, opt)
+        if no not in out["text"]:
+            out["note"] += f"팝업에 견적번호 {no} 없음 — 다른 견적서가 열림, 안 읽음"
+            out["html"] = ""
+            return out
+        out["ok"] = True
+        return out
 
     def read_quote_list(self, start: str, end: str, log_dir: Path) -> dict | StepResult:
         """거래처 → 견적서 목록 (읽기 전용) → {'rows': 숨은 줄 JSON, 'responses': 그동안 받은 XHR, 'dump': 화면 글자 파일,
@@ -2909,6 +3115,8 @@ class GyeongriWeb:
         try:
             period = self._set_dates_in(fr, today, today) if fr is not None else StepResult(False, "목록 프레임 못 찾음")
             rows = self._quote_rows(fr) if fr is not None else []
+            scripts = self.page_scripts(fr) if fr is not None else {"error": "목록 프레임 못 찾음"}
+            self.hook_open_calls()                  # 사람이 줄을 누를 때 어떤 함수가 팝업을 여는지 (스택만 기록)
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if wait_done():
@@ -2919,6 +3127,7 @@ class GyeongriWeb:
                     self.page.wait_for_timeout(400)   # 이 동안 응답 이벤트가 처리됨
                 except Exception:  # noqa: BLE001
                     time.sleep(0.4)
+            calls = self.open_calls()
             tables = []
             for p in self.context.pages:
                 if p.url.startswith("devtools://"):
@@ -2949,10 +3158,15 @@ class GyeongriWeb:
                 self.context.remove_listener("response", on_resp)
             except Exception:  # noqa: BLE001
                 pass
-        api = log_dir / f"quote_detail_api_{_ts()}.json"
+        ts = _ts()
+        api = log_dir / f"quote_detail_api_{ts}.json"
         api.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
+        scripts["open_calls"] = calls
+        sc = log_dir / f"quote_list_scripts_{ts}.json"
+        sc.write_text(json.dumps(scripts, ensure_ascii=False, indent=1), encoding="utf-8")
         return {"responses": got, "tables": [t["rows"] for t in tables], "list_rows": rows, "api": str(api),
-                "dump": str(dump), "timed_out": timed_out, "period": period.note}
+                "dump": str(dump), "timed_out": timed_out, "period": period.note, "scripts": str(sc),
+                "page_scripts": scripts, "open_calls": calls}
 
     def lookup_numbers(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict | None] | StepResult:
         """번호마다 지금 경리나라 목록 값(없으면 None)."""

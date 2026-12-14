@@ -113,10 +113,11 @@ def test_sheets_yaml_quote_fields_fixed():
     qc = _yaml_quote_cfg()
     assert qc["fields"] == {"no": "INVOICE_NO", "date": "REGS_DATE", "client": "BUYR_CORP_NM",
                             "reg_no": "BUYR_CORP_NO", "total": "TOTL_AMT"}
-    # 2026-12-14 quotes capture: 상세 = 견적서 조회 팝업(폼 POST), 견적서 지정은 목록 줄 TRANS_STAT_SEQ
-    assert qc["detail_api"] == "tcmc/jsp/trgm_srch_etc.jsp" and qc["detail_post"] == "form"
-    assert qc["detail_query"] == {"tranSeq": "{TRANS_STAT_SEQ}", "bsnnNo": "{SELR_CORP_NO}", "taxgb": "17",
-                                  "sessionData": "@page", "userOption": "@page"}
+    # 폼 POST 직접 만들기(500)는 버림 → 보기 팝업을 열어 읽음. 함수 이름은 capture 로 확인 전이라 비움(줄 클릭)
+    assert not any(k in qc for k in ("detail_api", "detail_post", "detail_query"))
+    do = qc["detail_open"]
+    assert do["enabled"] is True and do["fn"] == "" and do["args"] == ["{TRANS_STAT_SEQ}"]
+    assert do["click"] == ".popupcall" and do["page"] == "trgm_srch_etc" and do["max"] == 100
     assert qc.get("auto") is False       # 여전히 읽기 전용·자동 꺼짐
 
 
@@ -560,7 +561,8 @@ def test_cli_capture_reports_api_and_yaml(cli_env, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert CaptureWeb.waited == [(True, 7)]
     assert "quote_detail_api_x.json" in out and "web_quote_detail_x.txt" in out
-    assert "detail_api: trgm_0004_01_r002.jct" in out and '"TRANS_STAT_SEQ": "{TRANS_STAT_SEQ}"' in out
+    assert "팝업 요청 trgm_0004_01_r002.jct" in out and '"TRANS_STAT_SEQ": "{TRANS_STAT_SEQ}"' in out
+    assert "detail_api:" not in out
     assert "주물 연마량 0.5 / 개당 키자리×2 (키 200파이 맞게 제작하여 막고 작업) / Ø200 +0.05~+0.15 / 385L / 1 / 130,000 / 5개인 경우" in out
     assert "'5개인 경우' 있음" in out
 
@@ -583,7 +585,7 @@ def test_lock_owner_capture():
     assert agent.gyeongri_lock_owner(ns) == "cli gyeongri quotes capture"
 
 
-# ---------------------------------------------------------------- 상세: 견적서 조회 팝업 (trgm_srch_etc.jsp, 폼 POST)
+# ---------------------------------------------------------------- 상세: 견적서 조회 팝업 (trgm_srch_etc.jsp)
 # 2026-12-14 캡처 화면 구조 그대로 (세션 값은 뺌): 수량 칸 안에 숨은 div(item_qunt·unit) 가 같은 숫자를 또 가짐
 SRCH_ETC_HTML = """<html><body><form name="form1" method="post">
 <input type="hidden" name="tranSeq" value="202612141254410310013069"/></form>
@@ -652,38 +654,240 @@ def test_analyze_capture_srch_etc_path_and_query():
     assert an["items"][0]["qty"] == 1.0
 
 
-def test_fill_query():
-    tmpl = _yaml_quote_cfg()["detail_query"]
-    q, page = qs.fill_query(tmpl, dict(API_ROW, TRANS_STAT_SEQ=" 202612141254410310013069 "))
-    assert q == {"tranSeq": "202612141254410310013069", "bsnnNo": "9999999999", "taxgb": "17"}
-    assert page == ["sessionData", "userOption"]
+# ---------------------------------------------------------------- 상세: 보기 팝업을 열어 읽고 닫기 (폼 POST 직접 X)
+LIST_URL = "https://ai.serp.co.kr/trgm_m004_01.act#none"
+POPUP_URL = "https://ai.serp.co.kr/tcmc/jsp/trgm_srch_etc.jsp?t="
+
+
+def _web_cls():
+    from gyeongri.web import GyeongriWeb
+    return GyeongriWeb
+
+
+class FakeEl:
+    def __init__(self, app, row, info):
+        self.app, self.row, self.info = app, row, info
+
+    def count(self):
+        return 1 if self.info else 0
+
+    @property
+    def first(self):
+        return self
+
+    def evaluate(self, js, arg=None):
+        return dict(self.info)
+
+    def scroll_into_view_if_needed(self, timeout=0):
+        pass
+
+    def click(self, timeout=0):
+        self.app.clicks.append((self.row["TRANS_STAT_SEQ"], self.info["text"]))
+        self.app.open_popup(self.row)
+
+
+class FakeRows:
+    def __init__(self, app):
+        self.app = app
+
+    def nth(self, i):
+        app, row = self.app, self.app.rows[i]
+        return SimpleNamespace(locator=lambda sel: FakeEl(app, row, app.click_info(row, sel)))
+
+
+class FakePopupFrame:
+    def __init__(self, url, text, html):
+        self.url, self.text, self.html = url, text, html
+
+    def wait_for_load_state(self, *a, **k):
+        pass
+
+    def evaluate(self, js, arg=None):
+        return self.text
+
+    def content(self):
+        return self.html
+
+
+class FakePage:
+    def __init__(self, app, frames):
+        self.app, self.frames = app, frames
+
+    def close(self):
+        self.app.closed.append(self.frames[0].url)
+        self.app.context.pages.remove(self)
+
+
+class FakeListFrame:
+    url = LIST_URL
+
+    def __init__(self, app):
+        self.app = app
+
+    def locator(self, sel):
+        assert sel == "tr#dataOneRow", sel
+        return FakeRows(self.app)
+
+    def evaluate(self, js, arg=None):
+        W = _web_cls()
+        if js == W._JS_ROW_INDEX:
+            _, _, key, val = arg
+            return next((i for i, r in enumerate(self.app.rows) if str(r[key]).strip() == val), -1)
+        if js == W._JS_CALL_FN:
+            fn, args = arg
+            if fn not in self.app.funcs:
+                return "nofn"
+            self.app.fn_calls.append((fn, args))
+            self.app.open_popup(next(r for r in self.app.rows if r["TRANS_STAT_SEQ"].strip() == args[0]))
+            return "ok"
+        if js == W._JS_OPEN_HOOK:
+            return True
+        if js == W._JS_OPEN_CALLS:
+            return self.app.calls
+        raise AssertionError("모르는 JS")
+
+
+class FakeApp:
+    """경리나라 견적서 목록 + 보기 팝업(새 창) 흉내 — 누른 것·부른 함수·닫은 창 기록."""
+
+    def __init__(self, rows, funcs=(), popup_no=None, html=None, opens=True):
+        self.rows, self.funcs, self.popup_no, self.opens = rows, set(funcs), popup_no, opens
+        self.html = html or SRCH_ETC_HTML
+        self.clicks, self.fn_calls, self.closed, self.calls = [], [], [], []
+        self.n = 0
+        self.fr = FakeListFrame(self)
+        self.main = FakePage(self, [SimpleNamespace(url="https://ai.serp.co.kr/wserp_0001_01.act"), self.fr])
+        self.context = SimpleNamespace(pages=[self.main])
+        self.cells = {"text": "태영크랑크", "cls": "ellipsis popupcall link", "id": "", "tag": "SPAN", "type": ""}
+
+    def click_info(self, row, sel):
+        assert sel == ".popupcall", sel
+        return self.cells
+
+    def open_popup(self, row):
+        if not self.opens:
+            return
+        self.n += 1
+        no = self.popup_no or row["INVOICE_NO"].strip()
+        self.calls = [{"kind": "window.open", "url": "", "name": "trgm_srch_etc",
+                       "stack": "Error\n    at window.open (<anonymous>:9:13)\n    at fnTrgmView (trgm_m004_01.js:120:5)\n"
+                                "    at HTMLSpanElement.<anonymous> (trgm_m004_01.js:88:9)\n    at HTMLSpanElement.dispatch (jquery.js:5:1)"}]
+        self.context.pages.append(FakePage(self, [FakePopupFrame(POPUP_URL + str(self.n), f"견적서 수정 삭제 NO.{no} 견 적 서",
+                                                                 self.html)]))
+
+    def web(self):
+        W = _web_cls()
+        w = W(cfg={"main_url": "x", "login_url": "x", "menu": {}, "pace": [0, 0],
+                   "list": {"row": "tr#dataOneRow", "row_data": "tr#dataOneRow input#data"}, "quote_list": {}})
+        w.context, w.page = self.context, self.main
+        return w
+
+
+DROWS = [{"INVOICE_NO": "20261214-D001 ", "TRANS_STAT_SEQ": "111"},
+         {"INVOICE_NO": "20261214-D002 ", "TRANS_STAT_SEQ": "222"}]
+
+
+def test_detail_click_reads_popup_and_closes():
+    app = FakeApp(DROWS)
+    r = app.web().read_quote_detail(app.fr, "20261214-D002", DROWS[1], {"page": "trgm_srch_etc"}, timeout_s=1)
+    assert r["ok"] and r["how"] == "click" and r["closed"] == "창 닫음"
+    assert app.clicks == [("222", "태영크랑크")]                      # 그 줄의 공급받는자상호만 누름
+    assert app.context.pages == [app.main] and app.closed == [POPUP_URL + "1"]
+    its = qs.items_from_text(r["html"])
+    assert [(i["qty"], i["unit_price"], i["remark"]) for i in its] == [(1.0, 130000, "5개인 경우"), (12.0, 8500, "")]
+    assert [c["fn"] for c in qs.opener_candidates(None, r["calls"])] == ["fnTrgmView"]
+
+
+def test_detail_fn_call_uses_tran_seq_no_click():
+    app = FakeApp(DROWS, funcs={"fnTrgmView"})
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0],
+                                    {"fn": "fnTrgmView", "args": ["{TRANS_STAT_SEQ}"]}, timeout_s=1)
+    assert r["ok"] and r["how"] == "fn" and app.fn_calls == [("fnTrgmView", ["111"])] and app.clicks == []
+    assert app.context.pages == [app.main]
+
+
+def test_detail_missing_fn_falls_back_to_click():
+    app = FakeApp(DROWS)
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {"fn": "noSuchFn"}, timeout_s=1)
+    assert r["ok"] and r["how"] == "click" and "noSuchFn 없음" in r["note"] and app.clicks == [("111", "태영크랑크")]
+
+
+def test_detail_wrong_quote_in_popup_not_read_but_closed():
+    app = FakeApp(DROWS, popup_no="20261214-D009")
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {}, timeout_s=1)
+    assert not r["ok"] and r["html"] == "" and "견적번호 20261214-D001 없음" in r["note"]
+    assert app.context.pages == [app.main]                          # 그래도 닫음
+
+
+def test_detail_never_clicks_action_buttons():
+    for info in ({"text": "수정", "cls": "btn_style1 mod"}, {"text": "삭 제", "cls": "x"}, {"text": "", "cls": "btn_style1 print"},
+                 {"text": "x", "id": "btnDel"}, {"text": "견적서 등록", "cls": "btn_style1_b"}, {"text": "인쇄"}):
+        app = FakeApp(DROWS)
+        app.cells = dict(info, tag="A")
+        r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {}, timeout_s=0.2)
+        assert not r["ok"] and "안 누름" in r["note"] and app.clicks == [], info
+    W = _web_cls()
+    assert W.unsafe_click({"text": "태영크랑크", "cls": "ellipsis popupcall link", "tag": "SPAN"}) == ""
+    assert W.unsafe_click({"text": "143,000", "cls": "tar popupcall link", "tag": "DIV"}) == ""
+
+
+def test_detail_row_not_found_or_popup_not_opened():
+    app = FakeApp(DROWS)
+    r = app.web().read_quote_detail(app.fr, "20261214-D003", {"TRANS_STAT_SEQ": "333"}, {}, timeout_s=0.2)
+    assert not r["ok"] and "333 줄 못 찾음" in r["note"] and app.clicks == []
+    app = FakeApp(DROWS, opens=False)
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {}, timeout_s=0.3)
+    assert not r["ok"] and "안 열림" in r["note"]
+
+
+def test_opener_candidates_from_stack_and_handlers():
+    scripts = {"functions": ["fnTrgmView", "getSQL", "uf_init"],
+               "handlers": [{"tag": "SPAN", "cls": "ellipsis popupcall link", "text": "태영크랑크", "onclick": "",
+                             "jq": [{"type": "click", "on": "TABLE#tbl", "selector": ".popupcall",
+                                     "src": "function(e){ var d = $(this).closest('tr').find('#data').val(); "
+                                            "getSQL('1', {}); fnTrgmView(JSON.parse(d).TRANS_STAT_SEQ); }"}]}]}
+    calls = [{"kind": "form.submit", "action": "/tcmc/jsp/trgm_srch_etc.jsp",
+              "stack": "Error\n at note (<anonymous>:3:1)\n at HTMLFormElement.submit (<anonymous>:12:3)\n"
+                       " at fnTrgmView (https://ai.serp.co.kr/js/trgm.js:10:2)\n at HTMLSpanElement.<anonymous> (x:1:1)"}]
+    got = qs.opener_candidates(scripts, calls)
+    assert [c["fn"] for c in got] == ["fnTrgmView", "getSQL"] and got[0]["from"] == "stack"
+    assert "trgm_srch_etc" in got[0]["note"]
+    assert qs.opener_candidates({"functions": ["a"]}, []) == []      # 전역에 없는 이름은 후보 아님
+
+
+def test_fill_tmpl():
+    from gyeongri.web import _fill_tmpl
+    assert _fill_tmpl("{TRANS_STAT_SEQ}", {"TRANS_STAT_SEQ": " 2026 "}) == "2026" and _fill_tmpl("17", {}) == "17"
     with pytest.raises(KeyError):
-        qs.fill_query({"x": "{NO_SUCH}"}, API_ROW)
+        _fill_tmpl("{NO_SUCH}", {})
 
 
 class DetailWeb(FakeWeb):
-    posts: list = []
+    reads: list = []
     html = SRCH_ETC_HTML
+    fail_on: set = set()
 
-    def post_form(self, fr, url, q, page_keys=None):
-        DetailWeb.posts.append((url, dict(q), list(page_keys or [])))
-        return 200, DetailWeb.html, []
+    def read_quote_detail(self, fr, no, raw, opt=None, timeout_s=15):
+        DetailWeb.reads.append((no, raw["TRANS_STAT_SEQ"], dict(opt or {})))
+        if no in DetailWeb.fail_on:
+            return {"ok": False, "note": "15초 안에 상세 팝업(trgm_srch_etc) 안 열림", "calls": [], "closed": ""}
+        return {"ok": True, "how": "click", "html": DetailWeb.html, "text": no, "note": "", "closed": "창 닫음",
+                "calls": [{"kind": "window.open", "stack": "Error\n at window.open (a:1:1)\n at fnTrgmView (b:2:2)"}]}
 
-    def post_json(self, fr, url, q):
-        raise AssertionError("form 설정인데 _JSON_ POST")
-
-    def pause(self):
-        pass
+    def __getattr__(self, name):     # 폼 POST·저장·인쇄 같은 다른 동작은 부르지 않아야 함
+        raise AssertionError(f"sync 가 {name} 를 부름")
 
 
 @pytest.fixture
 def detail_env(cli_env, monkeypatch):
     from gyeongri import web
     monkeypatch.setattr(web, "GyeongriWeb", DetailWeb)
-    qc = {k: v for k, v in _yaml_quote_cfg().items() if k in ("fields", "detail_api", "detail_post", "detail_query")}
+    qc = {k: v for k, v in _yaml_quote_cfg().items() if k in ("fields", "detail_open")}
     monkeypatch.setattr(cli_env, "_cfg", lambda: {"gyeongri": {"quote_list": qc}})
-    DetailWeb.posts = []
-    DetailWeb.html = SRCH_ETC_HTML
+    sleeps: list = []
+    monkeypatch.setattr(cli_env.time, "sleep", lambda s: sleeps.append(s))
+    DetailWeb.reads, DetailWeb.html, DetailWeb.fail_on = [], SRCH_ETC_HTML, set()
+    cli_env.sleeps = sleeps
     return cli_env
 
 
@@ -695,9 +899,9 @@ def _list_with(*rows):
     return res
 
 
-def test_cli_sync_reads_detail_for_new_quotes_only(detail_env, con, capsys):
+def test_cli_sync_reads_detail_popup_for_new_quotes_only(detail_env, con, capsys):
     today = date.today().strftime("%Y%m%d")
-    old_no, new_no = f"{today}-D001", f"{today}-D002"
+    old_no, new_no, new2 = f"{today}-D001", f"{today}-D002", f"{today}-D003"
     qs.ensure_tables(con)
     con.execute("INSERT INTO quotes(quote_no, quote_date, client, reg_no, total, read_at, raw) VALUES(?,?,?,?,?,?,?)",
                 (old_no, date.today().isoformat(), "가사", "", 1, "x", "{}"))
@@ -705,17 +909,43 @@ def test_cli_sync_reads_detail_for_new_quotes_only(detail_env, con, capsys):
                 (old_no, 1, "기존 품목", "", 2, 500, ""))
     con.commit()
     FakeWeb.result = _list_with({"INVOICE_NO": old_no, "REGS_DATE": today, "TRANS_STAT_SEQ": "111"},
-                                {"INVOICE_NO": new_no + " ", "REGS_DATE": today, "TRANS_STAT_SEQ": "222"})
+                                {"INVOICE_NO": new_no + " ", "REGS_DATE": today, "TRANS_STAT_SEQ": "222"},
+                                {"INVOICE_NO": new2, "REGS_DATE": today, "TRANS_STAT_SEQ": "333"})
     assert detail_env.cmd_quotes_sync() == 0
     out = capsys.readouterr().out
-    assert DetailWeb.posts == [("tcmc/jsp/trgm_srch_etc.jsp",
-                                {"tranSeq": "222", "bsnnNo": "9999999999", "taxgb": "17"},
-                                ["sessionData", "userOption"])]           # 품목 있는 D001 은 안 읽음
-    assert "상세 읽음 1건 · 품목 이미 있어 건너뜀 1건" in out
+    assert [(n, s) for n, s, _ in DetailWeb.reads] == [(new_no, "222"), (new2, "333")]   # 품목 있는 D001 은 안 엶
+    assert DetailWeb.reads[0][2]["click"] == ".popupcall"
+    assert detail_env.sleeps == [1.0]                                 # 견적서 사이 1초 (첫 건 앞엔 없음)
+    assert "상세 읽음 2건 (줄 클릭) · 품목 이미 있어 건너뜀 1건" in out
+    assert "함수 후보 (sheets.yaml quote_list.detail_open.fn): fnTrgmView" in out
     got = con.execute("SELECT quote_no, seq, item, qty, unit_price, remark FROM quote_items ORDER BY quote_no, seq").fetchall()
-    assert got[0] == (old_no, 1, "기존 품목", 2, 500, "")                  # 그대로
-    assert [(g[0], g[1], g[3], g[4], g[5]) for g in got[1:]] == [(new_no, 1, 1.0, 130000, "5개인 경우"),
+    assert got[0] == (old_no, 1, "기존 품목", 2, 500, "")
+    assert [(g[0], g[1], g[3], g[4], g[5]) for g in got[1:3]] == [(new_no, 1, 1.0, 130000, "5개인 경우"),
                                                                 (new_no, 2, 12.0, 8500, "")]
+
+
+def test_cli_sync_detail_max_100_rest_next_time(detail_env, con, capsys):
+    today = date.today().strftime("%Y%m%d")
+    FakeWeb.result = _list_with(*[{"INVOICE_NO": f"{today}-D{i:03d}", "REGS_DATE": today, "TRANS_STAT_SEQ": str(i)}
+                                  for i in range(1, 104)])
+    assert detail_env.cmd_quotes_sync() == 0
+    out = capsys.readouterr().out
+    assert len(DetailWeb.reads) == 100 and len(detail_env.sleeps) == 99
+    assert "상세 읽음 100건" in out and "다음 sync 로 미룸 3건" in out
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 103
+    assert con.execute("SELECT COUNT(DISTINCT quote_no) FROM quote_items").fetchone()[0] == 100
+
+
+def test_cli_sync_stops_details_when_first_popup_fails(detail_env, con, capsys):
+    today = date.today().strftime("%Y%m%d")
+    DetailWeb.fail_on = {f"{today}-D001"}
+    FakeWeb.result = _list_with({"INVOICE_NO": f"{today}-D001", "REGS_DATE": today, "TRANS_STAT_SEQ": "1"},
+                                {"INVOICE_NO": f"{today}-D002", "REGS_DATE": today, "TRANS_STAT_SEQ": "2"})
+    assert detail_env.cmd_quotes_sync() == 0
+    out = capsys.readouterr().out
+    assert len(DetailWeb.reads) == 1 and "안 열림" in out and "상세 중단" in out and "quotes capture" in out
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 2           # 견적 줄은 저장
+    assert con.execute("SELECT COUNT(*) FROM quote_items").fetchone()[0] == 0
 
 
 def test_cli_sync_stops_details_when_first_has_no_table(detail_env, con, capsys):
@@ -725,6 +955,26 @@ def test_cli_sync_stops_details_when_first_has_no_table(detail_env, con, capsys)
                                 {"INVOICE_NO": f"{today}-D002", "REGS_DATE": today, "TRANS_STAT_SEQ": "2"})
     assert detail_env.cmd_quotes_sync() == 0
     out = capsys.readouterr().out
-    assert len(DetailWeb.posts) == 1 and "품목 표 없음" in out and "상세 중단" in out
-    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 2           # 견적 줄은 저장
+    assert len(DetailWeb.reads) == 1 and "품목 표 없음" in out and "상세 중단" in out
     assert con.execute("SELECT COUNT(*) FROM quote_items").fetchone()[0] == 0
+
+
+def test_cli_sync_detail_disabled(detail_env, con, capsys, monkeypatch):
+    today = date.today().strftime("%Y%m%d")
+    monkeypatch.setattr(detail_env, "_cfg", lambda: {"gyeongri": {"quote_list": {"detail_open": {"enabled": False}}}})
+    FakeWeb.result = _list_with({"INVOICE_NO": f"{today}-D001", "REGS_DATE": today, "TRANS_STAT_SEQ": "1"})
+    assert detail_env.cmd_quotes_sync() == 0
+    assert DetailWeb.reads == [] and "detail_open.enabled: false" in capsys.readouterr().out
+
+
+def test_cli_capture_prints_scripts_and_opener(cli_env, monkeypatch, capsys):
+    from gyeongri import web
+    monkeypatch.setattr(web, "GyeongriWeb", CaptureWeb)
+    CaptureWeb.waited = []
+    CaptureWeb.result = {"responses": [_list_resp()], "tables": [], "list_rows": [], "api": "a.json", "dump": "d.txt",
+                         "timed_out": False, "period": "기간 ok", "scripts": "quote_list_scripts_x.json",
+                         "page_scripts": {"functions": ["fnTrgmView"], "handlers": []},
+                         "open_calls": [{"kind": "window.open", "url": "", "stack": "Error\n at window.open (a)\n at fnTrgmView (b:1:1)"}]}
+    cli_env.cmd_quotes_capture(wait_done=lambda: True)
+    out = capsys.readouterr().out
+    assert "quote_list_scripts_x.json" in out and "detail_open.fn" in out and "fnTrgmView   ← stack window.open" in out

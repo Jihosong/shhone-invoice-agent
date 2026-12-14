@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import socket
 import sqlite3
+import time
 from datetime import date, datetime
 from pathlib import Path
 
@@ -667,6 +668,11 @@ def cmd_print_test() -> int:
 
 
 # ---------------------------------------------------------------- 견적서 (읽기 전용)
+DETAIL_MAX = 100        # 한 번 sync 에 상세(보기 팝업) 최대 건수 — 나머지는 다음 sync (품목 없는 번호만 다시 고름)
+DETAIL_GAP_SEC = 1.0    # 견적서 사이 대기
+DETAIL_MAX_FAIL = 3     # 상세 실패가 이만큼이면 중단 (첫 건 실패면 바로)
+
+
 def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = False) -> int:
     """경리나라 거래처 → 견적서 목록(최근 months달)을 읽어 quotes·quote_items 에 (견적서는 읽기만 — 만들기·수정·삭제·
     복사·인쇄 없음). 화면 글자 logs/web_quote_list_<시각>.txt · 응답 logs/quote_list_api_<시각>.json.
@@ -702,49 +708,62 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
             return 1
         print("목록 칸 (추정 — sheets.yaml gyeongri.quote_list.fields 로 고정 가능): "
               + ", ".join(f"{k}={v or '-'}" for k, v in parsed["keys"].items()))
-        detail_api = qcfg.get("detail_api") or ""
-        if detail_api and got["frame"] is not None:   # 사람이 덤프를 보고 적어 둔 읽기 API 만
+        dopt = qcfg.get("detail_open") or {}
+        if got["frame"] is not None and dopt.get("enabled", True) is not False:
             con0 = _db()
             have = qs.quotes_with_items(con0)          # 품목 이미 있는 견적번호는 다시 안 읽음 (새 번호만)
             if client:
                 reg0 = qs.resolve_reg(con0, client)
                 keys0 = qs.client_names(con0, client, reg0)
-            form = str(qcfg.get("detail_post") or "json").lower() == "form"
-            st_d = {"read": 0, "skip": 0, "empty": 0}
-            for no, raw in parsed["raw"].items():
+            todo, skip = [], 0
+            for no in parsed["raw"]:
                 q = parsed["quotes"][no]
                 if q["quote_date"] < start or (client and not qs.same_client(q, reg0, keys0)):
                     continue
                 if no in have:
-                    st_d["skip"] += 1
-                    continue
+                    skip += 1
+                else:
+                    todo.append(no)
+            limit = int(dopt.get("max") or DETAIL_MAX)
+            st_d = {"read": 0, "empty": 0, "fail": 0}
+            shown_calls = False
+            for i, no in enumerate(todo[:limit]):
+                if i:
+                    time.sleep(DETAIL_GAP_SEC)          # 견적서 사이 1초
                 _progress_safe("견적서 상세")
                 try:
-                    query, page_keys = qs.fill_query(qcfg.get("detail_query") or {}, raw)
-                except KeyError as e:
-                    print(f"상세 요청 값 {e} 가 목록 줄에 없음 — sheets.yaml gyeongri.quote_list.detail_query 확인. 상세 중단")
-                    break
-                if form:
-                    status, text, missing = web.post_form(got["frame"], detail_api, query, page_keys)
-                else:
-                    status, text = web.post_json(got["frame"], detail_api, query)
-                    missing = []
-                its = qs.items_from_text(text, qcfg.get("item_fields"))   # JSON 이든 HTML 표든
-                web.pause()
+                    r = web.read_quote_detail(got["frame"], no, parsed["raw"][no], dopt)
+                except Exception as e:  # noqa: BLE001
+                    r = {"ok": False, "note": f"{type(e).__name__}: {str(e)[:160]}", "calls": []}
+                if r.get("calls") and not shown_calls:  # 줄 클릭 때 팝업을 연 함수 (detail_open.fn 후보)
+                    shown_calls = True
+                    cands = qs.opener_candidates(None, r["calls"])
+                    if cands:
+                        print("팝업을 연 목록 화면 함수 후보 (sheets.yaml quote_list.detail_open.fn): "
+                              + ", ".join(c["fn"] for c in cands[:5]))
+                if not r.get("ok"):
+                    st_d["fail"] += 1
+                    print(f"상세 {no} 실패: {r.get('note', '')}" + (f" ({r['closed']})" if r.get("closed") else ""))
+                    if st_d["read"] == 0 or st_d["fail"] >= DETAIL_MAX_FAIL:
+                        print("상세 중단 — 견적 줄만 저장" + ("" if st_d["read"] else
+                              " ('agent.py gyeongri quotes capture' 를 다시 돌려 팝업을 여는 함수를 확인)"))
+                        break
+                    continue
+                its = qs.items_from_text(r["html"], qcfg.get("item_fields"))
                 if not its:
                     st_d["empty"] += 1
-                    if st_d["read"] == 0:              # 첫 상세부터 품목 없음 → 요청 꼴이 틀림. 더 보내지 않음
-                        print(f"상세 {no} 응답 {status}에 품목 표 없음"
-                              + (f" (화면에서 못 찾은 값: {', '.join(missing)})" if missing else "")
-                              + " — 상세 중단, 견적 줄만 저장")
+                    if st_d["read"] == 0:              # 첫 상세부터 품목 표 없음 → 화면 꼴이 다름. 더 열지 않음
+                        print(f"상세 {no} 팝업에 품목 표 없음 — 상세 중단, 견적 줄만 저장")
                         break
                     continue
                 st_d["read"] += 1
                 details[no] = its
-            print(f"상세 읽음 {st_d['read']}건 · 품목 이미 있어 건너뜀 {st_d['skip']}건 · 품목 없음 {st_d['empty']}건")
+            print(f"상세 읽음 {st_d['read']}건 ({'함수' if dopt.get('fn') else '줄 클릭'}) · 품목 이미 있어 건너뜀 {skip}건"
+                  f" · 품목 없음 {st_d['empty']}건 · 실패 {st_d['fail']}건"
+                  + (f" · 다음 sync 로 미룸 {len(todo) - limit}건 (한 번에 {limit}건)" if len(todo) > limit else ""))
         elif not parsed["items"]:
-            print("품목(품목·규격·수량·단가·비고)은 목록 응답에 없음 — 상세는 열지 않음(추측 클릭 안 함). "
-                  "응답 파일에서 상세 읽기 API 를 찾아 sheets.yaml gyeongri.quote_list.detail_api 에 적어야 품목이 들어옴")
+            print("품목(품목·규격·수량·단가·비고)은 목록 응답에 없음 — 상세는 열지 않음"
+                  + ("(목록 프레임 못 찾음)" if got["frame"] is None else "(sheets.yaml quote_list.detail_open.enabled: false)"))
     finally:
         web.detach()
     con = _db()
@@ -763,10 +782,11 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
 
 
 def cmd_quotes_capture(timeout_s: int = 300, wait_done=None) -> int:
-    """견적서 상세가 어디서 오는지 기록 (읽기 전용 — 에이전트는 메뉴·기간 칸 말고 아무것도 누르지 않음).
+    """견적서 상세가 어떻게 열리는지 기록 (읽기 전용 — 에이전트는 메뉴·기간 칸 말고 아무것도 누르지 않음).
     목록(기간 오늘 하루)을 연 뒤 응답 기록을 켠 채, 사람이 견적서 한 줄을 눌러 상세 팝업을 열고 터미널에서 Enter
     (최대 timeout_s초) → 그 사이 응답 logs/quote_detail_api_<시각>.json · 화면 글자 logs/web_quote_detail_<시각>.txt.
-    저장 뒤 품목이 든 응답(JSON/HTML)·화면 표를 찾아 sheets.yaml 에 적을 값을 출력 (설정은 사람이 확인 후 적음)."""
+    목록 화면 스크립트 소스·window 전역 이름·줄 클릭 처리기 + 사람이 누를 때 window.open·form.submit 호출 스택
+    → logs/quote_list_scripts_<시각>.json, 팝업을 여는 함수 후보(detail_open.fn)와 품목 표를 출력 (설정은 사람이 확인 후 적음)."""
     import threading
 
     from gyeongri import quotes_sync as qs
@@ -812,6 +832,15 @@ def cmd_quotes_capture(timeout_s: int = 300, wait_done=None) -> int:
     print(("시간 초과 — Enter 없이 " if got["timed_out"] else "") + f"기록 저장 (기간: {got['period']})")
     print(f"  응답 {len(got['responses'])}개 → {got['api']}")
     print(f"  화면 글자 → {got['dump']}")
+    if got.get("scripts"):
+        print(f"  목록 화면 스크립트·전역 변수·줄 클릭 처리기·팝업 호출 스택 → {got['scripts']}")
+    cands = qs.opener_candidates(got.get("page_scripts"), got.get("open_calls"))
+    if cands:
+        print("보기 팝업을 여는 목록 화면 함수 후보 (sheets.yaml gyeongri.quote_list.detail_open.fn — 확인 후 적음):")
+        for c in cands[:6]:
+            print(f"    {c['fn']}   ← {c['from']} {c['note']}")
+    elif got.get("scripts"):
+        print("보기 팝업을 여는 함수 후보 없음 — 비워 두면 sync 가 줄(.popupcall)을 눌러 팝업을 엶")
     an = qs.analyze_capture(got["responses"], got["list_rows"], got["tables"], item_fields=qcfg.get("item_fields"))
     for line in format_capture(an):
         print(line)
@@ -830,11 +859,9 @@ def format_capture(an: dict) -> list[str]:
                    f" / {it['unit_price'] or 0:,} / {it['remark']}")
     if an["kind"] != "none":
         out.append(f"  비고 '5개인 경우' {'있음' if an['has_marker'] else '없음'}")
-    if an["kind"] in ("api", "html_api"):
-        out.append("sheets.yaml gyeongri.quote_list 에 적을 값:")
-        out.append(f"    detail_api: {an['api']}")
-        out.append("    detail_query: " + json.dumps(an["detail_query"], ensure_ascii=False)
-                   + (f"   # 목록 줄 {an['matched_row']} 값으로 맞춤" if an["matched_row"] else ""))
+    if an["kind"] in ("api", "html_api"):        # 참고만 — sync 는 이 요청을 직접 만들지 않고 보기 팝업을 엶
+        out.append(f"  팝업 요청 {an['api']} 값: " + json.dumps(an["detail_query"], ensure_ascii=False)
+                   + (f" (목록 줄 {an['matched_row']} 값으로 맞춤)" if an["matched_row"] else ""))
     if an["note"]:
         out.append(f"※ {an['note']}")
     return out

@@ -1,8 +1,8 @@
 """경리나라 견적서 → DB (quotes·quote_items) — 단가 산정 ③ '같은 거래처 6개월 내 견적서 유사품'의 재료.
 
 [원칙] 견적서는 읽기만 한다. 만들기·수정·삭제·복사·인쇄 버튼은 누르지 않는다. 화면 조작은 메뉴(거래처 → 견적서)와
-기간 칸(거래명세표 목록과 같은 칸이 있을 때만)뿐. 줄을 눌러 상세를 여는 동작은 하지 않는다 — 품목은 목록 응답에 들어 있거나,
-사람이 덤프를 보고 sheets.yaml gyeongri.quote_list.detail_api(읽기 API)를 적어 둔 경우에만 그 API로 읽는다.
+기간 칸(거래명세표 목록과 같은 칸이 있을 때만), 그리고 상세 보기: 품목이 없는 새 견적번호만(한 번에 최대 100건, 1초 간격)
+상세 품목은 견적서 보기 팝업(목록 화면 함수 호출 또는 줄 클릭)을 열어 표를 읽고 닫는다 — 저장·수정·삭제·인쇄 버튼은 안 누름.
 
 - 목록 줄: 화면 줄 숨은 JSON(거래명세표와 같은 tr#dataOneRow input#data) + 그동안 받은 XHR 응답 속 줄 목록.
   견적번호는 '20261214-D001' 꼴 값으로 찾고, 나머지 칸은 sheets.yaml quote_list.fields(비면 이름 추정)로.
@@ -435,18 +435,45 @@ def query_template(query: dict, list_rows: list[dict]) -> tuple[dict, dict | Non
     return best, best_row
 
 
-def fill_query(tmpl: dict, raw: dict) -> tuple[dict, list[str]]:
-    """detail_query → (보낼 값, 화면에서 가져올 이름). '{KEY}' 는 목록 줄 숨은 값(앞뒤 공백 정리), PAGE_VALUE 는 화면에서.
-    목록 줄에 없는 KEY 면 KeyError (조용히 빈 값으로 보내지 않음)."""
-    out, page = {}, []
-    for k, v in (tmpl or {}).items():
-        if v == PAGE_VALUE:
-            page.append(k)
-        elif isinstance(v, str):
-            out[k] = re.sub(r"\{(\w+)\}", lambda m: _s(raw[m.group(1)]), v)
-        else:
-            out[k] = v
-    return out, page
+STACK_FN = re.compile(r"at (?:new |async )?([A-Za-z_$][\w$.]*) \(")
+CALL_FN = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(")
+NOT_OPENER = {"open", "submit", "note", "dispatch", "handle", "add", "trigger", "each", "ready", "fire", "fireWith",
+              "setTimeout", "function", "if", "for", "while", "switch", "return", "catch", "jQuery", "$", "eval",
+              "parseInt", "parseFloat", "String", "Number", "JSON", "encodeURIComponent", "decodeURIComponent",
+              "alert", "confirm", "preventDefault", "stopPropagation", "find", "attr", "val", "data", "closest",
+              "parent", "parents", "text", "html", "on", "off", "click"}
+
+
+def opener_candidates(scripts: dict | None, calls: list[dict] | None) -> list[dict]:
+    """견적서 줄을 눌렀을 때 보기 팝업을 여는 목록 화면 함수 후보 → [{fn, from, note}] (앞일수록 유력).
+    calls = window.open·form.submit 호출 스택(capture 가 사람이 누를 때 기록), scripts = 전역 함수 이름·줄 클릭 처리기.
+    전역 함수 이름을 읽었으면 그 안에 있는 이름만 (함수로 부를 수 있는 것)."""
+    scripts = scripts or {}
+    funcs = set(scripts.get("functions") or [])
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def add(name: str, frm: str, note: str) -> None:
+        name = name[len("window."):] if name.startswith("window.") else name
+        if "." in name or name in seen or name in NOT_OPENER or (funcs and name not in funcs):
+            return
+        seen.add(name)
+        out.append({"fn": name, "from": frm, "note": note[:160]})
+
+    for c in calls or []:
+        what = f"{c.get('kind', '')} {c.get('url') or c.get('action') or ''}".strip()
+        for ln in str(c.get("stack") or "").splitlines()[1:]:
+            m = STACK_FN.search(ln)
+            if m:
+                add(m.group(1), "stack", what)
+    for h in scripts.get("handlers") or []:
+        where = f"{h.get('tag', '')}.{(h.get('cls') or '').replace(' ', '.')} '{h.get('text', '')}'"
+        srcs = [("onclick", h.get("onclick") or "")] + [(f"jq {j.get('type')} on {j.get('on')} {j.get('selector') or ''}".strip(),
+                                                         j.get("src") or "") for j in h.get("jq") or []]
+        for frm, src in srcs:
+            for m in CALL_FN.finditer(src):
+                add(m.group(1), frm, where)
+    return out
 
 
 def quotes_with_items(con: sqlite3.Connection) -> set[str]:

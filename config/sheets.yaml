@@ -328,16 +328,15 @@ gyeongri:
       reg_no: BUYR_CORP_NO           #   공급받는자 사업자번호 (하이픈 없이 옴)
       total: TOTL_AMT                #   합계(부가세 포함). 공급가액은 CHRG_AMT, 세액 TAX_AMT. SUM_AMT 는 비어 있음
     item_fields: {}                  # 품목 칸 키 고정 {item, spec, qty, unit_price, remark} — 비우면 추정
-    detail_api: tcmc/jsp/trgm_srch_etc.jsp   # 품목 읽기 = 견적서 조회 팝업 화면 (2026-12-14 quotes capture
-                                     #   quote_detail_api_20261214_185436 확인). HTML 표 'tr[name=itemTr]' — 품목·규격·수량·단가·비고.
-                                     #   목록 줄엔 첫 품목 요약·DTL_CNT 뿐. 비우면 상세 안 읽음
-    detail_post: form                # form: 일반 폼 POST (이 화면) · json: '_JSON_=' POST (.jct API)
-    detail_query:                    # 요청 값 — {KEY} 는 목록 줄 숨은 JSON 값, "@page" 는 목록 화면의 같은 이름 입력 칸·전역 변수에서
-      tranSeq: "{TRANS_STAT_SEQ}"    #   견적서 지정 값 = 목록 줄 TRANS_STAT_SEQ (INVOICE_NO 는 요청에 없음)
-      bsnnNo: "{SELR_CORP_NO}"       #   우리 사업자번호 (목록 줄 SELR_CORP_NO)
-      taxgb: "17"                    #   견적서 (목록 BILL_SET=17)
-      sessionData: "@page"           #   로그인 세션 덩어리 — 설정에 적지 않고 화면에서
-      userOption: "@page"            #   거래명세 설정 덩어리 — 화면에서
+    detail_open:                     # 품목 읽기 = 견적서 보기 팝업(새 창 tcmc/jsp/trgm_srch_etc.jsp, 2026-12-14 capture)을
+                                     #   열어 표 'tr[name=itemTr]' 를 읽고 닫음. 폼 POST 직접 만들기는 500(세션 값) → 버림.
+                                     #   저장·수정·삭제·복사·인쇄·PDF·이메일·팩스 단추는 절대 안 누름
+      enabled: true                  # false: 상세 안 읽음 (견적 줄만)
+      fn: ""                         # 목록 화면의 보기 함수 이름 — 'quotes capture' 출력·logs/quote_list_scripts_* 에서 확인 후 적음.
+      args: ["{TRANS_STAT_SEQ}"]     #   그 함수에 넘길 값 ({KEY} = 목록 줄 숨은 값). fn 비우거나 화면에 없으면 아래 click
+      click: ".popupcall"            # 줄 안에서 누를 요소 (공급받는자상호·금액 칸 — 보기 팝업만 엶)
+      page: trgm_srch_etc            # 상세 팝업 주소에 든 글자 (새 창·프레임). 팝업 글자에 견적번호가 있어야 읽음
+      max: 100                       # 한 번 sync 에 최대 건수 (품목 없는 새 번호만, 1초 간격)
   list:                              # 매출거래명세표 목록 (2026-11-29 탐색)
     row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON: TRANS_STAT_SEQ(=명세표번호) · REGS_DATE · BUYR_CORP_NO ·
                                            #   SUM_AMT · DTL_CNT(품목 줄 수) · COLOR_NM · SELR_CHRG_NM(공급자 담당자) …

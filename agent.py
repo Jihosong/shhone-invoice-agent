@@ -935,7 +935,7 @@ def main() -> None:
     p_gqs.add_argument("--dry-run", action="store_true", help="DB 사본에만 해 보고 숫자만")
     p_gqs.set_defaults(func=cmd_gyeongri_quotes)
     p_gqc = p_gq.add_parser("capture", help="견적서 상세가 어디서 오는지 기록: 목록(오늘)을 연 채 사람이 상세 팝업을 열고 Enter "
-                                           "→ logs/quote_detail_api_* · web_quote_detail_* (에이전트는 아무것도 안 누름)")
+                                           "→ logs/quote_detail_api_* · web_quote_detail_* · quote_list_scripts_* (에이전트는 아무것도 안 누름)")
     p_gqc.add_argument("--timeout", type=int, default=300, help="Enter 기다리는 최대 초 (기본 300)")
     p_gqc.set_defaults(func=cmd_gyeongri_quotes)
     p_gqf = p_gq.add_parser("find", help="그 거래처 6개월 내 견적 품목·단가·일자: find <거래처> [검색어] (DB 만)")
