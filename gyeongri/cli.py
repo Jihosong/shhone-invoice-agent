@@ -726,6 +726,7 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
                     todo.append(no)
             limit = int(dopt.get("max") or DETAIL_MAX)
             st_d = {"read": 0, "empty": 0, "fail": 0}
+            hows: list[str] = []                         # 실제로 연 방법 (함수 / 줄 클릭 — 함수가 막히면 클릭으로 바뀜)
             shown_calls = False
             for i, no in enumerate(todo[:limit]):
                 if i:
@@ -758,7 +759,10 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
                     continue
                 st_d["read"] += 1
                 details[no] = its
-            print(f"상세 읽음 {st_d['read']}건 ({'함수' if dopt.get('fn') else '줄 클릭'}) · 품목 이미 있어 건너뜀 {skip}건"
+                if r.get("how") and r["how"] not in hows:
+                    hows.append(r["how"])
+            how_txt = "·".join({"fn": f"함수 {dopt.get('fn')}", "click": "줄 클릭"}.get(h, h) for h in hows) or "-"
+            print(f"상세 읽음 {st_d['read']}건 ({how_txt}) · 품목 이미 있어 건너뜀 {skip}건"
                   f" · 품목 없음 {st_d['empty']}건 · 실패 {st_d['fail']}건"
                   + (f" · 다음 sync 로 미룸 {len(todo) - limit}건 (한 번에 {limit}건)" if len(todo) > limit else ""))
         elif not parsed["items"]:

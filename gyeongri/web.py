@@ -1326,7 +1326,21 @@ class GyeongriWeb:
             self.check_time()
             if time.time() >= end:
                 return None
-            time.sleep(step)
+            self._pump(step)
+
+    def _pump(self, sec: float) -> None:
+        """sec 초 쉬되 playwright 이벤트(새 창·프레임 이동)를 처리하며 — sync playwright 는 time.sleep 동안 이벤트를 안 받아
+        context.pages·frame.url 만 보는 조건은 영영 안 바뀐다 (2026-12-14 견적서 보기 팝업 15초 못 찾음의 원인)."""
+        t0 = time.time()
+        pg = self.page
+        if pg is not None and not getattr(pg, "_gy_crashed", False):
+            try:
+                pg.wait_for_timeout(sec * 1000)
+            except Exception:  # noqa: BLE001
+                pass
+        rest = sec - (time.time() - t0)
+        if rest > sec / 2:          # 창이 닫혔거나 가짜(테스트) — 그냥 쉼
+            time.sleep(rest)
 
     # ------------------------------------------------------------------ 시간 상한
     def limit(self, total_sec: float):
@@ -2816,7 +2830,11 @@ class GyeongriWeb:
         } catch (e) {} };
         const wo = window.open;
         window.open = function (url, name) {
-            note('window.open', {url: String(url || ''), name: String(name || '')}); return wo.apply(this, arguments); };
+            const rec = {url: String(url || ''), name: String(name || ''), blocked: false};
+            note('window.open', rec);
+            const w = wo.apply(this, arguments);
+            rec.blocked = !w;          // null = 크롬 팝업 차단
+            return w; };
         const fs = HTMLFormElement.prototype.submit;
         HTMLFormElement.prototype.submit = function () {
             const f = {};
@@ -2893,6 +2911,8 @@ class GyeongriWeb:
         except Exception as e:  # noqa: BLE001
             return {"url": getattr(fr, "url", ""), "error": f"{type(e).__name__}: {str(e)[:200]}"}
 
+    _JS_HAS_FN = r"""fn => typeof fn.split('.').reduce((o, k) => (o == null ? o : o[k]), window) === 'function'"""
+
     _JS_CALL_FN = r"""([fn, args]) => {
         const f = fn.split('.').reduce((o, k) => (o == null ? o : o[k]), window);
         if (typeof f !== 'function') return 'nofn';
@@ -2948,50 +2968,124 @@ class GyeongriWeb:
                 continue
         return "레이어 닫기 단추 못 찾음"
 
+    def _close_stale_detail(self, marker: str) -> int:
+        """전에 남은 보기 팝업(주소에 marker) 창 닫기 — 같은 이름(trgm_srch_etc)으로 열리므로 남아 있으면 window.open 이
+        그 창을 재사용해 새 창 이벤트가 안 온다. 작업 창은 안 닫음."""
+        n = 0
+        for p in list(self.context.pages):
+            if p is self.page:
+                continue
+            try:
+                if any(marker in (f.url or "") for f in p.frames):
+                    p.close()
+                    n += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return n
+
+    @staticmethod
+    def _why_no_popup(calls: list[dict], how: str) -> str:
+        """새 창이 안 왔을 때 원인 (그 시도 동안 window.open 기록으로)."""
+        opens = [c for c in calls if c.get("kind") == "window.open"]
+        if not opens:
+            return ("window.open 호출 없음 — " + ("함수가 설정 조회(getSetUp) 응답을 못 받았거나 화면이 바뀜"
+                                                 if how == "fn" else "누른 요소가 보기 처리기(fn_PopupCall)에 안 닿음"))
+        if any(c.get("blocked") for c in opens):
+            return "팝업 차단(window.open 이 null) — 크롬을 --disable-popup-blocking 으로 띄웠는지·사이트 팝업 허용 확인"
+        return f"window.open('{opens[-1].get('name', '')}') 은 불렸는데 새 창 없음 — 같은 이름 창 재사용?"
+
     def read_quote_detail(self, fr, no: str, raw: dict, opt: dict | None = None, timeout_s: float = 15) -> dict:
         """견적서 한 건 보기 팝업 → 품목 표 HTML (읽기만). opt = sheets.yaml quote_list.detail_open:
-        fn 이 있으면 목록 화면 그 함수를 args({KEY}=목록 줄 값)로 부르고, 없거나 그 함수가 없으면 그 줄의 click 요소를 누름.
-        팝업(새 창·프레임 주소에 page) 글자에 견적번호가 있어야 성공. 읽은 뒤 팝업을 닫음.
-        → {'ok', 'how': fn|click, 'html', 'text', 'note', 'closed', 'calls'(줄 클릭 때 window.open 스택)}"""
+        fn 이 있으면 목록 화면 그 함수를 args({KEY}=목록 줄 값)로 부르고(fn_PopupCall(TRANS_STAT_SEQ)), 없거나 화면에 그
+        함수가 없거나 팝업이 차단되면 그 줄의 click 요소(.popupcall)를 누름. 새 창은 context.expect_page 로 잡는다 —
+        fn_PopupCall → setFormToTaxbill → getSetUp(AJAX) 응답 뒤에야 open_popup1 이 window.open('', 'trgm_srch_etc') 후
+        폼 POST 하므로 창은 빈 주소로 먼저 뜨고 나중에 trgm_srch_etc.jsp 로 바뀐다. 팝업 글자에 견적번호가 있어야 성공.
+        읽은 뒤 팝업을 닫음. → {'ok', 'how': fn|click, 'html', 'text', 'note', 'closed', 'calls'(window.open 스택)}"""
         opt = opt or {}
         qc = self.cfg.get("quote_list") or {}
         row_sel = qc.get("row") or self.cfg["list"]["row"]
         data_sel = qc.get("row_data") or self.cfg["list"]["row_data"]
+        click_sel = str(opt.get("click") or ".popupcall")
         marker = str(opt.get("page") or "trgm_srch_etc")
-        before_urls = {f.url for p in self.context.pages for f in p.frames}
         out = {"ok": False, "how": "", "html": "", "text": "", "note": "", "closed": "", "calls": []}
-        fn = str(opt.get("fn") or "").strip()
-        if fn:
-            args = [_fill_tmpl(a, raw) for a in (opt.get("args") or ["{TRANS_STAT_SEQ}"])]
-            if fr.evaluate(self._JS_CALL_FN, [fn, args]) == "ok":
-                out["how"] = "fn"
-            else:
-                out["note"] = f"목록 화면에 함수 {fn} 없음 — 줄 클릭으로. "
-        if not out["how"]:
+        stale = self._close_stale_detail(marker)
+        if stale:
+            out["note"] += f"남은 보기 팝업 {stale}개 닫음. "
+        before_urls = {f.url for p in self.context.pages for f in p.frames}
+
+        def click_target():
             seq = str(raw.get("TRANS_STAT_SEQ") or "").strip()
             idx = fr.evaluate(self._JS_ROW_INDEX, [row_sel, data_sel, "TRANS_STAT_SEQ", seq]) if seq else -1
             if idx is None or idx < 0:
-                out["note"] += f"목록에서 TRANS_STAT_SEQ {seq or '(없음)'} 줄 못 찾음"
-                return out
-            target = fr.locator(row_sel).nth(idx).locator(str(opt.get("click") or ".popupcall")).first
-            if not target.count():
-                out["note"] += f"줄 안에 누를 요소({opt.get('click') or '.popupcall'}) 없음"
-                return out
-            bad = self.unsafe_click(target.evaluate(self._JS_EL_INFO))
+                return None, f"목록에서 TRANS_STAT_SEQ {seq or '(없음)'} 줄 못 찾음"
+            t = fr.locator(row_sel).nth(idx).locator(click_sel).first
+            if not t.count():
+                return None, f"줄 안에 누를 요소({click_sel}) 없음"
+            bad = self.unsafe_click(t.evaluate(self._JS_EL_INFO))
             if bad:
-                out["note"] += f"누를 요소가 보기 말고 다른 단추({bad}) — 안 누름"
-                return out
+                return None, f"누를 요소가 보기 말고 다른 단추({bad}) — 안 누름"
+            return t, ""
+
+        fn = str(opt.get("fn") or "").strip()
+        tries = []
+        if fn:
+            if fr.evaluate(self._JS_HAS_FN, fn):
+                tries.append("fn")
+            else:
+                out["note"] += f"목록 화면에 함수 {fn} 없음 — 줄 클릭으로. "
+        tries.append("click")
+        popup = None
+        for how in tries:
+            target = None
+            if how == "click":
+                target, why = click_target()
+                if target is None:
+                    out["note"] += why
+                    return out
             self.hook_open_calls()
-            target.scroll_into_view_if_needed(timeout=3000)
-            target.click(timeout=5000)
-            out["how"] = "click"
-        found = self.wait_for(lambda: self._detail_frame(marker, before_urls), timeout=timeout_s)
-        if out["how"] == "click":
-            out["calls"] = self.open_calls()
-        if found is None:
+            n_calls = len(self.open_calls())
+            out["how"] = how
+            try:
+                with self.context.expect_page(timeout=timeout_s * 1000) as pinfo:
+                    if how == "fn":
+                        args = [_fill_tmpl(a, raw) for a in (opt.get("args") or ["{TRANS_STAT_SEQ}"])]
+                        fr.evaluate(self._JS_CALL_FN, [fn, args])
+                    else:
+                        target.scroll_into_view_if_needed(timeout=3000)
+                        target.click(timeout=5000)
+                popup = pinfo.value
+            except Exception:  # noqa: BLE001  (시간 초과 — 아래에서 원인)
+                popup = None
+            calls = self.open_calls()[n_calls:]
+            out["calls"] = calls
+            if popup is not None:
+                break
+            why = self._why_no_popup(calls, how)
+            if how == "fn" and "차단" in why:          # 함수 호출엔 사용자 동작이 없어 막힌 것 → 줄을 직접 눌러 봄
+                out["note"] += "함수 호출 팝업 차단 — 줄 클릭으로. "
+                continue
+            found = self._detail_frame(marker, before_urls)  # 새 창 말고 작업 창 안 레이어·프레임으로 뜬 경우
+            if found is None:
+                out["note"] += f"{timeout_s:g}초 안에 상세 팝업({marker}) 안 열림: {why}"
+                return out
+            popup, frame = found
+            break
+        else:
             out["note"] += f"{timeout_s:g}초 안에 상세 팝업({marker}) 안 열림"
             return out
-        page, frame = found
+        if popup is not self.page and getattr(popup, "main_frame", None) is not None:
+            frame = popup.main_frame
+            try:   # 빈 창(about:blank)으로 먼저 뜨고 폼 POST 로 trgm_srch_etc.jsp 가 됨
+                popup.wait_for_url(lambda u: marker in u, timeout=10000)
+            except Exception:  # noqa: BLE001
+                pass
+            if marker not in (frame.url or ""):
+                sub = next((f for f in popup.frames if marker in (f.url or "")), None)
+                if sub is None:
+                    out["closed"] = self._close_detail(popup, frame, opt)
+                    out["note"] += f"새 창이 열렸는데 주소에 {marker} 없음 ({(frame.url or '')[:80]}) — 안 읽음"
+                    return out
+                frame = sub
         try:
             try:
                 frame.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -3002,7 +3096,7 @@ class GyeongriWeb:
             out["text"] = frame.evaluate(text_js)
             out["html"] = frame.content()
         finally:
-            out["closed"] = self._close_detail(page, frame, opt)
+            out["closed"] = self._close_detail(popup, frame, opt)
         if no not in out["text"]:
             out["note"] += f"팝업에 견적번호 {no} 없음 — 다른 견적서가 열림, 안 읽음"
             out["html"] = ""

@@ -116,7 +116,7 @@ def test_sheets_yaml_quote_fields_fixed():
     # 폼 POST 직접 만들기(500)는 버림 → 보기 팝업을 열어 읽음. 함수 이름은 capture 로 확인 전이라 비움(줄 클릭)
     assert not any(k in qc for k in ("detail_api", "detail_post", "detail_query"))
     do = qc["detail_open"]
-    assert do["enabled"] is True and do["fn"] == "" and do["args"] == ["{TRANS_STAT_SEQ}"]
+    assert do["enabled"] is True and do["fn"] == "fn_PopupCall" and do["args"] == ["{TRANS_STAT_SEQ}"]
     assert do["click"] == ".popupcall" and do["page"] == "trgm_srch_etc" and do["max"] == 100
     assert qc.get("auto") is False       # 여전히 읽기 전용·자동 꺼짐
 
@@ -712,10 +712,42 @@ class FakePopupFrame:
 class FakePage:
     def __init__(self, app, frames):
         self.app, self.frames = app, frames
+        self.main_frame = frames[0]
 
     def close(self):
         self.app.closed.append(self.frames[0].url)
         self.app.context.pages.remove(self)
+
+    def wait_for_url(self, pred, timeout=0):
+        self.app.waited_url.append(self.main_frame.url)
+        if self.main_frame.url == "about:blank":      # 빈 창 → 폼 POST 로 trgm_srch_etc.jsp
+            self.main_frame.url = self.app.later_url
+        if not pred(self.main_frame.url):
+            raise TimeoutError("url")
+
+
+class FakeContext:
+    """playwright context 흉내: pages + expect_page (안에서 새 창이 생기면 그 창, 아니면 시간 초과)."""
+
+    def __init__(self, pages):
+        self.pages = pages
+
+    def expect_page(self, timeout=0):
+        ctx = self
+
+        class _CM:
+            def __enter__(self):
+                self.n = len(ctx.pages)
+                return self
+
+            def __exit__(self, et, ev, tb):
+                if et is not None:
+                    return False
+                if len(ctx.pages) <= self.n:
+                    raise TimeoutError("expect_page")
+                self.value = ctx.pages[-1]
+                return False
+        return _CM()
 
 
 class FakeListFrame:
@@ -733,12 +765,14 @@ class FakeListFrame:
         if js == W._JS_ROW_INDEX:
             _, _, key, val = arg
             return next((i for i, r in enumerate(self.app.rows) if str(r[key]).strip() == val), -1)
+        if js == W._JS_HAS_FN:
+            return arg in self.app.funcs
         if js == W._JS_CALL_FN:
             fn, args = arg
             if fn not in self.app.funcs:
                 return "nofn"
             self.app.fn_calls.append((fn, args))
-            self.app.open_popup(next(r for r in self.app.rows if r["TRANS_STAT_SEQ"].strip() == args[0]))
+            self.app.open_popup(next(r for r in self.app.rows if r["TRANS_STAT_SEQ"].strip() == args[0]), via="fn")
             return "ok"
         if js == W._JS_OPEN_HOOK:
             return True
@@ -750,30 +784,38 @@ class FakeListFrame:
 class FakeApp:
     """경리나라 견적서 목록 + 보기 팝업(새 창) 흉내 — 누른 것·부른 함수·닫은 창 기록."""
 
-    def __init__(self, rows, funcs=(), popup_no=None, html=None, opens=True):
+    def __init__(self, rows, funcs=(), popup_no=None, html=None, opens=True, blank_first=False, block_fn=False):
         self.rows, self.funcs, self.popup_no, self.opens = rows, set(funcs), popup_no, opens
+        self.blank_first, self.block_fn = blank_first, block_fn
         self.html = html or SRCH_ETC_HTML
-        self.clicks, self.fn_calls, self.closed, self.calls = [], [], [], []
+        self.clicks, self.fn_calls, self.closed, self.calls, self.waited_url = [], [], [], [], []
         self.n = 0
+        self.later_url = ""
+        self.via = "click"
         self.fr = FakeListFrame(self)
         self.main = FakePage(self, [SimpleNamespace(url="https://ai.serp.co.kr/wserp_0001_01.act"), self.fr])
-        self.context = SimpleNamespace(pages=[self.main])
+        self.context = FakeContext([self.main])
         self.cells = {"text": "태영크랑크", "cls": "ellipsis popupcall link", "id": "", "tag": "SPAN", "type": ""}
 
     def click_info(self, row, sel):
         assert sel == ".popupcall", sel
         return self.cells
 
-    def open_popup(self, row):
+    def open_popup(self, row, via="click"):
         if not self.opens:
+            return
+        blocked = self.block_fn and via == "fn"
+        self.calls = self.calls + [{"kind": "window.open", "url": "", "name": "trgm_srch_etc", "blocked": blocked,
+                       "stack": "Error\n    at window.open (<anonymous>:9:13)\n    at fnTrgmView (trgm_m004_01.js:120:5)\n"
+                                "    at HTMLSpanElement.<anonymous> (trgm_m004_01.js:88:9)\n    at HTMLSpanElement.dispatch (jquery.js:5:1)"}]
+        if blocked:
             return
         self.n += 1
         no = self.popup_no or row["INVOICE_NO"].strip()
-        self.calls = [{"kind": "window.open", "url": "", "name": "trgm_srch_etc",
-                       "stack": "Error\n    at window.open (<anonymous>:9:13)\n    at fnTrgmView (trgm_m004_01.js:120:5)\n"
-                                "    at HTMLSpanElement.<anonymous> (trgm_m004_01.js:88:9)\n    at HTMLSpanElement.dispatch (jquery.js:5:1)"}]
-        self.context.pages.append(FakePage(self, [FakePopupFrame(POPUP_URL + str(self.n), f"견적서 수정 삭제 NO.{no} 견 적 서",
-                                                                 self.html)]))
+        url = POPUP_URL + str(self.n)
+        if self.blank_first:
+            self.later_url, url = url, "about:blank"
+        self.context.pages.append(FakePage(self, [FakePopupFrame(url, f"견적서 수정 삭제 NO.{no} 견 적 서", self.html)]))
 
     def web(self):
         W = _web_cls()
@@ -838,6 +880,56 @@ def test_detail_row_not_found_or_popup_not_opened():
     app = FakeApp(DROWS, opens=False)
     r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {}, timeout_s=0.3)
     assert not r["ok"] and "안 열림" in r["note"]
+
+
+def test_detail_fn_popupcall_blank_window_then_post():
+    """fn_PopupCall: window.open('') 빈 창이 먼저 뜨고 폼 POST 로 trgm_srch_etc.jsp — expect_page 로 잡고 주소 바뀔 때까지 기다림."""
+    app = FakeApp(DROWS, funcs={"fn_PopupCall"}, blank_first=True)
+    r = app.web().read_quote_detail(app.fr, "20261214-D002", DROWS[1],
+                                    {"fn": "fn_PopupCall", "args": ["{TRANS_STAT_SEQ}"]}, timeout_s=1)
+    assert r["ok"] and r["how"] == "fn" and app.fn_calls == [("fn_PopupCall", ["222"])] and app.clicks == []
+    assert app.waited_url == ["about:blank"] and app.closed == [POPUP_URL + "1"] and app.context.pages == [app.main]
+
+
+def test_detail_stale_popup_closed_first():
+    """전에 남은 같은 이름(trgm_srch_etc) 창이 있으면 window.open 이 재사용해 새 창 이벤트가 안 옴 → 먼저 닫음."""
+    app = FakeApp(DROWS, funcs={"fn_PopupCall"})
+    old = FakePage(app, [FakePopupFrame(POPUP_URL + "old", "NO.20261214-D009", "")])
+    app.context.pages.append(old)
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {"fn": "fn_PopupCall"}, timeout_s=1)
+    assert r["ok"] and "남은 보기 팝업 1개 닫음" in r["note"]
+    assert app.closed == [POPUP_URL + "old", POPUP_URL + "1"] and app.context.pages == [app.main]
+
+
+def test_detail_fn_blocked_falls_back_to_click():
+    app = FakeApp(DROWS, funcs={"fn_PopupCall"}, block_fn=True)
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {"fn": "fn_PopupCall"}, timeout_s=0.3)
+    assert r["ok"] and r["how"] == "click" and "팝업 차단" in r["note"]
+    assert app.fn_calls == [("fn_PopupCall", ["111"])] and app.clicks == [("111", "태영크랑크")]
+
+
+def test_detail_no_popup_reason():
+    app = FakeApp(DROWS, funcs={"fn_PopupCall"}, opens=False)
+    r = app.web().read_quote_detail(app.fr, "20261214-D001", DROWS[0], {"fn": "fn_PopupCall"}, timeout_s=0.2)
+    assert not r["ok"] and r["how"] == "fn" and "window.open 호출 없음" in r["note"] and app.clicks == []
+    W = _web_cls()
+    assert "팝업 차단" in W._why_no_popup([{"kind": "window.open", "blocked": True}], "click")
+    assert "재사용" in W._why_no_popup([{"kind": "window.open", "name": "trgm_srch_etc", "blocked": False}], "click")
+
+
+def test_wait_for_pumps_playwright_events():
+    """wait_for 는 time.sleep 대신 page.wait_for_timeout 으로 쉼 — sync playwright 가 그 사이 새 창 이벤트를 받음."""
+    W = _web_cls()
+    w = W(cfg={"main_url": "x", "login_url": "x", "menu": {}, "pace": [0, 0], "list": {}})
+    pumped = []
+    pages = []
+
+    class Pg:
+        def wait_for_timeout(self, ms):
+            pumped.append(ms)
+            pages.append("popup")              # 이벤트 처리 중에만 새 창이 생김
+    w.page = Pg()
+    assert w.wait_for(lambda: pages, timeout=2, step=0.01) == ["popup"] and pumped == [10.0]
 
 
 def test_opener_candidates_from_stack_and_handlers():
