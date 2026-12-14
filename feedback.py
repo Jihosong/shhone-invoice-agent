@@ -259,6 +259,9 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients(
   name TEXT, reg_no TEXT, n_statements INTEGER, first_date TEXT, last_date TEXT,
   PRIMARY KEY(name, reg_no));
+-- 경리나라 거래처조회에서 이름이 바뀐 거래처의 옛 이름 (gyeongri/clients_sync) — 마스터가 별칭으로 씀
+CREATE TABLE IF NOT EXISTS client_name_aliases(
+  alias TEXT, reg_no TEXT, new_name TEXT, created_at TEXT, PRIMARY KEY(alias, reg_no));
 CREATE TABLE IF NOT EXISTS statements(
   id INTEGER PRIMARY KEY, date TEXT, client TEXT, reg_no TEXT,
   item TEXT, spec TEXT, extra_lines INTEGER, supply INTEGER, tax INTEGER, total INTEGER,
@@ -322,6 +325,7 @@ def require_columns(con):
 def replace_clients(con, imported):
     """import 거래처로 clients 교체. 수동 등록(source='manual')·거래처 목록 전용(source='list')은 남기되,
     같은 사업자번호가 import에 들어오면 import 정보로 덮어씀. 대표자명(ceo_name)·주소·전화는 사업자번호 기준으로 유지.
+    경리나라에서 이름이 바뀐 거래처(client_name_aliases 옛 이름)는 지금 이름으로 넣음 (sync가 바꾼 이름이 되돌아가지 않게).
     imported = [(이름, 번호, 명세표수, 첫거래, 최근거래)] → (덮어쓴 수동 수, 남은 수동 수)"""
     require_columns(con)
     ceo = {reg: c for reg, c in con.execute("SELECT reg_no, ceo_name FROM clients WHERE ceo_name IS NOT NULL")}
@@ -336,9 +340,21 @@ def replace_clients(con, imported):
     replaced = [reg for (reg,) in con.execute("SELECT reg_no FROM clients WHERE source='manual'") if reg in regs]
     con.executemany(f"DELETE FROM clients WHERE source IN ({keep}) AND reg_no=?",
                     [(*KEEP_SOURCES, r) for r in regs])
+    # 경리나라에서 이름이 바뀐 거래처(client_name_aliases): 명세표의 옛 이름 대신 지금 이름으로
+    renamed = {(norm_text(a), reg): n for a, reg, n in con.execute("SELECT alias, reg_no, new_name FROM client_name_aliases")}
+    rows: dict[tuple, list] = {}
+    for r in imported:
+        name = renamed.get((norm_text(r[0]), r[1]), r[0])
+        cur = rows.get((name, r[1]))
+        if cur is None:
+            rows[(name, r[1])] = [name, *r[1:5]]
+        else:  # 옛 이름·새 이름 명세표가 둘 다 있으면 한 행으로 (명세표 수 합, 첫/최근 거래 넓게)
+            cur[2] = (cur[2] or 0) + (r[2] or 0)
+            cur[3] = min(d for d in (cur[3], r[3]) if d) if cur[3] or r[3] else None
+            cur[4] = max(d for d in (cur[4], r[4]) if d) if cur[4] or r[4] else None
     con.executemany("INSERT INTO clients(name, reg_no, n_statements, first_date, last_date, source, ceo_name,"
                     " address, phone) VALUES(?,?,?,?,?,'import',?,?,?)",
-                    [(*r[:5], ceo.get(r[1]), *contact.get(r[1], (None, None))) for r in imported])
+                    [(*r[:5], ceo.get(r[1]), *contact.get(r[1], (None, None))) for r in rows.values()])
     kept = con.execute("SELECT COUNT(*) FROM clients WHERE source='manual'").fetchone()[0]
     return len(replaced), kept
 

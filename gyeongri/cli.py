@@ -419,6 +419,8 @@ def _apply_client_list(con: sqlite3.Connection, listed: dict, dry_run: bool = Fa
         print(f"거래처 목록 보강 실패: {type(e).__name__}: {e}")
         return 1
     print(("(dry-run, DB 안 바꿈) " if dry_run else "") + clients_sync.summary_line(st, clients_sync.coverage(target)))
+    for line in clients_sync.rename_lines(st):
+        print("  " + line)
     return 0
 
 

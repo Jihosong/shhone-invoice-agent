@@ -1308,8 +1308,23 @@ def load_client_master(con: sqlite3.Connection, extra_names=(), aliases: dict[st
     except sqlite3.OperationalError:  # import 전이라 테이블 없음
         rows = []
     rules = rules or {}
-    return ClientMaster(list(rows) + [(n, "", -1, None, None) for n in extra_names], aliases or rules.get("aliases"),
+    yaml_aliases = aliases or rules.get("aliases") or {}
+    return ClientMaster(list(rows) + [(n, "", -1, None, None) for n in extra_names],
+                        {**auto_aliases(con, rows), **yaml_aliases},
                         today, rules.get("homonyms"), rules.get("manual"), rules.get("normalize"))
+
+
+def auto_aliases(con: sqlite3.Connection, rows) -> dict[str, str]:
+    """경리나라에서 이름이 바뀐 거래처의 옛 이름 → 사업자번호 (client_name_aliases, gyeongri sync가 씀).
+    yaml 별칭이 우선. 옛 이름이 지금 clients 의 어떤 이름과 같은 키면(다른 곳이 그 이름을 씀) 넣지 않음.
+    사업자번호가 clients 에 없으면 넣지 않음 (yaml 별칭 경고 대상 아님)."""
+    try:
+        found = con.execute("SELECT alias, reg_no FROM client_name_aliases").fetchall()
+    except sqlite3.OperationalError:  # 마이그레이션 전 DB
+        return {}
+    names = {compact_name(r[0] or "")[0] for r in rows}
+    regs = {r[1] for r in rows if r[1]}
+    return {a: reg for a, reg in found if reg in regs and compact_name(a)[0] not in names}
 
 
 # Google Sheets API 할당량: 읽기·쓰기 각각 프로젝트당 300회/분, 사용자당 60회/분.
