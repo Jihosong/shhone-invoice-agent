@@ -704,20 +704,44 @@ def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = 
               + ", ".join(f"{k}={v or '-'}" for k, v in parsed["keys"].items()))
         detail_api = qcfg.get("detail_api") or ""
         if detail_api and got["frame"] is not None:   # 사람이 덤프를 보고 적어 둔 읽기 API 만
+            con0 = _db()
+            have = qs.quotes_with_items(con0)          # 품목 이미 있는 견적번호는 다시 안 읽음 (새 번호만)
             if client:
-                con0 = _db()
                 reg0 = qs.resolve_reg(con0, client)
                 keys0 = qs.client_names(con0, client, reg0)
+            form = str(qcfg.get("detail_post") or "json").lower() == "form"
+            st_d = {"read": 0, "skip": 0, "empty": 0}
             for no, raw in parsed["raw"].items():
                 q = parsed["quotes"][no]
                 if q["quote_date"] < start or (client and not qs.same_client(q, reg0, keys0)):
                     continue
+                if no in have:
+                    st_d["skip"] += 1
+                    continue
                 _progress_safe("견적서 상세")
-                query = {k: (str(v).format(**raw) if isinstance(v, str) else v)
-                         for k, v in (qcfg.get("detail_query") or {}).items()}
-                status, text = web.post_json(got["frame"], detail_api, query)
-                details[no] = qs.items_from_text(text, qcfg.get("item_fields"))   # JSON 이든 HTML 표든
+                try:
+                    query, page_keys = qs.fill_query(qcfg.get("detail_query") or {}, raw)
+                except KeyError as e:
+                    print(f"상세 요청 값 {e} 가 목록 줄에 없음 — sheets.yaml gyeongri.quote_list.detail_query 확인. 상세 중단")
+                    break
+                if form:
+                    status, text, missing = web.post_form(got["frame"], detail_api, query, page_keys)
+                else:
+                    status, text = web.post_json(got["frame"], detail_api, query)
+                    missing = []
+                its = qs.items_from_text(text, qcfg.get("item_fields"))   # JSON 이든 HTML 표든
                 web.pause()
+                if not its:
+                    st_d["empty"] += 1
+                    if st_d["read"] == 0:              # 첫 상세부터 품목 없음 → 요청 꼴이 틀림. 더 보내지 않음
+                        print(f"상세 {no} 응답 {status}에 품목 표 없음"
+                              + (f" (화면에서 못 찾은 값: {', '.join(missing)})" if missing else "")
+                              + " — 상세 중단, 견적 줄만 저장")
+                        break
+                    continue
+                st_d["read"] += 1
+                details[no] = its
+            print(f"상세 읽음 {st_d['read']}건 · 품목 이미 있어 건너뜀 {st_d['skip']}건 · 품목 없음 {st_d['empty']}건")
         elif not parsed["items"]:
             print("품목(품목·규격·수량·단가·비고)은 목록 응답에 없음 — 상세는 열지 않음(추측 클릭 안 함). "
                   "응답 파일에서 상세 읽기 API 를 찾아 sheets.yaml gyeongri.quote_list.detail_api 에 적어야 품목이 들어옴")

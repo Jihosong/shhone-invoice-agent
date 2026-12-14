@@ -76,6 +76,14 @@ def _num(v) -> float | None:
         return None
 
 
+def _cell_num(v) -> str:
+    """숫자 칸 글자 → 첫 숫자 토큰만 ('1 1' → '1', '130,000 원' → '130,000'). 칸 안 여러 값을 이어 붙이지 않음."""
+    for tok in _s(v).split(" "):
+        if re.search(r"\d", tok):
+            return tok
+    return ""
+
+
 def norm_date(v) -> str:
     m = DATE_RE.match(_s(v))
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
@@ -268,15 +276,17 @@ def items_from_table(rows: list[list[str]]) -> list[dict]:
                 continue
             if _head_map(r).keys() >= {"item", "unit_price"}:
                 break                                  # 다음 표 머리
-            out.append({"item": item, "spec": get("spec"), "qty": _num(get("qty")),
-                        "unit_price": _int(get("unit_price")), "remark": get("remark")})
+            out.append({"item": item, "spec": get("spec"), "qty": _num(_cell_num(get("qty"))),
+                        "unit_price": _int(_cell_num(get("unit_price"))), "remark": get("remark")})
         if out:
             return out
     return []
 
 
 def html_tables(html: str) -> list[list[list[str]]]:
-    """HTML → 표들 (칸 글자; 입력 칸이면 value · textarea 글자 · 선택된 option). 표 안 표는 따로."""
+    """HTML → 표들 (칸 글자; 입력 칸이면 value · textarea 글자 · 선택된 option). 표 안 표는 따로.
+    칸 안의 숨은 요소(style display:none)는 읽지 않음 — 수량 칸 '1<div class=item_qunt style=display:none>1</div>'
+    를 '11' 로 붙여 읽던 문제. 칸(td) 자체가 숨어 있으면 빈 칸으로 둠(칸 위치는 유지)."""
     from html.parser import HTMLParser
 
     class P(HTMLParser):
@@ -287,9 +297,17 @@ def html_tables(html: str) -> list[list[list[str]]]:
             self.cell: list[str] | None = None
             self.cells_stack: list[list[str] | None] = []
             self.in_ta = self.in_opt_sel = False
+            self.hide: list[str] = []          # 칸 안 숨은 요소 태그 쌓기 (비면 보임)
 
         def handle_starttag(self, tag, attrs):
             a = dict(attrs)
+            hidden = bool(HIDDEN_STYLE.search(a.get("style") or ""))
+            if self.cell is not None and tag not in VOID_TAGS and tag not in ("table", "tr", "td", "th"):
+                if self.hide or hidden:
+                    self.hide.append(tag)
+                    return
+            elif self.cell is not None and self.hide and tag in VOID_TAGS:
+                return
             if tag == "table":
                 self.cells_stack.append(self.cell)
                 self.cell = None
@@ -300,6 +318,7 @@ def html_tables(html: str) -> list[list[list[str]]]:
                 if not self.stack[-1]:
                     self.stack[-1].append([])
                 self.cell = []
+                self.hide = [tag] if hidden else []
             elif tag == "input" and self.cell is not None and (a.get("type") or "text").lower() not in (
                     "hidden", "checkbox", "radio", "button", "submit", "image"):
                 self.cell.append(a.get("value") or "")
@@ -311,9 +330,14 @@ def html_tables(html: str) -> list[list[list[str]]]:
                 self.cell.append(" ")
 
         def handle_endtag(self, tag):
+            if self.hide and tag not in ("td", "th", "tr", "table"):
+                if self.hide[-1] == tag:
+                    self.hide.pop()
+                return
             if tag in ("td", "th") and self.cell is not None and self.stack and self.stack[-1]:
                 self.stack[-1][-1].append(" ".join("".join(self.cell).split()))
                 self.cell = None
+                self.hide = []
             elif tag == "textarea":
                 self.in_ta = False
             elif tag == "option":
@@ -325,7 +349,7 @@ def html_tables(html: str) -> list[list[list[str]]]:
                 self.cell = self.cells_stack.pop() if self.cells_stack else None
 
         def handle_data(self, data):
-            if self.cell is not None:
+            if self.cell is not None and not self.hide:
                 self.cell.append(data)
 
     p = P()
@@ -335,6 +359,10 @@ def html_tables(html: str) -> list[list[list[str]]]:
     except Exception:  # noqa: BLE001
         pass
     return p.tables
+
+
+HIDDEN_STYLE = re.compile(r"display\s*:\s*none", re.I)
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 
 
 def items_from_html(html: str) -> list[dict]:
@@ -354,16 +382,26 @@ def items_from_text(text: str, item_fields: dict | None = None) -> list[dict]:
 
 
 def api_name(url: str) -> str:
-    """'https://ai.serp.co.kr/xxxx_r001.jct?a=1' → 'xxxx_r001.jct'."""
-    return (url or "").split("?", 1)[0].rsplit("/", 1)[-1]
+    """'https://ai.serp.co.kr/xxxx_r001.jct?a=1' → 'xxxx_r001.jct' · '…/tcmc/jsp/trgm_srch_etc.jsp?t=1' →
+    'tcmc/jsp/trgm_srch_etc.jsp' (호스트 뒤 경로 — 요청은 '/'+이 값으로 보냄)."""
+    from urllib.parse import urlsplit
+    u = (url or "").split("?", 1)[0]
+    return (urlsplit(u).path if "://" in u else u).lstrip("/")
+
+
+PAGE_VALUE = "@page"        # detail_query 값: 이 이름의 값을 목록 화면(입력 칸·전역 변수)에서 가져옴
+LONG_FORM_VALUE = 200       # 폼 값이 이보다 길면(세션·설정 덩어리) 적지 않고 PAGE_VALUE 로
 
 
 def post_query(post: str | None) -> dict:
-    """'_JSON_=%257B…' (두 번 인코딩) → dict. 아니면 {}."""
-    from urllib.parse import unquote
+    """'_JSON_=%257B…' (두 번 인코딩) → dict. 일반 폼(a=1&b=2)이면 이름 → 값 (긴 값은 PAGE_VALUE — 세션 덩어리를
+    설정·화면에 옮겨 적지 않음). 둘 다 아니면 {}."""
+    from urllib.parse import parse_qsl, unquote
     s = post or ""
     if not s.startswith("_JSON_="):
-        return {}
+        if "=" not in s:
+            return {}
+        return {k: (PAGE_VALUE if len(v) > LONG_FORM_VALUE else v) for k, v in parse_qsl(s, keep_blank_values=True)}
     v = s[len("_JSON_="):]
     for _ in range(3):
         try:
@@ -387,7 +425,7 @@ def query_template(query: dict, list_rows: list[dict]) -> tuple[dict, dict | Non
         tmpl, n = {}, 0
         for k, v in query.items():
             sv = _s(v)
-            if isinstance(v, str) and len(sv) >= 3 and sv in vals:
+            if isinstance(v, str) and len(sv) >= 3 and sv != PAGE_VALUE and sv in vals:
                 key = k if _s(row.get(k)) == sv else vals[sv]
                 tmpl[k], n = "{" + key + "}", n + 1
             else:
@@ -395,6 +433,26 @@ def query_template(query: dict, list_rows: list[dict]) -> tuple[dict, dict | Non
         if n > best_n:
             best, best_row, best_n = tmpl, row, n
     return best, best_row
+
+
+def fill_query(tmpl: dict, raw: dict) -> tuple[dict, list[str]]:
+    """detail_query → (보낼 값, 화면에서 가져올 이름). '{KEY}' 는 목록 줄 숨은 값(앞뒤 공백 정리), PAGE_VALUE 는 화면에서.
+    목록 줄에 없는 KEY 면 KeyError (조용히 빈 값으로 보내지 않음)."""
+    out, page = {}, []
+    for k, v in (tmpl or {}).items():
+        if v == PAGE_VALUE:
+            page.append(k)
+        elif isinstance(v, str):
+            out[k] = re.sub(r"\{(\w+)\}", lambda m: _s(raw[m.group(1)]), v)
+        else:
+            out[k] = v
+    return out, page
+
+
+def quotes_with_items(con: sqlite3.Connection) -> set[str]:
+    """품목이 이미 있는 견적번호 (quotes sync 가 상세를 다시 읽지 않음)."""
+    ensure_tables(con)
+    return {r[0] for r in con.execute("SELECT DISTINCT quote_no FROM quote_items")}
 
 
 STATIC_EXT = re.compile(r"\.(js|css|png|jpe?g|gif|svg|ico|woff2?|ttf|eot|map)(\?|$)", re.I)

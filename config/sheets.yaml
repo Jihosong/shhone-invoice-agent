@@ -328,10 +328,16 @@ gyeongri:
       reg_no: BUYR_CORP_NO           #   공급받는자 사업자번호 (하이픈 없이 옴)
       total: TOTL_AMT                #   합계(부가세 포함). 공급가액은 CHRG_AMT, 세액 TAX_AMT. SUM_AMT 는 비어 있음
     item_fields: {}                  # 품목 칸 키 고정 {item, spec, qty, unit_price, remark} — 비우면 추정
-    detail_api: ""                   # 품목 읽기 API — 2026-12-14 응답 파일(quote_list_api_20261214_183600)엔 없음: 목록 줄엔
-                                     #   첫 품목 요약(ITEM_NM_INFM·ITEM_INFM)과 품목 줄 수(DTL_CNT)뿐, 수량·단가·비고 없음.
-                                     #   견적서 줄(popupcall)을 눌러 상세 팝업을 연 때의 응답을 잡은 뒤 적는다. 비우면 상세 안 읽음
-    detail_query: {}                 # 그 API 요청 값 — 문자열의 {KEY} 는 목록 줄 숨은 JSON 값으로 채움
+    detail_api: tcmc/jsp/trgm_srch_etc.jsp   # 품목 읽기 = 견적서 조회 팝업 화면 (2026-12-14 quotes capture
+                                     #   quote_detail_api_20261214_185436 확인). HTML 표 'tr[name=itemTr]' — 품목·규격·수량·단가·비고.
+                                     #   목록 줄엔 첫 품목 요약·DTL_CNT 뿐. 비우면 상세 안 읽음
+    detail_post: form                # form: 일반 폼 POST (이 화면) · json: '_JSON_=' POST (.jct API)
+    detail_query:                    # 요청 값 — {KEY} 는 목록 줄 숨은 JSON 값, "@page" 는 목록 화면의 같은 이름 입력 칸·전역 변수에서
+      tranSeq: "{TRANS_STAT_SEQ}"    #   견적서 지정 값 = 목록 줄 TRANS_STAT_SEQ (INVOICE_NO 는 요청에 없음)
+      bsnnNo: "{SELR_CORP_NO}"       #   우리 사업자번호 (목록 줄 SELR_CORP_NO)
+      taxgb: "17"                    #   견적서 (목록 BILL_SET=17)
+      sessionData: "@page"           #   로그인 세션 덩어리 — 설정에 적지 않고 화면에서
+      userOption: "@page"            #   거래명세 설정 덩어리 — 화면에서
   list:                              # 매출거래명세표 목록 (2026-11-29 탐색)
     row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON: TRANS_STAT_SEQ(=명세표번호) · REGS_DATE · BUYR_CORP_NO ·
                                            #   SUM_AMT · DTL_CNT(품목 줄 수) · COLOR_NM · SELR_CHRG_NM(공급자 담당자) …

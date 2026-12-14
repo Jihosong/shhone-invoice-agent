@@ -2775,6 +2775,35 @@ class GyeongriWeb:
         got = fr.evaluate(self._JS_TRCO_PAGE, ["/" + url.lstrip("/"), q])
         return int(got.get("status") or 0), got.get("text") or ""
 
+    _JS_FORM_POST = r"""async ([url, q, pageKeys]) => {
+        // 일반 폼 POST (견적서 조회 팝업 trgm_srch_etc.jsp 와 같은 꼴) — 읽기만. pageKeys 값은 이 화면의 같은 이름
+        // 입력 칸(이미 인코딩된 문자열 그대로) → 없으면 같은 이름 전역 변수(객체면 JSON 후 인코딩)에서.
+        const p = new URLSearchParams();
+        for (const [k, v] of Object.entries(q)) p.append(k, v);
+        const missing = [];
+        for (const k of pageKeys) {
+            let v = null;
+            const el = document.querySelector('input[name="' + k + '"]');
+            if (el && el.value) v = el.value;
+            else if (window[k] !== undefined && window[k] !== null) {
+                v = typeof window[k] === 'string' ? window[k] : encodeURIComponent(JSON.stringify(window[k]));
+            }
+            if (v === null) missing.push(k); else p.append(k, v);
+        }
+        const r = await fetch(url, {method: 'POST', credentials: 'same-origin', body: p.toString(),
+            headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'}});
+        const buf = await r.arrayBuffer();
+        let t;
+        try { t = new TextDecoder('utf-8', {fatal: true}).decode(buf); }
+        catch (e) { t = new TextDecoder('euc-kr').decode(buf); }
+        return {status: r.status, text: t, missing}; }"""
+
+    def post_form(self, fr, url: str, q: dict, page_keys: list[str] | None = None) -> tuple[int, str, list[str]]:
+        """경리나라 읽기 화면 한 번 (일반 폼 POST) → (상태, 본문, 화면에서 못 찾은 page_keys)."""
+        got = fr.evaluate(self._JS_FORM_POST, ["/" + url.lstrip("/"), {k: str(v) for k, v in q.items()},
+                                               list(page_keys or [])])
+        return int(got.get("status") or 0), got.get("text") or "", list(got.get("missing") or [])
+
     def read_quote_list(self, start: str, end: str, log_dir: Path) -> dict | StepResult:
         """거래처 → 견적서 목록 (읽기 전용) → {'rows': 숨은 줄 JSON, 'responses': 그동안 받은 XHR, 'dump': 화면 글자 파일,
         'api': 응답 파일, 'period': 기간 결과, 'period_ok', 'frame': 목록 프레임}. 메뉴를 못 찾으면 StepResult(실패)."""

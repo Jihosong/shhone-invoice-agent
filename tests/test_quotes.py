@@ -113,7 +113,10 @@ def test_sheets_yaml_quote_fields_fixed():
     qc = _yaml_quote_cfg()
     assert qc["fields"] == {"no": "INVOICE_NO", "date": "REGS_DATE", "client": "BUYR_CORP_NM",
                             "reg_no": "BUYR_CORP_NO", "total": "TOTL_AMT"}
-    assert not qc.get("detail_api")      # 응답 파일에 상세 API 없음 — 추측해서 적지 않음
+    # 2026-12-14 quotes capture: 상세 = 견적서 조회 팝업(폼 POST), 견적서 지정은 목록 줄 TRANS_STAT_SEQ
+    assert qc["detail_api"] == "tcmc/jsp/trgm_srch_etc.jsp" and qc["detail_post"] == "form"
+    assert qc["detail_query"] == {"tranSeq": "{TRANS_STAT_SEQ}", "bsnnNo": "{SELR_CORP_NO}", "taxgb": "17",
+                                  "sessionData": "@page", "userOption": "@page"}
     assert qc.get("auto") is False       # 여전히 읽기 전용·자동 꺼짐
 
 
@@ -578,3 +581,150 @@ def test_lock_owner_capture():
     import agent
     ns = argparse.Namespace(command="gyeongri", gyeongri_cmd="quotes", quotes_cmd="capture")
     assert agent.gyeongri_lock_owner(ns) == "cli gyeongri quotes capture"
+
+
+# ---------------------------------------------------------------- 상세: 견적서 조회 팝업 (trgm_srch_etc.jsp, 폼 POST)
+# 2026-12-14 캡처 화면 구조 그대로 (세션 값은 뺌): 수량 칸 안에 숨은 div(item_qunt·unit) 가 같은 숫자를 또 가짐
+SRCH_ETC_HTML = """<html><body><form name="form1" method="post">
+<input type="hidden" name="tranSeq" value="202612141254410310013069"/></form>
+<div class="tbl_trans2"><table class="t_center">
+<colgroup><col style="width:40px"><col><col style="width:9%;display:none;"></colgroup>
+<tr><td class="th">순번</td><td class="th">품목</td><td class="th">규격</td>
+<td class="th" style="display:none;"><div>창고</div></td><td class="th">수량</td><td class="th">단가</td>
+<td class="th">공급가액</td><td class="th">세액</td><td class="th">비고</td></tr>
+<tr name="itemTr" seqNo="0001"><td>1</td>
+<td class="t_left">주물 연마량 0.5 / 개당 키자리×2 (키 200파이 맞게 제작하여 막고 작업)</td>
+<td class="t_right">Ø200 +0.05~+0.15 / 385L</td>
+<td style="display:none;"><div class="t_right">창고A</div><input type="hidden" name="STRG_PLCE_CD" value=""></td>
+<td class="t_right">1
+  <div class="item_qunt" style="display:none;">1</div>
+  <div class="unit" style="display:none;">EA</div>
+</td>
+<td class="t_right"><div class="fontResize">130,000</div></td>
+<td class="t_right"><div class="fontResize">130,000</div></td>
+<td class="t_right"><div class="fontResize">13,000</div></td>
+<td class="t_left br">5개인 경우</td></tr>
+<tr name="itemTr" seqNo="0002"><td>2</td><td>슬리브 호닝</td><td>Ø80</td><td style="display:none;"></td>
+<td class="t_right">12<div class="item_qunt" style="display:none;">12</div><div class="unit" style="display:none;">개</div></td>
+<td><div>8,500</div></td><td><div>102,000</div></td><td><div>10,200</div></td><td></td></tr>
+<tr><td>합계</td><td></td><td>232,000</td><td>23,200</td><td></td></tr>
+</table></div></body></html>"""
+
+SRCH_ETC_POST = ("userOption=%257B%2522TRSC_SETUP_44%2522%253A%2522Y%2522" + "%2522" * 80 + "%257D"
+                 "&tranSeq=202612141254410310013069&bsnnNo=9999999999"
+                 "&sessionData=%257B%2522USER_DV%2522%253A%2522A%2522" + "%2522" * 80 + "%257D&taxgb=17")
+
+
+def test_html_qty_reads_visible_cell_only():
+    its = qs.items_from_html(SRCH_ETC_HTML)
+    assert [(i["item"][:6], i["spec"], i["qty"], i["unit_price"], i["remark"]) for i in its] == [
+        ("주물 연마량", "Ø200 +0.05~+0.15 / 385L", 1.0, 130000, "5개인 경우"),   # '1 1' → 11 이던 것
+        ("슬리브 호닝", "Ø80", 12.0, 8500, "")]
+
+
+def test_html_hidden_cell_keeps_column_position():
+    t = qs.html_tables(SRCH_ETC_HTML)[0]
+    assert t[0][3] == "" and t[0][4] == "수량"       # 숨은 '창고' 머리 칸도 자리는 유지
+    assert t[1][3] == "" and t[1][4] == "1"
+
+
+def test_cell_num_first_token_only():
+    assert qs._cell_num("1 1") == "1" and qs._cell_num("130,000 원") == "130,000" and qs._cell_num("") == ""
+    rows = [["품목", "수량", "단가"], ["a", "3 EA", "1,000 2,000"]]
+    assert qs.items_from_table(rows)[0]["qty"] == 3.0 and qs.items_from_table(rows)[0]["unit_price"] == 1000
+
+
+def test_post_query_form_hides_long_session_values():
+    q = qs.post_query(SRCH_ETC_POST)
+    assert q == {"userOption": "@page", "tranSeq": "202612141254410310013069", "bsnnNo": "9999999999",
+                 "sessionData": "@page", "taxgb": "17"}
+    tmpl, row = qs.query_template(q, [API_ROW])
+    assert tmpl == {"userOption": "@page", "tranSeq": "{TRANS_STAT_SEQ}", "bsnnNo": "{SELR_CORP_NO}",
+                    "sessionData": "@page", "taxgb": "17"}
+
+
+def test_analyze_capture_srch_etc_path_and_query():
+    det = {"url": "https://ai.serp.co.kr/tcmc/jsp/trgm_srch_etc.jsp?t=1797241810339", "type": "document",
+           "post": SRCH_ETC_POST, "body": SRCH_ETC_HTML}
+    an = qs.analyze_capture([_list_resp(), det])
+    assert an["kind"] == "html_api" and an["api"] == "tcmc/jsp/trgm_srch_etc.jsp" and an["has_marker"]
+    assert an["detail_query"]["tranSeq"] == "{TRANS_STAT_SEQ}" and an["detail_query"]["sessionData"] == "@page"
+    assert an["items"][0]["qty"] == 1.0
+
+
+def test_fill_query():
+    tmpl = _yaml_quote_cfg()["detail_query"]
+    q, page = qs.fill_query(tmpl, dict(API_ROW, TRANS_STAT_SEQ=" 202612141254410310013069 "))
+    assert q == {"tranSeq": "202612141254410310013069", "bsnnNo": "9999999999", "taxgb": "17"}
+    assert page == ["sessionData", "userOption"]
+    with pytest.raises(KeyError):
+        qs.fill_query({"x": "{NO_SUCH}"}, API_ROW)
+
+
+class DetailWeb(FakeWeb):
+    posts: list = []
+    html = SRCH_ETC_HTML
+
+    def post_form(self, fr, url, q, page_keys=None):
+        DetailWeb.posts.append((url, dict(q), list(page_keys or [])))
+        return 200, DetailWeb.html, []
+
+    def post_json(self, fr, url, q):
+        raise AssertionError("form 설정인데 _JSON_ POST")
+
+    def pause(self):
+        pass
+
+
+@pytest.fixture
+def detail_env(cli_env, monkeypatch):
+    from gyeongri import web
+    monkeypatch.setattr(web, "GyeongriWeb", DetailWeb)
+    qc = {k: v for k, v in _yaml_quote_cfg().items() if k in ("fields", "detail_api", "detail_post", "detail_query")}
+    monkeypatch.setattr(cli_env, "_cfg", lambda: {"gyeongri": {"quote_list": qc}})
+    DetailWeb.posts = []
+    DetailWeb.html = SRCH_ETC_HTML
+    return cli_env
+
+
+def _list_with(*rows):
+    body = {"LIST": [dict(API_ROW, **r) for r in rows]}
+    res = fake_result([])
+    res["responses"] = [{"url": "https://ai.serp.co.kr/trgm_0000_01_r001.jct", "body": json.dumps(body, ensure_ascii=False)}]
+    res["frame"] = SimpleNamespace(url="https://ai.serp.co.kr/trgm_0000_01.act")
+    return res
+
+
+def test_cli_sync_reads_detail_for_new_quotes_only(detail_env, con, capsys):
+    today = date.today().strftime("%Y%m%d")
+    old_no, new_no = f"{today}-D001", f"{today}-D002"
+    qs.ensure_tables(con)
+    con.execute("INSERT INTO quotes(quote_no, quote_date, client, reg_no, total, read_at, raw) VALUES(?,?,?,?,?,?,?)",
+                (old_no, date.today().isoformat(), "가사", "", 1, "x", "{}"))
+    con.execute("INSERT INTO quote_items(quote_no, seq, item, spec, qty, unit_price, remark) VALUES(?,?,?,?,?,?,?)",
+                (old_no, 1, "기존 품목", "", 2, 500, ""))
+    con.commit()
+    FakeWeb.result = _list_with({"INVOICE_NO": old_no, "REGS_DATE": today, "TRANS_STAT_SEQ": "111"},
+                                {"INVOICE_NO": new_no + " ", "REGS_DATE": today, "TRANS_STAT_SEQ": "222"})
+    assert detail_env.cmd_quotes_sync() == 0
+    out = capsys.readouterr().out
+    assert DetailWeb.posts == [("tcmc/jsp/trgm_srch_etc.jsp",
+                                {"tranSeq": "222", "bsnnNo": "9999999999", "taxgb": "17"},
+                                ["sessionData", "userOption"])]           # 품목 있는 D001 은 안 읽음
+    assert "상세 읽음 1건 · 품목 이미 있어 건너뜀 1건" in out
+    got = con.execute("SELECT quote_no, seq, item, qty, unit_price, remark FROM quote_items ORDER BY quote_no, seq").fetchall()
+    assert got[0] == (old_no, 1, "기존 품목", 2, 500, "")                  # 그대로
+    assert [(g[0], g[1], g[3], g[4], g[5]) for g in got[1:]] == [(new_no, 1, 1.0, 130000, "5개인 경우"),
+                                                                (new_no, 2, 12.0, 8500, "")]
+
+
+def test_cli_sync_stops_details_when_first_has_no_table(detail_env, con, capsys):
+    today = date.today().strftime("%Y%m%d")
+    DetailWeb.html = "<html><body>세션 만료</body></html>"
+    FakeWeb.result = _list_with({"INVOICE_NO": f"{today}-D001", "REGS_DATE": today, "TRANS_STAT_SEQ": "1"},
+                                {"INVOICE_NO": f"{today}-D002", "REGS_DATE": today, "TRANS_STAT_SEQ": "2"})
+    assert detail_env.cmd_quotes_sync() == 0
+    out = capsys.readouterr().out
+    assert len(DetailWeb.posts) == 1 and "품목 표 없음" in out and "상세 중단" in out
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 2           # 견적 줄은 저장
+    assert con.execute("SELECT COUNT(*) FROM quote_items").fetchone()[0] == 0
