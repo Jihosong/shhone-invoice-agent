@@ -308,12 +308,23 @@ gyeongri:
       - [거래처, 매출거래명세표, 거래명세표 등록, 엑셀일괄등록]
     statement_list:
       - [거래처, 매출거래명세표]
+    quote_list:                      # 견적서 목록 (읽기만) — 거래처 화면 왼쪽 판매관리 아래 '견적서'(a.TRSC_SETUP_04, 2026-12-08 덤프)
+      - [거래처, 견적서]
   print:                             # 목록 오른쪽 ☰(기능버튼 이미지) → 인쇄 → 거래명세표 인쇄 → 전체/공급자/공급받는자
     path:
       - [기능버튼, 인쇄, 거래명세표 인쇄, "전체@#layer_print_1"]
     row_checkbox: "tr#dataOneRow input[type=checkbox]"
     statement_printer: ""            # 명세표 프린터 큐 (SumatraPDF -print-to "<큐>"). 비면 윈도우 기본 프린터
     envelope_printer: SHHONE-봉투     # 택배 봉투 프린터 큐 (scripts/setup_envelope_queue.py 가 만듦). 없으면 봉투 기능만 꺼짐
+  quote_list:                        # 견적서 → DB (gyeongri/quotes_sync.py, 단가 ③). 견적서는 읽기만 — 만들기·수정·삭제·복사·인쇄 없음
+    auto: false                      # true: 에이전트가 하루 1회 전체 + 동일품 없는 거래처만(30분에 1회) 읽음.
+                                     #   'agent.py gyeongri quotes sync --dry-run' 결과(logs/web_quote_list_*)를 확인한 뒤 켠다
+    row_data: ""                     # 줄 숨은 JSON (비우면 거래명세표 목록과 같은 list.row_data)
+    row: ""                          # 줄 (비우면 list.row)
+    fields: {}                       # 목록 칸 키 고정 {no, date, client, reg_no, total} — 비우면 이름·값 모양으로 추정
+    item_fields: {}                  # 품목 칸 키 고정 {item, spec, qty, unit_price, remark} — 비우면 추정
+    detail_api: ""                   # 품목 읽기 API (덤프·응답 파일 확인 후 적음, 예 xxxx_r001.jct). 비우면 상세 안 읽음
+    detail_query: {}                 # 그 API 요청 값 — 문자열의 {KEY} 는 목록 줄 숨은 JSON 값으로 채움
   list:                              # 매출거래명세표 목록 (2026-11-29 탐색)
     row_data: "tr#dataOneRow input#data"   # 줄마다 숨은 JSON: TRANS_STAT_SEQ(=명세표번호) · REGS_DATE · BUYR_CORP_NO ·
                                            #   SUM_AMT · DTL_CNT(품목 줄 수) · COLOR_NM · SELR_CHRG_NM(공급자 담당자) …

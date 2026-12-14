@@ -1,0 +1,421 @@
+"""견적서 → 단가 ③ (gyeongri/quotes_sync.py · quote_price.py · pricer) — 실제 경리나라·운영 DB·문자 없이 메모리 DB·가짜로.
+
+목록 파싱 · 6개월 컷 · 다른 거래처 제외 · 우선순위 ①②③④ · 견적 비고 전달 · 캐시 다시 읽기(행 미룸)·30분 제한.
+"""
+import json
+import sqlite3
+from datetime import date, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+import pricer
+import quote_price
+from cases import DbLine, LineIndex
+from gyeongri import quotes_sync as qs
+from pricer_job import JobInput
+
+REG = "111-11-11111"
+OTHER_REG = "222-22-22222"
+TODAY = date.today()
+
+
+def d(days_ago: int) -> str:
+    return (TODAY - timedelta(days=days_ago)).isoformat()
+
+
+def qno(day: str, n: int = 1) -> str:
+    return day.replace("-", "") + f"-D{n:03d}"
+
+
+@pytest.fixture
+def con():
+    c = sqlite3.connect(":memory:")
+    c.execute("CREATE TABLE clients(name TEXT, reg_no TEXT)")
+    c.execute("CREATE TABLE client_name_aliases(alias TEXT, reg_no TEXT, new_name TEXT, created_at TEXT,"
+              " PRIMARY KEY(alias, reg_no))")
+    c.executemany("INSERT INTO clients VALUES(?,?)", [("가사", REG), ("나다", OTHER_REG)])
+    c.execute("INSERT INTO client_name_aliases VALUES('옛가사', ?, '가사', '2026-12-01')", (REG,))
+    qs.ensure_tables(c)
+    pricer.ensure_job_quotes(c)
+    c.commit()   # 열린 트랜잭션이 있으면 dry-run 의 con.backup 이 끝나지 않음
+    yield c
+    c.close()
+
+
+def add_quote(con, no, day, client="가사", reg=REG, items=(("시린더호닝", "Ø50 +0.0~+0.05 / 300", 5, 130000, ""),)):
+    con.execute("INSERT INTO quotes(quote_no, quote_date, client, reg_no, total, read_at) VALUES(?,?,?,?,?,?)",
+                (no, day, client, reg, sum(i[3] for i in items), "2000-01-01T00:00:00"))
+    for n, (item, spec, qty, up, rm) in enumerate(items, 1):
+        con.execute("INSERT INTO quote_items VALUES(?,?,?,?,?,?,?)", (no, n, item, spec, qty, up, rm))
+    con.commit()
+
+
+def job(e, d_msg="", client="가사", reg=REG, q=""):
+    return JobInput.from_raw({"main_msg": d_msg, "spec_qty": e, "pre_note": q}, client, reg, TODAY)
+
+
+# ---------------------------------------------------------------- 목록 파싱
+LIST_ROW = {"ESTM_NO": "20261214-D001", "ESTM_DATE": "20261214", "BUYR_CORP_NM": "가사", "BUYR_CORP_NO": "1111111111",
+            "SELR_CORP_NO": "999-99-99999", "SELR_CORP_NM": "(주)삼화호닝", "SUM_AMT": "143,000", "ITEM_NM_INFM": "시린더호닝 외 1건"}
+
+
+def test_parse_list_hidden_rows_and_keys():
+    got = qs.parse_list([LIST_ROW])
+    q = got["quotes"]["20261214-D001"]
+    assert q == {"quote_no": "20261214-D001", "quote_date": "2026-12-14", "client": "가사", "reg_no": REG,
+                 "total": 143000}
+    assert got["keys"]["client"] == "BUYR_CORP_NM" and got["keys"]["reg_no"] == "BUYR_CORP_NO"   # 공급자(SELR) 칸 아님
+    assert got["items"] == {}     # 목록 줄의 '품목 외 1건' 요약은 품목 아님
+
+
+def test_parse_list_items_from_responses_and_date_from_number():
+    body = {"REC": [{"ESTM_NO": "20261201-D007", "ITEM_NM": "시린더호닝", "STND": "Ø50 +0~0.05 / 300", "QTY": "5",
+                     "UNIT_PRC": "130,000", "RMRK": "5개인 경우"},
+                    {"ESTM_NO": "20261201-D007", "ITEM_NM": "보링", "STND": "Ø80", "QTY": "1", "UNIT_PRC": "50000",
+                     "RMRK": ""}]}
+    got = qs.parse_list([], [{"url": "x_r001.jct", "body": json.dumps(body, ensure_ascii=False)},
+                             {"url": "y", "body": "not json"}])
+    assert got["quotes"]["20261201-D007"]["quote_date"] == "2026-12-01"     # 일자 칸 없음 → 견적번호 앞 8자리
+    its = got["items"]["20261201-D007"]
+    assert [(i["item"], i["qty"], i["unit_price"], i["remark"]) for i in its] == [
+        ("시린더호닝", 5.0, 130000, "5개인 경우"), ("보링", 1.0, 50000, "")]
+
+
+def test_parse_configured_fields_win():
+    raw = {"A": "20261214-D002", "B": "2026-12-10", "C": "가사", "D": "111-11-11111", "E": "1000"}
+    got = qs.parse_list([raw], fields={"no": "A", "date": "B", "client": "C", "reg_no": "D", "total": "E"})
+    assert got["quotes"]["20261214-D002"]["quote_date"] == "2026-12-10"
+
+
+def test_items_from_detail():
+    body = {"DATA": {"LIST": [{"ITEM_NM": "호닝", "STND": "Ø40", "QTY": 2, "UNIT_PRC": 70000, "RMRK": "급"}]}}
+    assert qs.items_from_detail(body)[0]["unit_price"] == 70000
+
+
+# ---------------------------------------------------------------- 6개월 컷 · 저장
+def test_months_ago():
+    assert qs.months_ago(date(2026, 12, 14)) == date(2026, 6, 14)
+    assert qs.months_ago(date(2026, 8, 31)) == date(2026, 2, 28)
+    assert qs.months_ago(date(2026, 3, 15)) == date(2025, 9, 15)
+
+
+def test_merge_six_month_cut_and_other_client(con):
+    today = date(2026, 12, 14)
+    parsed = {"quotes": {"20261214-D001": {"quote_no": "20261214-D001", "quote_date": "2026-12-14", "client": "가사",
+                                           "reg_no": REG, "total": 1},
+                         "20260601-D001": {"quote_no": "20260601-D001", "quote_date": "2026-06-01", "client": "가사",
+                                           "reg_no": REG, "total": 1},
+                         "20261210-D002": {"quote_no": "20261210-D002", "quote_date": "2026-12-10", "client": "나다",
+                                           "reg_no": OTHER_REG, "total": 1}},
+              "items": {"20261214-D001": [{"item": "호닝", "spec": "Ø50", "qty": 1, "unit_price": 1, "remark": ""}]},
+              "raw": {}}
+    st = qs.merge(con, parsed, today=today, client="가사")
+    assert (st["saved"], st["old"], st["other_client"], st["items"]) == (1, 1, 1, 1)
+    assert [r[0] for r in con.execute("SELECT quote_no FROM quotes")] == ["20261214-D001"]
+    assert qs.read_today(con, "가사", REG, today) and not qs.read_today(con, "나다", OTHER_REG, today)
+
+
+def test_merge_complete_removes_vanished_and_old(con):
+    today = date(2026, 12, 14)
+    add_quote(con, "20261201-D001", "2026-12-01")          # 경리나라에서 지워짐
+    add_quote(con, "20260101-D001", "2026-01-01")          # 6개월 넘음
+    st = qs.merge(con, {"quotes": {}, "items": {}, "raw": {}}, today=today, complete=True)
+    assert st["removed"] == 1
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 0
+    assert con.execute("SELECT COUNT(*) FROM quote_items").fetchone()[0] == 0
+    assert qs.read_today(con, today=today)
+
+
+def test_find_items_alias_and_other_client_excluded(con):
+    add_quote(con, qno(d(3)), d(3))
+    add_quote(con, qno(d(2), 2), d(2), client="옛가사", reg="")             # 옛 이름(client_name_aliases) 견적
+    add_quote(con, qno(d(1), 3), d(1), client="나다", reg=OTHER_REG)       # 다른 거래처
+    add_quote(con, qno(d(250), 4), d(250))                                 # 6개월 넘음
+    rows = qs.find_items(con, "가사")
+    assert [r["quote_no"] for r in rows] == [qno(d(2), 2), qno(d(3))]
+    assert qs.find_items(con, "가사", "보링") == []
+    assert "130,000" in "\n".join(qs.format_items(rows))
+
+
+# ---------------------------------------------------------------- 유사품 판정
+def test_rule_match_same_client_most_recent_only(con):
+    add_quote(con, qno(d(30)), d(30), items=(("시린더호닝", "Ø50 +0.0~+0.05 / 300", 5, 120000, ""),))
+    add_quote(con, qno(d(5), 2), d(5), items=(("시린더호닝", "Ø50.1 +0.0~+0.05 / 300", 2, 130000, "5개인 경우"),))
+    add_quote(con, qno(d(1), 3), d(1), client="나다", reg=OTHER_REG,
+              items=(("시린더호닝", "Ø50 +0.0~+0.05 / 300", 1, 99000, ""),))   # 더 최근이지만 다른 거래처
+    ql, how = quote_price.find(con, job("Ø50+0.0~+0.05 / 300 / 1개"), use_ai=False)
+    assert (ql.quote_no, ql.unit_price, how) == (qno(d(5), 2), 130000, "1차")
+    assert quote_price.tag(ql) == f"[견적서 {qno(d(5), 2)} {d(5)} 130,000 적용 / 5개인 경우]"
+
+
+def test_other_client_quote_never_used(con):
+    add_quote(con, qno(d(1)), d(1), client="나다", reg=OTHER_REG)
+    assert quote_price.find(con, job("Ø50+0.0~+0.05 / 300 / 1개"), use_ai=False) is None
+
+
+def test_old_quote_excluded(con):
+    add_quote(con, qno(d(200)), d(200))
+    assert quote_price.find(con, job("Ø50+0.0~+0.05 / 300 / 1개"), use_ai=False) is None
+
+
+class FakeAI:
+    def __init__(self, answer):
+        self.answer, self.calls, self.messages = answer, [], self
+
+    def create(self, **kw):
+        self.calls.append(kw)
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=self.answer)], stop_reason="end_turn",
+                               usage=SimpleNamespace(input_tokens=300, output_tokens=2))
+
+
+def judge(tmp_path, answer):
+    return quote_price.QuoteJudge(client=FakeAI(answer), log_path=tmp_path / "ai.jsonl", daily_limit=None)
+
+
+def test_ai_match_second_stage_once_per_row(con, tmp_path):
+    add_quote(con, qno(d(10)), d(10), items=(("TG125 케이스 호닝", "QL125", 1, 88000, ""),))
+    j = judge(tmp_path, "1")
+    inp = job("TG125 케이스 1개", q="QL125")
+    ql, how = quote_price.find(con, inp, j)
+    assert (ql.unit_price, how) == (88000, "2차")
+    quote_price.find(con, inp, j)                                     # 같은 행 → 다시 안 부름
+    assert len(j.client.calls) == 1
+    kw = j.client.calls[0]
+    assert kw["max_tokens"] <= 200 and kw["model"].startswith("claude-haiku")
+    assert "TG125 케이스 호닝 | QL125" in kw["messages"][0]["content"]
+    rec = json.loads((tmp_path / "ai.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["source"] == "quote_match"
+
+
+def test_ai_says_not_same(con, tmp_path):
+    add_quote(con, qno(d(10)), d(10), items=(("다른 물건", "", 1, 88000, ""),))
+    assert quote_price.find(con, job("TG125 케이스 1개"), judge(tmp_path, "0")) is None
+
+
+# ---------------------------------------------------------------- 우선순위 ①②③④ (pricer)
+class StubAi:
+    calls = 0
+
+    def quote(self, inp, index, cutoff, hint="", tag="", max_conf=None, **kw):
+        StubAi.calls += 1
+        from pricer_job import Quote
+        return Quote("AI-유사품", 61000, "mid", "근거")
+
+    def quote_multi(self, inp, segs, qs_, index, cutoff, tag=""):
+        StubAi.calls += 1
+        from pricer_job import Quote
+        return [Quote("AI-유사품", 61000, "high", "근거") for q in qs_ if q.method == "미결"]
+
+
+def mk(con, tmp_path, answer="0"):
+    p = pricer.Pricer({}, con)
+    p._ai = StubAi()
+    p._quote_judge = judge(tmp_path, answer)
+    StubAi.calls = 0
+    return p
+
+
+CUT = TODAY + timedelta(days=1)
+E = "Ø50+0.0~+0.05 / 300 / 1개"
+
+
+def test_priority_1_human_price_in_d_wins(con, tmp_path):
+    add_quote(con, qno(d(5)), d(5))
+    price, basis, st, method, _ = mk(con, tmp_path).quote_job_row(job(E, d_msg="8"), LineIndex.build([]), CUT)
+    assert (price, method) == (80000, "사전단가") and "견적서" not in basis
+
+
+def test_priority_2_same_item_history_wins(con, tmp_path):
+    add_quote(con, qno(d(5)), d(5))
+    hist = [DbLine(1, TODAY - timedelta(days=20), "가사", REG, "시린더호닝", "", 1, 45000, 45000, 50.0, 300.0, 0.0, 0.05)]
+    price, basis, st, method, _ = mk(con, tmp_path).quote_job_row(job(E), LineIndex.build(hist), CUT)
+    assert (price, method) == (45000, "동일품") and "견적서" not in basis
+
+
+def test_priority_3_quote_with_remark(con, tmp_path):
+    add_quote(con, qno(d(5)), d(5), items=(("시린더호닝", "Ø50 +0.0~+0.05 / 300", 5, 130000, "5개인 경우"),))
+    p = mk(con, tmp_path)
+    price, basis, st, method, conf = p.quote_job_row(job(E), LineIndex.build([]), CUT)
+    assert (price, st, method, conf) == (130000, pricer.ST_QUOTED, "견적서", "high")
+    assert basis.startswith(f"[견적서 {qno(d(5))} {d(5)} 130,000 적용 / 5개인 경우] 견적서 | 1차")
+    assert StubAi.calls == 0 and p._quote_judge.client.calls == []
+
+
+def test_priority_3_ai_match_is_check_status(con, tmp_path):
+    add_quote(con, qno(d(5)), d(5), items=(("TG125 케이스 호닝", "QL125", 1, 88000, ""),))
+    price, basis, st, method, conf = mk(con, tmp_path, "1").quote_job_row(job("TG125 케이스 1개"), LineIndex.build([]),
+                                                                          CUT)
+    assert (price, st, conf) == (88000, pricer.ST_CHECK, "mid")
+    assert basis.startswith(f"[가견적-mid] [견적서 {qno(d(5))} {d(5)} 88,000 적용] 견적서 | 2차")
+
+
+def test_priority_4_logic_when_no_quote(con, tmp_path):
+    add_quote(con, qno(d(5)), d(5), client="나다", reg=OTHER_REG)      # 다른 거래처 견적뿐
+    price, basis, st, method, _ = mk(con, tmp_path).quote_job_row(job(E), LineIndex.build([]), CUT)
+    assert (price, method) == (61000, "AI-유사품") and StubAi.calls == 1
+
+
+def test_multi_item_uses_rule_match_only(con, tmp_path):
+    add_quote(con, qno(d(5)), d(5), items=(("시린더호닝", "Ø35", 1, 40000, ""),))
+    p = mk(con, tmp_path)
+    price, basis, *_ = p.quote_job_row(job("Ø35 / 1개 + Ø40 / 1개"), LineIndex.build([]), CUT)
+    assert price == "40000/61000" and "[견적서" in basis
+    assert p._quote_judge.client.calls == []
+
+
+# ---------------------------------------------------------------- 캐시 다시 읽기 (행 미룸)·30분 제한
+class Lock:
+    def __init__(self, ok=True):
+        self.ok, self.released = ok, 0
+
+    def try_acquire(self):
+        return self.ok
+
+    def release(self):
+        self.released += 1
+
+
+def mk_sync(con, clock, runs, lock_ok=True, enabled=True):
+    def runner(targets):
+        runs.append(targets)
+        if targets is None:
+            qs.mark_read(con, [qs.ALL_KEY])
+        for t in targets or []:
+            qs.mark_read(con, [t])
+        return 0, ["견적서 0건 읽음"]
+    return qs.QuoteSync(con, enabled=enabled, runner=runner, lock_factory=lambda: Lock(lock_ok),
+                        clock=lambda: clock[0], headless=False)
+
+
+def test_row_deferred_then_quoted_after_client_sync(con, tmp_path):
+    clock, runs = [0.0], []
+    sync = mk_sync(con, clock, runs)
+    qs.mark_read(con, [qs.ALL_KEY], now="2000-01-01T00:00:00")   # 오늘 전체 안 읽음 → 하루 1회 대상이지만 먼저 거래처 요청
+    p = mk(con, tmp_path)
+    p.quote_sync = sync
+    with pytest.raises(pricer.QuoteDeferred):
+        p.quote_job_row(job(E), LineIndex.build([]), CUT)
+    assert sync.pending == {REG: "가사"} and StubAi.calls == 0
+    assert sync.maybe_run() == "ok" and runs == [None]            # 오늘 전체를 안 읽었으면 전체 1회 (그 거래처 포함)
+    add_quote(con, qno(d(0)), d(0))                                # 오늘 쓴 견적서가 들어옴
+    price, basis, *_ = p.quote_job_row(job(E), LineIndex.build([]), CUT)
+    assert price == 130000 and basis.startswith("[견적서")
+
+
+def test_no_defer_when_cache_today_or_tried(con, tmp_path):
+    clock, runs = [0.0], []
+    sync = mk_sync(con, clock, runs)
+    qs.mark_read(con, [qs.ALL_KEY])                                 # 오늘 읽음
+    p = mk(con, tmp_path)
+    p.quote_sync = sync
+    price, *_ = p.quote_job_row(job(E), LineIndex.build([]), CUT)  # 미루지 않고 ④
+    assert price == 61000 and sync.pending == {}
+
+
+def test_thirty_minute_limit_and_once_per_client_per_day(con):
+    clock, runs = [0.0], []
+    sync = mk_sync(con, clock, runs)
+    sync.full_tried = TODAY                               # 오늘 전체는 시도함(실패) → 거래처만
+    assert sync.want("가사", REG) and sync.maybe_run() == "ok" and runs == [["가사"]]
+    con.execute("DELETE FROM quote_reads WHERE key=?", (REG,))
+    clock[0] = 60
+    assert not sync.want("가사", REG)                    # 오늘 이미 시도한 거래처
+    assert not sync.want("나다", OTHER_REG)              # 30분 안 → 미루지 않음 (④로)
+    clock[0] = 31 * 60
+    assert sync.want("나다", OTHER_REG) and sync.maybe_run() == "ok" and runs[-1] == ["나다"]
+
+
+def test_daily_full_once_and_busy_lock(con):
+    clock, runs = [0.0], []
+    busy = mk_sync(con, clock, runs, lock_ok=False)
+    assert busy.maybe_run() == "busy" and runs == []
+    sync = mk_sync(con, clock, runs)
+    assert sync.maybe_run() == "ok" and runs == [None]
+    clock[0] = 99 * 60
+    assert sync.maybe_run() == "none"                      # 오늘 전체 읽음 → 다시 안 함
+
+
+def test_disabled_does_nothing(con, tmp_path):
+    clock, runs = [0.0], []
+    sync = mk_sync(con, clock, runs, enabled=False)
+    assert not sync.want("가사", REG) and sync.maybe_run() == "off" and runs == []
+
+
+def test_failed_daily_sync_not_retried_today(con):
+    sync = qs.QuoteSync(con, runner=lambda t: (1, ["실패"]), lock_factory=lambda: Lock(), clock=lambda: 0.0,
+                        headless=False)
+    assert sync.maybe_run() == "fail" and not sync.daily_due()
+    assert not qs.read_today(con)                          # 실패는 '오늘 읽음'이 아님 → 거래처만 다시 읽기는 가능
+
+
+# ---------------------------------------------------------------- CLI (가짜 web — 실제 경리나라 안 엶)
+class FakeWeb:
+    result = None
+    calls: list = []
+
+    def __init__(self, *a, **k):
+        pass
+
+    def open(self):
+        from gyeongri.web import StepResult
+        return StepResult(True, "ok")
+
+    ensure_logged_in = open
+
+    def read_quote_list(self, start, end, log_dir):
+        FakeWeb.calls.append((start, end, log_dir))
+        return FakeWeb.result
+
+    def detach(self):
+        pass
+
+
+@pytest.fixture
+def cli_env(con, tmp_path, monkeypatch):
+    from gyeongri import cli, web
+    monkeypatch.setattr(web, "GyeongriWeb", FakeWeb)
+    monkeypatch.setattr(web, "headless_session", lambda *a, **k: False)
+    monkeypatch.setattr(cli, "_db", lambda: con)
+    monkeypatch.setattr(cli, "_cfg", lambda: {"gyeongri": {"quote_list": {}}})
+    monkeypatch.setattr(qs, "LOG_DIR", tmp_path)
+    FakeWeb.calls = []
+    return cli
+
+
+def fake_result(rows):
+    return {"rows": rows, "responses": [], "dump": "web_quote_list_x.txt", "api": "quote_list_api_x.json",
+            "period": "기간 ok", "period_ok": True, "frame": None}
+
+
+def test_cli_dry_run_does_not_touch_db(cli_env, con, capsys):
+    FakeWeb.result = fake_result([dict(LIST_ROW, ESTM_NO=qno(d(1)), ESTM_DATE=d(1))])
+    assert cli_env.cmd_quotes_sync(dry_run=True) == 0
+    out = capsys.readouterr().out
+    assert "(dry-run, DB 안 바꿈)" in out and "품목(품목·규격·수량·단가·비고)은 목록 응답에 없음" in out
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 0
+    assert FakeWeb.calls[0][0] == qs.since_of()
+
+
+def test_cli_unknown_structure_stops_without_db(cli_env, con, capsys):
+    FakeWeb.result = fake_result([{"FOO": "bar"}])
+    assert cli_env.cmd_quotes_sync() == 1
+    assert "못 찾음" in capsys.readouterr().out
+    assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 0
+
+
+def test_cli_find_table(cli_env, con, capsys):
+    add_quote(con, qno(d(3)), d(3), items=(("시린더호닝", "Ø50", 5, 130000, "5개인 경우"),))
+    assert cli_env.cmd_quotes_find("가사") == 0
+    out = capsys.readouterr().out
+    assert "130,000" in out and "5개인 경우" in out and "1줄" in out
+
+
+def test_lock_owner_only_for_sync():
+    import argparse
+
+    import agent
+    ns = argparse.Namespace(command="gyeongri", gyeongri_cmd="quotes", quotes_cmd="sync")
+    assert agent.gyeongri_lock_owner(ns) == "cli gyeongri quotes sync"
+    assert agent.gyeongri_lock_owner(argparse.Namespace(command="gyeongri", gyeongri_cmd="quotes",
+                                                        quotes_cmd="find")) is None

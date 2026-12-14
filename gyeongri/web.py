@@ -2673,6 +2673,152 @@ class GyeongriWeb:
         return StepResult(res.ok, f"{res.note} / {d.note} / 응답 {len(got)}개 → {path.name}", d.screenshot,
                           data={"api": str(path)})
 
+    # ------------------------------------------------------------------ 견적서 목록 (읽기 전용)
+    # 누르는 것: 메뉴 글자(거래처 → 견적서)와, 거래명세표 목록과 같은 기간 칸(#txtSrcStartDt …)이 있을 때만 기간 입력.
+    # 줄·등록·수정·삭제·복사·인쇄 버튼은 누르지 않는다.
+    _JS_FRAME_TEXT = r"""() => (document.body ? document.body.innerText || '' : '').slice(0, 20000)"""
+    _JS_HIDDEN_ROWS = r"""(sel) => [...document.querySelectorAll(sel)].map(e => e.value)"""
+
+    def _quote_list_frame(self):
+        """견적서 목록이 뜬 프레임: 숨은 줄 JSON(quote_list.row_data)이 있거나 기간 칸이 있고 화면 글자에 '견적'."""
+        qc = self.cfg.get("quote_list") or {}
+        sel = qc.get("row_data") or self.cfg["list"]["row_data"]
+        start = self.cfg["list"]["start"]
+        for fr in self._frames():
+            try:
+                if fr.locator(sel).count() or (fr.locator(start).count()
+                                               and "견적" in fr.evaluate("() => document.body.innerText.slice(0, 3000)")):
+                    return fr
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def _set_dates_in(self, fr, start: str, end: str) -> StepResult:
+        """거래명세표 목록과 같은 기간 칸이 있을 때만 '직접입력' start~end (조회는 자동, 안 되면 검색 버튼)."""
+        lc = self.cfg["list"]
+        if not (fr.locator(lc["start"]).count() and fr.locator(lc["end"]).count()):
+            return StepResult(False, "기간 칸 없음 — 화면 기본 기간만 읽음")
+        try:
+            cur = fr.evaluate("([a, b]) => [document.querySelector(a).value, document.querySelector(b).value]",
+                              [lc["start"], lc["end"]])
+            if cur == [start, end]:
+                return StepResult(True, f"기간 그대로 {start}~{end}")
+            self._close_datepicker(fr)
+            if fr.locator(lc["period_combo"]).count():
+                self.pause()
+                fr.locator(lc["period_combo"]).first.click(timeout=5000)
+                direct = self.wait_for(lambda: fr.locator("a:visible", has_text=lc["direct"]).first
+                                       if fr.locator("a:visible", has_text=lc["direct"]).count() else None, timeout=5)
+                if direct is not None:
+                    self.pause()
+                    direct.click(timeout=3000)
+            self._type_date(fr, lc["start"], start)
+            self._type_date(fr, lc["end"], end)
+            self._settle(ms=1500)
+            got = fr.evaluate("([a, b]) => [document.querySelector(a).value, document.querySelector(b).value]",
+                              [lc["start"], lc["end"]])
+            if got != [start, end] and fr.locator(lc["search"]).count():
+                self.pause()
+                fr.locator(lc["search"]).first.click(timeout=5000)
+                self._settle(ms=1500)
+                got = fr.evaluate("([a, b]) => [document.querySelector(a).value, document.querySelector(b).value]",
+                                  [lc["start"], lc["end"]])
+        except Exception as e:  # noqa: BLE001
+            return StepResult(False, f"기간 입력 실패: {type(e).__name__}: {str(e)[:120]}")
+        if got != [start, end]:
+            return StepResult(False, f"기간이 {got[0]}~{got[1]} 로 남음 (원하는 값 {start}~{end})")
+        return StepResult(True, f"기간 {start}~{end}")
+
+    def _quote_rows(self, fr) -> list[dict]:
+        """목록 줄 숨은 JSON 전부 ('총 n건'보다 적게 떠 있으면 표를 끝까지 내려 더 불러옴 — 스크롤만)."""
+        from urllib.parse import unquote
+        qc = self.cfg.get("quote_list") or {}
+        sel = qc.get("row_data") or self.cfg["list"]["row_data"]
+        row_sel = qc.get("row") or self.cfg["list"]["row"]
+        total = self._list_total(fr)
+        for _ in range(60):
+            n = fr.locator(row_sel).count()
+            if total is None or n >= total:
+                break
+            before = n
+            fr.evaluate(r"""(sel) => { const tr = document.querySelector(sel); let p = tr && tr.parentElement;
+                while (p && p.scrollHeight <= p.clientHeight + 2) p = p.parentElement;
+                if (p) { p.scrollTop = p.scrollHeight; p.dispatchEvent(new Event('scroll')); } }""", row_sel)
+            _progress("견적서 목록 더 불러오기")
+            if not self.wait_for(lambda: fr.locator(row_sel).count() > before, timeout=6):
+                break
+        out = []
+        for v in fr.evaluate(self._JS_HIDDEN_ROWS, sel):
+            try:
+                out.append(json.loads(unquote(v or "")))
+            except ValueError:
+                continue
+        return out
+
+    def write_screen_text(self, name: str, log_dir: Path, extra: list[str] | None = None) -> Path:
+        """화면 덤프(요소 목록) + 프레임마다 보이는 글자 → log_dir/web_<name>_<시각>.txt (어디를 읽었는지 확인용)."""
+        snap = self.snapshot(name)
+        lines = [format_dump(snap), "", "# ---- 프레임별 화면 글자"]
+        for fr in self._frames():
+            try:
+                lines += [f"## {fr.name or '-'} {fr.url}", fr.evaluate(self._JS_FRAME_TEXT), ""]
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"## {fr.url} (읽기 실패 {type(e).__name__})")
+        lines += extra or []
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / f"web_{_safe_name(name)}_{snap['time']}.txt"
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return path
+
+    def post_json(self, fr, url: str, q: dict) -> tuple[int, str]:
+        """경리나라 읽기 API 한 번 (거래처조회와 같은 '_JSON_=' POST) → (상태, 본문)."""
+        got = fr.evaluate(self._JS_TRCO_PAGE, ["/" + url.lstrip("/"), q])
+        return int(got.get("status") or 0), got.get("text") or ""
+
+    def read_quote_list(self, start: str, end: str, log_dir: Path) -> dict | StepResult:
+        """거래처 → 견적서 목록 (읽기 전용) → {'rows': 숨은 줄 JSON, 'responses': 그동안 받은 XHR, 'dump': 화면 글자 파일,
+        'api': 응답 파일, 'period': 기간 결과, 'period_ok', 'frame': 목록 프레임}. 메뉴를 못 찾으면 StepResult(실패)."""
+        got: list[dict] = []
+
+        def on_resp(r):
+            try:
+                ct = (r.headers or {}).get("content-type", "")
+                if r.request.resource_type in ("xhr", "fetch") or "json" in ct:
+                    got.append({"url": r.url, "status": r.status, "post": r.request.post_data, "ct": ct,
+                                "body": decode_body(r.body())[:2000000]})
+            except Exception as e:  # noqa: BLE001
+                got.append({"url": getattr(r, "url", ""), "error": type(e).__name__})
+
+        self.context.on("response", on_resp)
+        fr = None
+        period = StepResult(False, "목록 프레임 못 찾음")
+        rows: list[dict] = []
+        try:
+            res = self.run_paths(self.cfg["menu"].get("quote_list") or [["거래처", "견적서"]])
+            if not res.ok:
+                path = self.write_screen_text("quote_list", log_dir, [f"# 메뉴 실패: {res.note}"])
+                return StepResult(False, f"견적서 메뉴 못 찾음({res.note}) — 화면 기록 {path}", data={"step": "quote_menu"})
+            _progress("견적서 메뉴")
+            self._settle(ms=2500)
+            fr = self.wait_for(self._quote_list_frame, timeout=10)
+            if fr is not None:
+                period = self._set_dates_in(fr, start, end)
+                _progress("견적서 기간")
+                rows = self._quote_rows(fr)
+            self._settle(ms=1000)
+            dump = self.write_screen_text("quote_list", log_dir, [
+                f"# 메뉴: {res.note}", f"# 목록 프레임: {fr.url if fr is not None else '(못 찾음)'}",
+                f"# 기간: {period.note}", f"# 숨은 줄 JSON {len(rows)}개, 응답 {len(got)}개"])
+        finally:
+            try:
+                self.context.remove_listener("response", on_resp)
+            except Exception:  # noqa: BLE001
+                pass
+        api = log_dir / f"quote_list_api_{_ts()}.json"
+        api.write_text(json.dumps(got, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"rows": rows, "responses": got, "dump": str(dump), "api": str(api), "period": period.note,
+                "period_ok": period.ok, "frame": fr}
+
     def lookup_numbers(self, nos: list[str], dates: dict[str, str] | None = None) -> dict[str, dict | None] | StepResult:
         """번호마다 지금 경리나라 목록 값(없으면 None)."""
         found = self.locate(nos, dates)

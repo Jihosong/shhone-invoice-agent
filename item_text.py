@@ -38,7 +38,7 @@ ROOT = Path(__file__).parent
 GLOSSARY_PATH = ROOT / "config" / "id_glossary.yaml"
 CALL_LOG = ROOT / "logs" / "ai_calls.jsonl"
 
-RULES_VERSION = "v2"                        # 품목명 규칙 판 — item_text_src 앞머리. 다르면 에이전트 글 Y를 새 규칙으로 다시 씀
+RULES_VERSION = "v3"                        # 품목명 규칙 판 — item_text_src 앞머리. 다르면 에이전트 글 Y를 새 규칙으로 다시 씀
 SEP = " + "
 NAME_MAX = 80
 SPEC_MAX = 58
@@ -195,6 +195,126 @@ def strip_indonesian(text, path: Path | None = None) -> str:
     s = re.sub(r"\(\s*[,/]*\s*\)", "", s)
     s = re.sub(r"\s*/\s*(?:/\s*)+", " / ", s)
     return re.sub(r"\s{2,}", " ", s).strip(" ,/")
+
+
+# ---------------------------------------------------------------- 품목명 외국어 구간 차단 (Y열)
+# D·E·Q 를 줄바꿈·/·,·'·'·;·괄호로 나눈 구간 단위로 판단해, 걸린 구간은 숫자·Ø치수까지 통째로 품목명에서 뺀다.
+#  a) id_glossary.yaml stop_words 낱말 (대소문자 무시, di-·-nya·-kan 붙은 꼴도)
+#  b) 알파벳 낱말 2개 이상 연속 + 그중 기술 화이트리스트에 없는 낱말이 있음
+#     화이트리스트 = TECH_WORDS(재질·규격·단위 기호) + 영숫자 섞인 토큰(SUS304·S45C …, 낱말로 안 침) + 한 글자 +
+#     거래처 영문명(행 거래처·이력 거래처 이름) + 같은 색인(이력) 명세표 품목명에 이미 쓰인 영문 낱말(CYLINDER BODY …)
+TECH_WORDS = frozenset({
+    "SUS", "STS", "SM", "AL", "SS", "STKM", "SCM", "SKD", "SKH", "SUJ", "SPCC", "SPHC", "SGP", "STPG", "STB", "FC", "FCD",
+    "SC", "SF", "BC", "INCONEL", "HASTELLOY", "TITAN", "TI", "CU", "NI", "CR", "MO",
+    "MM", "L", "ID", "OD", "RA", "RZ", "RMAX", "HOLE", "PIPE", "KEY", "TAP", "PCD", "R", "C", "DIA", "PT", "PF", "M",
+    "EA", "PCS", "SET", "NO", "TYPE", "ASSY"})
+_SEG_RE = re.compile(r"[^\n/,·;()\[\]（）]+")
+_ALPHA_WORD_RE = re.compile(r"^[A-Za-z]+(?:-[A-Za-z]+)*$")
+_ALPHA_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]+(?![A-Za-z])")
+_stop_cache: tuple[float, frozenset] | None = None
+
+
+def stop_words(path: Path | None = None) -> frozenset:
+    """id_glossary.yaml stop_words (소문자). 파일이 바뀌면 다시 읽음. 없거나 깨지면 빈 집합."""
+    global _stop_cache
+    path = Path(path or GLOSSARY_PATH)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return frozenset()
+    if path == GLOSSARY_PATH and _stop_cache is not None and _stop_cache[0] == mtime:
+        return _stop_cache[1]
+    import yaml
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    out = frozenset(str(w).strip().lower() for w in data.get("stop_words") or [] if str(w).strip())
+    if path == GLOSSARY_PATH:
+        _stop_cache = (mtime, out)
+    return out
+
+
+def is_stop_word(word: str, stops: frozenset) -> bool:
+    """stop 낱말 또는 di-·-nya·-kan 붙은 꼴 (dicoba, ukurannya, dimasukkan → masuk)."""
+    w = word.lower()
+    forms = {w}
+    for base in list(forms):
+        if base.startswith("di") and len(base) > 4:
+            forms.add(base[2:])
+    for base in list(forms):
+        for suf in ("nya", "kan"):
+            if base.endswith(suf) and len(base) - len(suf) >= 2:
+                forms.add(base[:-len(suf)])
+    return bool(forms & stops)
+
+
+def english_words(texts) -> frozenset:
+    """글들의 알파벳 낱말 (대문자, 2자 이상) — 화이트리스트용."""
+    out = set()
+    for t in texts:
+        out |= {w.upper() for w in _ALPHA_RE.findall(str(t or "")) if len(w) > 1}
+    return frozenset(out)
+
+
+_known_cache: tuple[int, int, frozenset] | None = None
+
+
+def known_words(index) -> frozenset:
+    """이력 색인(LineIndex)의 명세표 품목명·거래처명에 쓰인 영문 낱말 — 이미 명세표에 나간 낱말이라 외국어 아님."""
+    global _known_cache
+    if index is None:
+        return frozenset()
+    lines = getattr(index, "lines", None) or []
+    key = (id(index), len(lines))
+    if _known_cache is not None and _known_cache[:2] == key:
+        return _known_cache[2]
+    got = english_words([ln.item for ln in lines] + [ln.client for ln in lines])
+    _known_cache = (*key, got)
+    return got
+
+
+def _unknown_alpha(word: str, ok: frozenset) -> bool:
+    w = word.upper()
+    parts = w.split("-")
+    return len(w) > 1 and w not in TECH_WORDS and w not in ok and not all(p in TECH_WORDS or p in ok for p in parts)
+
+
+def foreign_segments(text, path: Path | None = None, ok: frozenset = frozenset()) -> list[tuple[int, int, str]]:
+    """품목명에서 뺄 구간 [(시작, 끝, 글)] — 위 a)·b) 규칙."""
+    s = str(text or "")
+    stops = stop_words(path)
+    out = []
+    for m in _SEG_RE.finditer(s):
+        seg = m.group(0)
+        if not seg.strip() or not re.search(r"[A-Za-z]", seg):
+            continue
+        drop = any(is_stop_word(w, stops) for w in _ALPHA_RE.findall(seg))
+        if not drop:
+            run: list[str] = []
+            for tok in seg.split() + [""]:
+                t = tok.strip(".:!?'\"")
+                if t and _ALPHA_WORD_RE.match(t):
+                    run.append(t)
+                    continue
+                if len(run) >= 2 and any(_unknown_alpha(w, ok) for w in run):
+                    drop = True
+                    break
+                run = []
+        if drop:
+            a = m.start() + (len(seg) - len(seg.lstrip()))
+            out.append((a, m.end(), seg.strip()))
+    return out
+
+
+def strip_foreign(text, path: Path | None = None, ok: frozenset = frozenset()) -> str:
+    """외국어 구간(foreign_segments)을 통째로 뺀 뒤 사전 인도네시아어(strip_indonesian)도 뺀 글."""
+    s = str(text or "")
+    for a, b, _ in reversed(foreign_segments(s, path, ok)):
+        s = s[:a] + " " + s[b:]
+    s = re.sub(r"[(\[]\s*[)\]]", "", s)
+    s = re.sub(r"\s*([/,·;])\s*(?:[/,·;]\s*)+", r" \1 ", s)
+    return strip_indonesian(s, path).strip(" ,/·;\n")
 
 
 ID_FIELDS = (("main_msg", "D"), ("spec_qty", "E"), ("pre_size", "H"), ("stock_removal", "H"), ("pre_note", "Q"))
@@ -449,9 +569,9 @@ _STOP_WORDS = frozenset({
     "난이도", "초급", "중급", "상급", "하급", "고급"})   # 난이도는 F열(작업자 배정용) — 품목명에 안 씀
 
 
-def sheet_words(text: str, path: Path | None = None) -> list[str]:
+def sheet_words(text: str, path: Path | None = None, ok: frozenset = frozenset()) -> list[str]:
     """명세표에 나가도 되는 시트 글(제외 규칙 적용 뒤)의 한국어 낱말 (조사 뗌, 순서 유지·중복 없음)."""
-    s = strip_indonesian(strip_reasons(strip_private(text)), path)
+    s = strip_foreign(strip_reasons(strip_private(text)), path, ok)
     s = re.sub(r"\d+\s*개", " ", s)
     out: list[str] = []
     for w in re.findall(r"[가-힣]+", s):
@@ -489,9 +609,9 @@ def keep_sheet_words(names: list[str], own: list[list[str]], common: list[str]) 
     return names
 
 
-def clean_name(name: str) -> str:
-    """명세표 품목명 하나: 사적인 글·산정 이유·인도네시아어·조각 구분자 정리."""
-    s = strip_indonesian(strip_reasons(strip_private(name)))
+def clean_name(name: str, ok: frozenset = frozenset()) -> str:
+    """명세표 품목명 하나: 사적인 글·산정 이유·외국어 구간·인도네시아어·조각 구분자 정리."""
+    s = strip_foreign(strip_reasons(strip_private(name)), ok=ok)
     s = re.sub(r"\s+\+\s+", "+", s)   # 품목 하나 안에 ' + '가 있으면 조각 수가 틀어짐
     s = re.sub(r"\(\s*\)", "", s)
     return re.sub(r"\s{2,}", " ", s).strip(" ,/")
@@ -662,9 +782,9 @@ SYSTEM = """너는 호닝(실린더 내경 연마) 임가공 업체 거래명세
 
 
 def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path | None = None,
-                  dims_ok: bool = False) -> str:
+                  dims_ok: bool = False, ok: frozenset = frozenset()) -> str:
     def clean(t):
-        return strip_indonesian(strip_private(t), path)
+        return strip_foreign(strip_private(t), path, ok)
 
     n = len(parts)
     lines = [f"거래처: {row.client or '(미등록)'}", f"품목 수: {n}"]
@@ -789,6 +909,38 @@ class NameWriter:
         self._log(log_call, rec)
         return text or None
 
+    def lang_check(self, text: str, tag: str = "") -> list[str] | None:
+        """품목명에 한국어·숫자·기술 기호(재질·규격·단위)·영문 부품명·품번 외 낱말(인도네시아어 등)이 있으면 그 낱말들.
+        없으면 [], 실패·상한이면 None. ≤200토큰, logs/ai_calls.jsonl source=item_text_lang."""
+        from pricer_ai import log_call
+
+        if not self._reserve():
+            return None
+        msg = (f"거래명세표 품목명: {text}\n\n"
+               "이 품목명에 한국어·숫자·기술 기호(재질·규격·단위 SUS304·Ø·mm·HOLE 등)·영문 부품명·품번이 아닌 낱말"
+               "(예: 인도네시아어 coba, dihoning, tipis)이 있으면 그 낱말만 쉼표로 이어 답하라. 없으면 '없음'만.")
+        rec = {"ts": datetime.now().isoformat(timespec="seconds"), "source": "item_text_lang", "model": MODEL,
+               "tag": tag, "client": tag}
+        try:
+            resp = self._client().messages.create(
+                model=MODEL, max_tokens=MAX_TOKENS, thinking={"type": "disabled"}, output_config={"effort": "low"},
+                system="너는 거래명세표 품목명의 언어를 검사하는 사람이다. 낱말 목록 또는 '없음'만 답한다.",
+                messages=[{"role": "user", "content": msg}])
+        except Exception as e:  # noqa: BLE001
+            rec.update(error=f"{type(e).__name__}: {e}"[:200], cost_usd=0.0)
+            self._log(log_call, rec)
+            return None
+        u = getattr(resp, "usage", None)
+        cost = ((getattr(u, "input_tokens", 0) or 0) * PRICE["input"]
+                + (getattr(u, "output_tokens", 0) or 0) * PRICE["output"]) / 1_000_000
+        answer = next((b.text for b in getattr(resp, "content", []) if getattr(b, "type", "") == "text"), "") or ""
+        rec.update(input_tokens=getattr(u, "input_tokens", 0), output_tokens=getattr(u, "output_tokens", 0),
+                   cost_usd=round(cost, 6), answer=answer.strip()[:200])
+        self._log(log_call, rec)
+        if not answer.strip() or "없음" in answer:
+            return []
+        return [w for w in _ALPHA_RE.findall(answer)]
+
     def _log(self, log_call, rec) -> None:
         try:
             log_call(rec, self.log_path)
@@ -804,6 +956,16 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
 
     cutoff = cutoff or date.today()
     parts = job_items(row.getter())
+    ok = known_words(index) | english_words([row.client])   # 이력 품목명·거래처 영문 낱말은 외국어 아님
+    removed = []
+    for col, text in (("D", row.d), ("E", row.e), ("Q", row.q)):
+        for _, _, seg in foreign_segments(strip_private(text), path, ok):
+            removed.append(seg)
+            logger.info('[품목 제외: ID "{}"] 거래처={} {}열', seg, row.client or "-", col)
+    if removed:   # 뺀 구간에서만 나온 품번 토큰은 품목명에 되살리지 않음
+        kept = " ".join(strip_foreign(strip_private(t), path, ok) for t in (row.d, row.e, row.q))
+        for p in parts:
+            p.tokens = [t for t in p.tokens if t in kept or not any(t in seg for seg in removed)]
     sheet = strip_private(" ".join((row.d, row.e, row.q)))
     fixed: dict[int, str] = {}
     exact_items: list[str] = []
@@ -820,7 +982,7 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
     if len(fixed) == len(parts):
         names, method = [fixed[i] for i in range(len(parts))], "이력"
     elif ai is not None:
-        msg = build_message(row, parts, fixed, refs, path, dims_ok)
+        msg = build_message(row, parts, fixed, refs, path, dims_ok, ok)
         got, error = ai.write(msg, len(parts), tag=row.client, client_name=row.client)
         if got:
             names, method = got, "AI"
@@ -837,16 +999,58 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
         nm = strip_difficulty(nm)
         if not dims_ok:
             nm = strip_dims(nm)
-        nm = enforce(clean_name(nm), p.tokens, p.keywords)
+        nm = enforce(clean_name(nm, ok), p.tokens, p.keywords)
         if getattr(p, "holes", 1) > 1 and i not in fixed:   # 다홀품 + 이력 양식 없음 → '2HOLE 시린더호닝'
             from issuer.excel_upload import hole_name
             nm = hole_name(nm, p.holes)
-        out.append(clean_name(nm) or clean_name(p.default_name) or "시린더호닝")
+        out.append(clean_name(nm, ok) or clean_name(p.default_name, ok) or "시린더호닝")
     # 검사: 시트 D·E·Q의 한국어 낱말이 (제외 규칙에 안 걸리면) 품목명에서 빠지지 않게 — 빠졌으면 끝에 다시 붙임
-    own = [sheet_words(p.plain, path) for p in parts]
-    common = [w for w in sheet_words(" ".join((row.d, row.e, row.q)), path) if not any(w in o for o in own)]
+    own = [sheet_words(p.plain, path, ok) for p in parts]
+    common = [w for w in sheet_words(" ".join((row.d, row.e, row.q)), path, ok) if not any(w in o for o in own)]
     fixed_out = keep_sheet_words(out, own, common)
     if fixed_out != out:
         logger.info("품목명 시트 낱말 보충 거래처={} {!r} → {!r}", row.client or "-", SEP.join(out), SEP.join(fixed_out))
-    out = [clean_name(n) for n in fixed_out]
+    out = [clean_name(n, ok) for n in fixed_out]
+    if ai is not None:
+        out = lang_recheck(out, ai, ok, [t for p in parts for t in p.tokens], row.client)
     return Composed(SEP.join(out), out, method, src, refs, error)
+
+
+def suspect_words(names: list[str], ok: frozenset = frozenset(), tokens=()) -> list[str]:
+    """품목명 속 화이트리스트(TECH_WORDS·이력 영문·거래처 영문·품번 토큰) 밖 알파벳 낱말 — 있을 때만 언어 판정 AI."""
+    toks = {_norm_tok(t) for t in tokens}
+    out = []
+    for nm in names:
+        for w in _alpha_tokens(nm):   # 띄어 쓴 알파벳 낱말만 (STO-401 같은 품번 속 글자는 아님)
+            if _unknown_alpha(w, ok) and w.upper() not in toks and w not in out:
+                out.append(w)
+    return out
+
+
+def _alpha_tokens(text: str) -> list[str]:
+    return [t for t in (x.strip(".:!?'\"()[]/,·;") for x in str(text or "").split()) if t and _ALPHA_WORD_RE.match(t)]
+
+
+def drop_words(name: str, words) -> str:
+    """품목명에서 그 낱말이 든 구간(/·,·괄호 …로 나뉜)을 통째로 뺌."""
+    targets = {w.lower() for w in words}
+    s = name
+    for m in reversed(list(_SEG_RE.finditer(name))):
+        if {w.lower() for w in _alpha_tokens(m.group(0))} & targets:
+            s = s[:m.start()] + " " + s[m.end():]
+    return _tidy(re.sub(r"[(\[]\s*[)\]]", "", s))
+
+
+def lang_recheck(names: list[str], ai: "NameWriter", ok: frozenset, tokens, client: str = "") -> list[str]:
+    """완성된 품목명에 한국어·숫자·기술 기호 외 낱말이 있는지 Haiku 판정 (행당 1회, source=item_text_lang).
+    화이트리스트 밖 알파벳 낱말이 없으면 묻지 않음. AI 가 짚은 낱말 중 화이트리스트 밖인 것만 그 구간째 빼고 다시 정리."""
+    sus = suspect_words(names, ok, tokens)
+    if not sus:
+        return names
+    bad = [w for w in (ai.lang_check(SEP.join(names), tag=client) or []) if any(w.lower() == x.lower() for x in sus)]
+    if not bad:
+        return names
+    new = [clean_name(drop_words(nm, bad), ok) or "시린더호닝" for nm in names]
+    for w in bad:
+        logger.info('[품목 제외: ID "{}"] 거래처={} (언어 판정 AI)', w, client or "-")
+    return new

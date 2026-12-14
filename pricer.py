@@ -64,6 +64,10 @@ class AiUnavailable(Exception):
         self.counted = counted
 
 
+class QuoteDeferred(Exception):
+    """③ 견적서: 그 거래처 견적 캐시가 오늘 것이 아니라 바퀴 끝에 다시 읽음 → 이 행은 이번 바퀴 건너뜀 (시트·DB 그대로)."""
+
+
 HUMAN_KEEP_DAYS = 90  # 이 기간 안의 사람 단가는 재견적 대신 복원 (사양이 같을 때)
 HUMAN_METHODS = ("사람수정", "사람확인")
 
@@ -303,6 +307,8 @@ class Pricer:
         self._price_tables = None
         self._y_touched: set = set()       # 이번 process_job 바퀴에 Y를 다룬 행
         self._y_backfilled: set = set()    # 첫 바퀴 Y 채우기를 마친 탭 (key, 견적 탭 여부)
+        self.quote_sync = None             # gyeongri.quotes_sync.QuoteSync (agent run 이 붙임) — ③ 캐시 다시 읽기 요청
+        self._quote_judge = None
 
     def price_tables(self, scfg: dict):
         """구글 시트 단가표 (price_sheet.PriceTables — 5분 캐시, 실패 시 지난 캐시 → xlsx 예비)."""
@@ -708,6 +714,8 @@ class Pricer:
         from pricer_job import M_PENDING, quote_ladder
 
         q = quote_ladder(inp, index, cutoff)
+        if q.method == M_PENDING and q.no_history and (got := self.quote_from_quotes(inp, max_conf, rx)):
+            return got
         if q.method == M_PENDING:
             head = f"{q.tag} 미결" if q.tag else "미결"   # 운영자 지시 행 → '[지시] 미결 | …'
             if self.dry_run:  # 시트에 안 쓰면 다음 바퀴에 또 미결 → 매 바퀴 API 비용. dry-run은 호출 안 함
@@ -733,16 +741,73 @@ class Pricer:
             return price, q.label(), ST_QUOTED, q.method, q.confidence
         return price, f"{gagyeon_tag(q.confidence)} {q.label()}", ST_CHECK, q.method, q.confidence or ""
 
+    def quote_judge(self):
+        """③ 2차 판정 AI (quote_price.QuoteJudge, claude-haiku-5-5). dry-run 이면 None (1차만)."""
+        if self.dry_run:
+            return None
+        if self._quote_judge is None:
+            from quote_price import QuoteJudge
+            self._quote_judge = QuoteJudge()
+        return self._quote_judge
+
+    def quote_from_quotes(self, inp, max_conf=None, rx=None, use_ai: bool = True):
+        """③ 같은 거래처 6개월 내 견적서 유사품 → (단가, 산출근거, 상태, method, conf) 또는 None (④로).
+        1차(동일품 규칙) 일치 = high, 2차(Haiku '같다') = mid. 상한(max_conf·레이덱스)이 있으면 그 아래로 — 확인 흐름은 그대로.
+        1차 실패 + 그 거래처 캐시가 오늘 것 아님 + 바퀴 끝 sync 가능 → QuoteDeferred (이 행은 다음 바퀴에)."""
+        import quote_price
+
+        if not inp.client or self.con is None:
+            return None
+        try:
+            hit = quote_price.find(self.con, inp, None, use_ai=False)
+            if hit is None and self.quote_sync is not None and self.quote_sync.want(inp.client, inp.reg_no):
+                logger.info("견적서 캐시가 오늘 것 아님 거래처={} → 바퀴 끝에 그 거래처 견적서 다시 읽고 다음 바퀴에 견적",
+                            inp.client)
+                raise QuoteDeferred(inp.client)
+            if hit is None and use_ai:
+                hit = quote_price.find(self.con, inp, self.quote_judge(), use_ai=True)
+        except QuoteDeferred:
+            raise
+        except Exception:  # noqa: BLE001 — 견적서 때문에 견적이 막히면 안 됨 (④로)
+            logger.exception("견적서 유사품 찾기 실패 거래처={} → 논리 산출", inp.client)
+            return None
+        if hit is None:
+            return None
+        ql, how = hit
+        conf = "high" if how == "1차" else "mid"
+        caps = [c for c in (max_conf, RAYDEX_MAX_CONF if rx else None) if c]
+        if caps:
+            cap = min(caps, key=lambda c: CONF_RANK[c])
+            conf = cap if CONF_RANK[conf] > CONF_RANK[cap] else conf
+        body = (f"{quote_price.tag(ql)} {quote_price.M_QUOTE} | {how} {quote_price.desc(ql)}"
+                + (" (같은 물건 — AI 판정)" if how == "2차" else "") + f" | {conf}")
+        logger.info("견적서 유사품({}) 거래처={} {} {} {:,}원", how, inp.client, ql.quote_no, ql.quote_date, ql.unit_price)
+        if conf == "high":
+            return ql.unit_price, body, ST_QUOTED, quote_price.M_QUOTE, conf
+        return ql.unit_price, f"{gagyeon_tag(conf)} {body}", ST_CHECK, quote_price.M_QUOTE, conf
+
     def quote_job_multi(self, inp, segs, index, cutoff, rx=None, max_conf=None) -> tuple[str, str, str, str, str]:
         """다품목 한 행 (E에 '+'로 품목 여럿, 3개까지): 품목마다 사다리, 미결 품목은 Claude 한 번 호출로 함께.
         단가 칸 '60000/55000/50000'(품목 순서), 산출근거 '다품목 3품목: ① … ② … ③ …'.
         모든 품목이 high → 견적완료. 하나라도 mid/low → '[가견적-최저]' + 견적확인필요 (산출근거 머리에 어느 품목이 왜인지).
         한 품목이라도 단가를 못 내면 단가 비우고 견적확인필요. max_conf: 줄 전체 상한 (보류-미등록 가견적 → mid)."""
         from pricer_ai import AiError
-        from pricer_job import M_DIRECTIVE, M_PENDING, quote_ladder
+        from pricer_job import M_DIRECTIVE, M_PENDING, Quote, quote_ladder
 
         n = len(segs)
         qs = [quote_ladder(s, index, cutoff) for s in segs]
+        for i, q in enumerate(qs):   # ③ 견적서 — 다품목은 1차(동일품 규칙)만, 캐시 다시 읽기 요청 없음
+            if q.method == M_PENDING and q.no_history and inp.client and self.con is not None:
+                import quote_price
+                try:
+                    hit = quote_price.find(self.con, segs[i], None, use_ai=False)
+                except Exception:  # noqa: BLE001
+                    logger.exception("견적서 유사품 찾기 실패 (다품목) 거래처={}", inp.client)
+                    hit = None
+                if hit is not None:
+                    ql, _ = hit
+                    qs[i] = Quote(quote_price.M_QUOTE, ql.unit_price, "high", quote_price.desc(ql),
+                                  tag=quote_price.tag(ql))
         pending = [i for i, q in enumerate(qs) if q.method == M_PENDING]
         for i in pending:  # 레이덱스 유사품 품목 → AI 프롬프트 그 품목 줄에 참고 문구
             if rx and rx[i]:
@@ -1155,6 +1220,8 @@ class Pricer:
                     inp.change_note = rq["note"] + (f" (변경 전 견적 {_fmt_won(old)}원)" if old else "")
                 try:
                     price, basis, new_status, method, conf = self.quote_job_row(inp, index, cutoff)
+                except QuoteDeferred:
+                    continue   # 바퀴 끝 견적서 sync 뒤 다음 바퀴에 (시트·DB·상태 그대로)
                 except AiUnavailable as e:
                     counts["AI건너뜀"] += 1
                     if not self.ai_skip(r, label, rownum, inp.client or cell(row, "client"), e) or ai_retry:

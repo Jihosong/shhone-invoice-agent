@@ -664,3 +664,100 @@ def cmd_print_test() -> int:
     print(f"인쇄 {'성공' if w.ok else '실패(' + w.reason + (' / ' + err if err else '') + ')'} — {w.summary()}")
     print("종이 네 가장자리에 처음 보이는 숫자 = 그쪽이 잘린 mm. 내용을 옮기려면 sheets.yaml gyeongri.print_margin_mm")
     return 0 if w.ok else 1
+
+
+# ---------------------------------------------------------------- 견적서 (읽기 전용)
+def cmd_quotes_sync(months: int = 6, client: str | None = None, dry_run: bool = False) -> int:
+    """경리나라 거래처 → 견적서 목록(최근 months달)을 읽어 quotes·quote_items 에 (견적서는 읽기만 — 만들기·수정·삭제·
+    복사·인쇄 없음). 화면 글자 logs/web_quote_list_<시각>.txt · 응답 logs/quote_list_api_<시각>.json.
+    목록 구조를 못 알아보면(견적번호 줄 0) DB 를 바꾸지 않고 종료 코드 1. dry_run: DB 사본에만 해 보고 숫자만."""
+    from gyeongri import quotes_sync as qs
+    from gyeongri.web import GyeongriWeb, StepResult, headless_session
+
+    if headless_session():
+        print(_no_screen("gyeongri quotes sync"))
+        return 1
+    cfg = _cfg()
+    qcfg = (cfg.get("gyeongri") or {}).get("quote_list") or {}
+    start, end = qs.since_of(months=months), date.today().isoformat()
+    web = GyeongriWeb()
+    details: dict[str, list[dict]] = {}
+    try:
+        res = web.open()
+        if res.ok:
+            res = web.ensure_logged_in()
+        if not res.ok:
+            print(f"실패 [{res.data.get('step', '')}] {res.note} {res.screenshot}")
+            return 1
+        got = web.read_quote_list(start, end, qs.LOG_DIR)
+        if isinstance(got, StepResult):
+            print(f"실패 [{got.data.get('step', '')}] {got.note}")
+            return 1
+        print(f"견적서 화면 기록 {got['dump']}")
+        print(f"받은 응답 {len(got['responses'])}개 → {got['api']}")
+        print(f"기간: {got['period']} · 목록 프레임: {got['frame'].url if got['frame'] is not None else '(못 찾음)'}")
+        parsed = qs.parse_list(got["rows"], got["responses"], qcfg.get("fields"), qcfg.get("item_fields"))
+        if not parsed["quotes"]:
+            print("견적번호(예 20261214-D001) 줄을 못 찾음 — 화면 구조 확인 필요. DB 안 바꿈 (위 화면 기록·응답 파일 확인)")
+            return 1
+        print("목록 칸 (추정 — sheets.yaml gyeongri.quote_list.fields 로 고정 가능): "
+              + ", ".join(f"{k}={v or '-'}" for k, v in parsed["keys"].items()))
+        detail_api = qcfg.get("detail_api") or ""
+        if detail_api and got["frame"] is not None:   # 사람이 덤프를 보고 적어 둔 읽기 API 만
+            if client:
+                con0 = _db()
+                reg0 = qs.resolve_reg(con0, client)
+                keys0 = qs.client_names(con0, client, reg0)
+            for no, raw in parsed["raw"].items():
+                q = parsed["quotes"][no]
+                if q["quote_date"] < start or (client and not qs.same_client(q, reg0, keys0)):
+                    continue
+                _progress_safe("견적서 상세")
+                query = {k: (str(v).format(**raw) if isinstance(v, str) else v)
+                         for k, v in (qcfg.get("detail_query") or {}).items()}
+                status, text = web.post_json(got["frame"], detail_api, query)
+                try:
+                    details[no] = qs.items_from_detail(json.loads(text), qcfg.get("item_fields"))
+                except ValueError:
+                    details[no] = []
+                web.pause()
+        elif not parsed["items"]:
+            print("품목(품목·규격·수량·단가·비고)은 목록 응답에 없음 — 상세는 열지 않음(추측 클릭 안 함). "
+                  "응답 파일에서 상세 읽기 API 를 찾아 sheets.yaml gyeongri.quote_list.detail_api 에 적어야 품목이 들어옴")
+    finally:
+        web.detach()
+    con = _db()
+    target = con
+    if dry_run:
+        target = sqlite3.connect(":memory:")
+        con.backup(target)
+    st = qs.merge(target, parsed, details, months=months, client=client,
+                  complete=bool(got["period_ok"]) and not client)
+    print(qs.summary_line(st, dry_run))
+    for no, q in list(parsed["quotes"].items())[:5]:
+        its = details.get(no) or parsed["items"].get(no) or []
+        print(f"  예) {no} {q['quote_date']} {q['client']} {q['reg_no']} 합계 {q['total'] or 0:,} 품목 {len(its)}줄"
+              + (f" — {its[0]['item']} {its[0]['spec']} {its[0]['unit_price'] or 0:,}" if its else ""))
+    return 0
+
+
+def cmd_quotes_find(client: str, query: str = "") -> int:
+    """그 거래처(정식명·별칭·사업자번호)의 6개월 내 견적 품목·단가·일자 (DB 만 — 경리나라 안 엶)."""
+    from gyeongri import quotes_sync as qs
+    con = _db()
+    rows = qs.find_items(con, client, query)
+    if not rows:
+        print(f"'{client}' 6개월 내 견적 품목 없음" + (f" (검색어 '{query}')" if query else ""))
+        return 0
+    for line in qs.format_items(rows):
+        print(line)
+    print(f"{len(rows)}줄")
+    return 0
+
+
+def _progress_safe(what: str) -> None:
+    try:
+        import hangwatch
+        hangwatch.progress(what)
+    except Exception:  # noqa: BLE001
+        pass

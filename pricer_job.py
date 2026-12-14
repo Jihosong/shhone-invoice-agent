@@ -151,6 +151,7 @@ class Quote:
     cost_usd: float = 0.0   # B단계 API 비용
     directive: str = ""   # 운영자 지시문 (D·Q) — 미결이면 B단계 프롬프트 맨 위에 최우선으로
     tag: str = ""         # 산출근거 본문 맨 앞: '[지시]' / 계산 못 한 지시 '[지시: cm²당 20원 — 기장 없음]'
+    no_history: bool = False   # 미결 이유가 '사전단가·동일품 없음' (지시·인도네시아어 단가 메모·동일품 미확정 아님) — ③ 견적서 대상
 
     def label(self) -> str:
         """산출근거 본문 '[tag] method | basis | conf' (블록태그·가견적 태그는 pricer가 앞에 붙임)."""
@@ -779,4 +780,4 @@ def quote_ladder(inp: JobInput, index: LineIndex, cutoff_date: date, exclude_ids
         return Quote(M_PENDING, basis="인도네시아어 추가 지시 — AI 해석 (" + ", ".join(h.ko for h in notes) + ")",
                      hint=refs)
     return (quote_same_item(inp, index, cutoff_date, exclude_ids)
-            or Quote(M_PENDING, basis="사전단가·동일품 없음"))
+            or Quote(M_PENDING, basis="사전단가·동일품 없음", no_history=True))

@@ -32,6 +32,8 @@
     scripts/desktop_run.bat <위 인자…>  # SSH(화면 없음)에서 화면 필요 명령을 데스크톱 세션에서 실행·출력·종료 코드
     python agent.py gyeongri sync [--days 62] [--clients-only|--no-clients] [--dry-run]
         # 올린 명세표를 번호로 다시 찾아 지금 거래일·합계 기록 (import 전에 자동) + 거래처조회 → clients 보강
+    python agent.py gyeongri quotes sync [--months 6] [--client 이름] [--dry-run]  # 견적서 목록 → DB (읽기 전용)
+    python agent.py gyeongri quotes find <거래처> [검색어]  # 그 거래처 6개월 내 견적 품목·단가·일자 (DB 만)
     python agent.py gyeongri print <번호…>   # 명세표 인쇄(기본 프린터·대기열 확인) → 초록·명세표인쇄완료(AI) (데스크톱 세션)
     python agent.py gyeongri print-test     # 여백 눈금 시험지 1장 + 거래처명 스탬프 (print_margin_mm·stamp 로 조정)
     python agent.py gyeongri stamp-sample [pdf] [--name 이름]  # 인쇄 없이 스탬프 사본 + data/probe/stamp_sample.png
@@ -215,6 +217,11 @@ def _run_loop(args: argparse.Namespace) -> None:
     cycles = 0
     import unreg_sync
     unreg = unreg_sync.UnregSync()
+    from gyeongri import quotes_sync
+    qauto = bool(((cfg.get("gyeongri") or {}).get("quote_list") or {}).get("auto", False))
+    quotes = quotes_sync.QuoteSync(getattr(w, "con", None), enabled=qauto and not args.dry_run)
+    if p is not None:
+        p.quote_sync = quotes   # pricer: 동일품 이력 없음 + 캐시가 오늘 것 아님 → 그 거래처만 바퀴 끝에 다시 읽기 (그 행은 한 바퀴 미룸)
     import month_end
     monthly = month_end.MonthEndWatch(cfg) if "pipe" in (cfg.get("sheets") or {}) else None
     import stock
@@ -244,6 +251,7 @@ def _run_loop(args: argparse.Namespace) -> None:
             hangwatch.progress("재고 차감 끝")
         if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 같은 행에 신규 0곳 2회 연속이면 2시간·문자 1통) → 다음 바퀴에 해제
             unreg.maybe_run(w.snapshots)
+            quotes.maybe_run()   # 견적서: 하루 1회 전체(재시작 뒤 첫 바퀴) + 요청된 거래처만 — 30분에 최대 1회 (gyeongri.lock)
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
         notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약
         hangwatch.round_done()  # 감시견 + data/heartbeat.json (status '마지막 바퀴 완료')
@@ -623,6 +631,16 @@ def cmd_gyeongri_sync(args: argparse.Namespace) -> None:
                           dry_run=args.dry_run))
 
 
+def cmd_gyeongri_quotes(args: argparse.Namespace) -> None:
+    import sys
+
+    from gyeongri import cli
+
+    if args.quotes_cmd == "sync":
+        sys.exit(cli.cmd_quotes_sync(args.months, args.client, args.dry_run))
+    sys.exit(cli.cmd_quotes_find(" ".join(args.client), " ".join(args.query or [])))
+
+
 def cmd_gyeongri_print(args: argparse.Namespace) -> None:
     import sys
 
@@ -906,6 +924,17 @@ def main() -> None:
     p_gys.add_argument("--days", type=int, default=62, help="최근 며칠 안에 올린 것 (기본 62)")
     p_gys.add_argument("--probe-clients", action="store_true", help="거래처조회 화면 조사만 (덤프·응답 저장, 읽기 전용)")
     p_gys.set_defaults(func=cmd_gyeongri_sync)
+    p_gq = p_gy.add_parser("quotes", help="견적서 (읽기 전용 — 만들기·수정·삭제·인쇄 없음)").add_subparsers(
+        dest="quotes_cmd", required=True)
+    p_gqs = p_gq.add_parser("sync", help="거래처 → 견적서 목록을 읽어 quotes·quote_items 에 (화면 글자 logs/web_quote_list_*)")
+    p_gqs.add_argument("--months", type=int, default=6, help="최근 몇 달 (기본 6)")
+    p_gqs.add_argument("--client", help="그 거래처 견적만 저장 (이름·사업자번호)")
+    p_gqs.add_argument("--dry-run", action="store_true", help="DB 사본에만 해 보고 숫자만")
+    p_gqs.set_defaults(func=cmd_gyeongri_quotes)
+    p_gqf = p_gq.add_parser("find", help="그 거래처 6개월 내 견적 품목·단가·일자: find <거래처> [검색어] (DB 만)")
+    p_gqf.add_argument("client", nargs=1)
+    p_gqf.add_argument("query", nargs="*")
+    p_gqf.set_defaults(func=cmd_gyeongri_quotes)
     p_env = sub.add_parser("envelope", help="택배 봉투 (봉투 프린터 큐)").add_subparsers(dest="envelope_cmd", required=True)
     p_envt = p_env.add_parser("test", help="A4 좌표 시험지: 10mm 눈금·20mm 좌표·지금 origin 봉투 자리·견본 내용")
     p_envt.add_argument("--size", help="가로x세로 mm (기본 envelope.size_mm, 예 220x105)")
@@ -956,6 +985,9 @@ def gyeongri_lock_owner(args: argparse.Namespace) -> str | None:
     """이 명령이 경리나라를 쓰면 잠금 owner 이름('cli gyeongri upload'), 아니면 None."""
     if args.command == "gyeongri" and getattr(args, "gyeongri_cmd", None) in GY_LOCK_CMDS:
         return f"cli gyeongri {args.gyeongri_cmd}"
+    if (args.command == "gyeongri" and getattr(args, "gyeongri_cmd", None) == "quotes"
+            and getattr(args, "quotes_cmd", None) == "sync"):   # quotes find 는 DB 만
+        return "cli gyeongri quotes sync"
     if (args.command == "outbox" and getattr(args, "action", None) == "archive" and getattr(args, "files", None)
             and not getattr(args, "no_file", False)):
         return "cli outbox archive"

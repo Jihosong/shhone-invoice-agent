@@ -10,6 +10,7 @@ shhone-invoice-agent/
 ├── clients_cli.py        # 거래처 별칭표 검사·후보 제안·마스터 검색
 ├── watcher.py            # 구글시트 감시
 ├── pricer.py             # 단가 산출
+├── quote_price.py        # 단가 ③ 같은 거래처 6개월 내 견적서 유사품 (동일품 규칙 → Haiku 판정)
 ├── pipe_rules.py         # 호닝파이프 단가 규칙 (config/pipe_rules.yaml — 견적·월말 결산 공용)
 ├── month_end.py          # 호닝파이프 월말 결산 (Q1 체크 → 거래명세표 PDF·삼화연마 경리나라 등록)
 ├── stock.py              # 호닝파이프 재고 자동 차감 (절단완료 → 재고현황 C 차감·최소재고 경고)
@@ -27,6 +28,7 @@ shhone-invoice-agent/
 │   ├── check.py          # agent.py gyeongri check (타당성 확인)
 │   ├── statements.py     # 업로드 대조·저장 결과 해석·중복 판단·색 매핑 (순수 로직)
 │   ├── record.py         # 업로드 성공 뒤 DB·시트·파일 이동
+│   ├── quotes_sync.py    # 견적서 목록 읽기(읽기 전용) → quotes·quote_items, 하루 1회·거래처별 자동 sync
 │   └── cli.py            # agent.py gyeongri upload / find / color / manager / status
 ├── issuer/
 │   ├── excel_upload.py   # 엑셀일괄등록 파일 만들기
@@ -201,6 +203,21 @@ AI를 부르면 프롬프트에 `※ 레이덱스 유사품: 과거 단가 150,0
   일치 또는 별칭 일치(앞부분 일치·동명 보류는 안 함)로 정식명·사업자번호를 채운다 — 매 pricer 바퀴·`clients add`·
   import 때. `clients add`는 `미등록 거래처 학습 줄 연결: N줄 (남은 미연결 M줄)`을 출력.
   그 행 자체도 거래처가 풀리면 사람이 정한 단가로 `견적완료(사람수정/사람확인)`(AI 재호출 없음).
+### 견적서 참조 단가 (③ — gyeongri/quotes_sync.py · quote_price.py)
+임가공 단가 우선순위: ① D열 사람 단가(사전단가) → ② 같은 거래처 동일품 거래 이력 → ③ 같은 거래처 6개월 내 경리나라
+견적서 유사품 → ④ 논리 산출(AI). ③은 동일품 이력이 전혀 없을 때만(지시·인도네시아어 단가 메모·동일품 미확정은 ④).
+같은 거래처(사업자번호, 없으면 정식명·client_name_aliases 옛 이름) 견적만 — 다른 거래처 견적은 절대 안 씀.
+1차 동일품 규칙(구경·공차·치대·기장, 수량 무시) 일치 → high(견적완료), 2차 Haiku '같은 물건' → mid(견적확인필요),
+행당 1회·source=quote_match. 산출근거 앞 `[견적서 20261214-D001 2026-12-14 130,000 적용 / 5개인 경우]`(비고 그대로).
+다품목 행은 1차만. 견적서는 **읽기만** — 화면 조작은 메뉴(거래처 → 견적서)와 거래명세표 목록과 같은 기간 칸뿐.
+- `agent.py gyeongri quotes sync [--months 6] [--client 이름] [--dry-run]` — 화면 글자 `logs/web_quote_list_<시각>.txt`,
+  응답 `logs/quote_list_api_<시각>.json`. 견적번호 줄을 못 찾으면 DB 안 바꾸고 종료 코드 1. 품목은 목록 응답에 있거나
+  `gyeongri.quote_list.detail_api`(읽기 API, 덤프 확인 후 적음)가 있을 때만.
+- `agent.py gyeongri quotes find <거래처> [검색어]` — 6개월 내 견적 품목·단가·일자 (DB만).
+- 자동(`gyeongri.quote_list.auto: true`일 때만, 기본 꺼짐): 하루 1회 전체(오늘 아직이면 — 매일 06:00 재시작 뒤 첫 바퀴) +
+  ③에서 '동일품 이력 없음 + 그 거래처 캐시가 오늘 것 아님'이면 그 행을 한 바퀴 미루고 바퀴 끝에 그 거래처만. 30분에 최대 1회,
+  같은 거래처는 하루 한 번, gyeongri.lock(바쁘면 다음 바퀴).
+
 ### 호닝파이프 단가표 (구글 시트)
 원본은 구글 시트 `sheets.pipe.price_sheet_id` (탭 `삼화호닝` / `대성연마/삼화연마` / `한국유압/영성기공`, 1행 제목·2행 머리글·3행부터).
 세 탭을 API 한 번으로 읽고 5분 캐시. 읽기 실패면 지난 캐시 → 그것도 없으면 `data/price_table.xlsx` 예비(WARNING 1줄).

@@ -48,3 +48,13 @@ terms:
 # 해석은 없지만 인도네시아어로 알아볼 단어 (명세표에서 지울 때 앞뒤 말까지 함께 지우려고). 필요하면 추가
 words: [ini, itu, yang, ke, di, untuk, lagi, harus, jangan, pakai, bisa, ukuran, sama, beda, panjang, semua,
         nanti, mau, ada, atau, juga, sesuai, lubang, pas, kasih, buat, sedikit, lebih, kurang, baru, lama]
+
+# 품목명(Y열) 차단 낱말 — D·E·Q를 줄바꿈·/·,·'·'·;·괄호로 나눈 구간에 이 낱말이 하나라도 있으면(대소문자 무시,
+# di-·-nya·-kan 붙은 꼴 포함) 그 구간 전체(숫자·Ø치수 포함)를 품목명에서 뺀다 (item_text.foreign_segments).
+# 'honing' 은 단독이면 빼지 않으므로 넣지 않음 (dihoning 만).
+stop_words: [coba, dihoning, mendekati, jangan, halus, saja, mau, ambil, selesai, harus, depan, belakang, cek, angka,
+             sekarang, dan, makan, berapa, kasih, tahu, saya, kita, bisa, tidak, sudah, belum, dulu, lagi, sampai,
+             tunggu, pakai, ukuran, lubang, panjang, pendek, besar, kecil, atas, bawah, kiri, kanan, tengah, satu, dua,
+             tiga, bagian, barang, kerja, lihat, pelan, cepat, tanya, potong, bersih, kotor, rusak, ganti, baru, lama,
+             sama, beda, lebih, kurang, masuk, keluar, tolong, nanti, besok, hari, ini, itu, yang, untuk, dengan, juga,
+             karena, kalau, boleh, jadi, taruh, simpan, ukur, gauge, cuci, oli]
