@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from loguru import logger
 
-from cert import CertError, align, clients, forms, sheetrows, values
+from cert import CertError, align, clients, forms, products, sheetrows, values
 from cert.vision import CONF_OK, INK_MIN, Cell
 
 HEAD_INHERIT = ("client", "in_y", "in_m", "in_d", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
@@ -31,10 +31,15 @@ class Page:
     ink: dict[str, float] = field(default_factory=dict)
     crop: dict[str, np.ndarray] = field(default_factory=dict)
     inherited: set[str] = field(default_factory=set)   # 앞 장 값을 물려받은 칸
+    filled: set[str] = field(default_factory=set)      # 빈 칸을 규칙으로 채운 칸 (나까조·해길)
+
+    def empty(self, fid: str) -> bool:
+        """정말 안 쓴 칸 (글씨가 있는데 못 읽은 칸은 아님)."""
+        return not self.text.get(fid) and self.ink.get(fid, 0) < INK_MIN
 
     def low(self, fid: str) -> str:
         """읽기 자체가 미심쩍은 이유 ('' = 괜찮음)."""
-        if fid in self.inherited or fid not in self.crop:
+        if fid in self.inherited or fid in self.filled or fid not in self.crop:
             return ""
         if self.conf[fid] < CONF_OK:
             return "판독 확신 낮음"
@@ -66,6 +71,7 @@ class Report:
     tiles: list[Tile]
     source_pages: list[int]
     notes: list[str] = field(default_factory=list)
+    mismatch: str = ""        # 제빙기 품목표와 안 맞을 때 보낼 문자 (나까조·해길)
 
     @property
     def checks(self) -> list[str]:
@@ -145,6 +151,14 @@ def inherit(pages: list[Page]) -> None:
         last[p.kind] = p
 
 
+def default_tol(pages: list[Page]) -> None:
+    """나까조·해길: 공차 괄호가 비었으면 기본값. 조도·각도 괄호는 비운 채로 둠 (추측 안 함)."""
+    for p in pages:
+        if p.kind in products.NAMES and p.empty("tol_hint"):
+            p.text["tol_hint"], p.conf["tol_hint"] = products.DEFAULT_TOL, 1.0
+            p.filled.add("tol_hint")
+
+
 def limits(p: Page, angle_spread=5) -> dict:
     """그 쪽의 공차·조도·각도 기준 (힌트 → 없으면 규격 글)."""
     t = p.text
@@ -221,7 +235,21 @@ class Builder:
         body = self.numbered(lim) if self.kind in forms.ROWS else self.single(lim)
         pages = [{**self.head, **b} for b in body] or [dict(self.head)]
         return Report(self.kind, self.client, day, self.number(day), self.row_id, pages, self.tiles,
-                      [p.no for p in self.pages], self.notes)
+                      [p.no for p in self.pages], self.notes, self.product_check(lim, body))
+
+    def product_check(self, lim: dict, body: list[dict]) -> str:
+        """나까조·해길: 제빙기 품목표 대조. 각도 괄호가 비었으면 첫 줄 각도로. 표를 못 읽어도 성적서는 만듦."""
+        if self.kind not in products.NAMES:
+            return ""
+        t = self.first.text
+        ra = (values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
+        angle = t.get("ang_hint") or (body[0].get("r1_ang", "") if body else "")
+        try:
+            return products.mismatch(self.kind, products.Written(lim["tol"], angle, ra, t.get("spec", ""),
+                                                                 t.get("note", "")))
+        except Exception:  # noqa: BLE001 — 알림용 대조라 막지 않음
+            logger.exception("제빙기 품목표 대조 실패 — 건너뜀")
+            return ""
 
     def number(self, day: date) -> str:
         tail = self.row_id[:6].upper()
@@ -331,6 +359,10 @@ class Builder:
                     why = "숫자 아님"
                 if n == 1:
                     self.head[fid] = shown
+                if fid in p.filled:
+                    own = values.parse_tol(p.text.get("spec")).base
+                    if own is not None and own != lim["tol"].base:
+                        why = f"괄호가 비어 기본값 — 규격 Ø{values.plain(own)} 와 다름"
                 label = f["label"] if n == 1 else f"{n}장째 {f['label']}"
                 self.add(p, fid, label, shown, why)
         if self.kind == "T" and lim["tol"].base is None:
@@ -342,6 +374,7 @@ class Builder:
     def measure(self, p: Page, fid: str, typ: str, lim: dict, label: str, first: bool = False) -> str:
         """칸 하나 정규화 + 범위 검사 → 제출용 글자 (검토 칸도 추가)."""
         raw, tol = p.text.get(fid, ""), lim["tol"]
+        copied = fid in p.filled          # 첫 줄을 따라 채운 칸 — 확인은 첫 줄에서 한 번만
         if typ == "dev":
             base, text = tol.base, tol.base_text
             if base is None and self.own_base:
@@ -356,7 +389,7 @@ class Builder:
         why = v.problem
         if not why and any(values.outside(n, *rng) for n in v.nums):
             why = "범위 밖 " + "~".join("" if r is None else values.plain(r) for r in rng)
-        self.add(p, fid, label, v.text, why)
+        self.add(p, fid, label + (" (첫 줄과 같음)" if copied else ""), v.text, "" if copied else why)
         return v.text
 
     def find_base(self, pages: list[Page]) -> None:
@@ -385,6 +418,9 @@ class Builder:
                 meas = [k for k in ids if not k.endswith("_tag")]
                 if any(p.text.get(k) or p.ink.get(k, 0) >= INK_MIN for k in meas):
                     rows.append((p, i, ids))
+        if self.kind in products.NAMES:
+            for part in ("tol", "ang"):
+                self.fill_down(rows, part)
         tags = self.tags(rows) if self.kind == "T" else []
         per, out = forms.ROWS[self.kind], []
         for n, (p, i, ids) in enumerate(rows, 1):
@@ -406,6 +442,18 @@ class Builder:
                         label = f"조도 {n}행" if part == "ra" else f"조도 {n}-{part[2:]}"
                 out[-1][new] = self.measure(p, fid, p.layout["fields"][fid]["type"], lim, label, new == "r1_X_A")
         return out
+
+    @staticmethod
+    def fill_down(rows, part: str) -> None:
+        """나까조·해길은 한 성적서에 품목 하나: 공차·각도를 첫 줄에만 썼으면 쓴 줄 모두 같은 값.
+        아래 줄에 하나라도 썼으면(못 읽은 글씨 포함) 줄마다 잰 것으로 보고 그대로 둠. 조도에는 안 씀."""
+        ids = [(p, f"r{i}_{part}") for p, i, _ in rows]
+        if len(ids) < 2 or not ids[0][0].text.get(ids[0][1]) or not all(p.empty(fid) for p, fid in ids[1:]):
+            return
+        value = ids[0][0].text[ids[0][1]]
+        for p, fid in ids[1:]:
+            p.text[fid], p.conf[fid] = value, 1.0
+            p.filled.add(fid)
 
     def tags(self, rows) -> list[tuple[str, str]]:
         """태승 TAG: 비었거나 1,2,3… 순번이면 장을 넘어 #1…로 다시 매김. 그 밖(제품 고유 번호)은 쓴 그대로."""
@@ -442,6 +490,7 @@ def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=N
     day = scan_day(path)
     pages = read_pages(path, vision, progress)
     inherit(pages)
+    default_tol(pages)
     used: set[str] = set()
     out = []
     for g in group(pages):

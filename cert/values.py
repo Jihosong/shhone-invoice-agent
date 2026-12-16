@@ -179,6 +179,9 @@ def num_value(text, base: Decimal | None = None) -> Val:
         return Val(f"{'Ø' if t.startswith('Ø') else ''}{m.group(1)} {m.group(2).replace('|', '+')}{m.group(3)}",
                    (_sgn(m.group(2), m.group(3)),) if base is None or dec(m.group(1)) == base else (),
                    "" if base is None or dec(m.group(1)) == base else f"기준값 {m.group(1)} ≠ {plain(base)}")
+    if "~" in t and (tol := parse_tol(t)).lo is not None:           # '+0~+0.05' 처럼 편차를 범위로 쓴 것
+        bad = base is not None and tol.base is not None and tol.base != base
+        return Val(s, () if bad else (tol.lo, tol.hi), f"기준값 {tol.base_text} ≠ {plain(base)}" if bad else "")
     if not _SIGNED_RE.match(t.removeprefix("Ø")):
         return Val(s, problem="숫자 아님")
     d, _, why = split_dev(t, base)
@@ -216,6 +219,8 @@ def shape_ok(typ: str, text) -> bool:
     if s in ("", NA):
         return True
     t = tight(s)
+    if typ == "num" and "~" in t:
+        return parse_tol(t).lo is not None
     if typ in ("num", "dev"):
         return bool(_FULL_RE.match(t) or _SIGNED_RE.match(t.removeprefix("Ø").replace("±", "")))
     if typ == "ra":

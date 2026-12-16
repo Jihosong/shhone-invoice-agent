@@ -166,6 +166,9 @@ class CertWatch:
                 raise
         logger.info("성적서 {} → {}", path.name, ", ".join(r.base_name for r in reports))
         self.send(message(reports))
+        odd = list(dict.fromkeys(r.mismatch for r in reports if r.mismatch))
+        if odd:
+            self.send(" / ".join(odd))
         return reports
 
     def fail(self, path: Path, why: str) -> None:

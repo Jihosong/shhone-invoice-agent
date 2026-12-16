@@ -67,6 +67,8 @@ def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items
             print(f"  {t.label:<14} {' '.join(t.value.split()) or '(빈칸)'}" + (f"   [확인] {t.reason}" if t.reason else ""))
         for n in r.notes:
             print("  · " + n)
+        if r.mismatch:
+            print("  ! " + r.mismatch)
         pdf, jpg = output.write(r, folder)
         print(f"  확인 {len(r.checks)}칸\n  검토 {jpg}\n  미리보기 {pdf}")
     print(f"AI {vision.calls}회 ${vision.cost:.4f}")

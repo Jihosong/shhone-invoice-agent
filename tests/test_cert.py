@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import notifier
 import watcher
-from cert import CertError, align, cli, clients, forms, output, reader, sheetrows, store, values, watch
+from cert import CertError, align, cli, clients, forms, output, products, reader, sheetrows, store, values, watch
 from cert.vision import CONF_OK, INK_MIN, CertVision, VisionError, montage
 
 DAY = date(2026, 12, 16)
@@ -98,15 +98,15 @@ def master(*names, aliases=None):
 
 MASTER = ("주식회사 해길상사", "태승기계", "코리아 나까조(주)", "씨에스엠", "대한정밀", "(주)한빛유압기계")
 DATES = {"in_y": "2026", "in_m": "12", "in_d": "14", "insp_y": "2026", "insp_m": "12", "insp_d": "16"}
-HH = {**DATES, "spec": "Ø45.43 +0~+0.05", "qty": "500개", "tol_hint": "45.43 +0~+0.05", "ra_lo": "1.5", "ra_hi": "1.9",
+HH = {**DATES, "spec": "Ø45.43 +0~+0.05", "qty": "500개", "tol_hint": "45.43 +0~+0.05", "ra_lo": "1.7", "ra_hi": "2.0",
       "ang_hint": "25"}
 
 
 def h_rows(n, start=1):
     out = {}
     for i in range(start, start + n):
-        out.update({f"r{i}_tol": f"+0.0{i}" if i < 6 else "+0.01", f"r{i}_ra1": "1.6", f"r{i}_ra2": "1.7",
-                    f"r{i}_ra3": "1.8", f"r{i}_ang": "25"})
+        out.update({f"r{i}_tol": f"+0.0{i}" if i < 6 else "+0.01", f"r{i}_ra1": "1.7", f"r{i}_ra2": "1.8",
+                    f"r{i}_ra3": "1.9", f"r{i}_ang": "25"})
     return out
 
 
@@ -377,6 +377,105 @@ def test_blank_back_side_skipped_and_wrong_file(tmp_path, blanks):
         reader.read_file(tmp_path / "c.pdf", v)
 
 
+# ---------------------------------------------------------------- 나까조·해길 제빙기 파이프
+def without(d, *keys):
+    return {k: v for k, v in d.items() if k not in keys}
+
+
+def test_blank_tolerance_bracket_uses_default_others_stay_blank(tmp_path, blanks):
+    cells = without({**HH, **h_rows(2)}, "tol_hint", "ra_lo", "ra_hi", "ang_hint")
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    p = r.pages[0]
+    assert p["tol_hint"] == "45.43 +0~+0.05" and (p["ra_lo"], p["ra_hi"], p["ang_hint"]) == ("", "", "")
+    assert not r.checks and not r.mismatch
+    (r,), _ = read(tmp_path, blanks, [("H", {**cells, "r2_tol": "+0.07"})])
+    assert r.checks == ["공차 2행"]                                     # 기본값으로 범위 검사도 함
+    (r,), _ = read(tmp_path, blanks, [("H", {**cells, "spec": "Ø47.5 +0~+0.05"})])
+    assert r.pages[0]["tol_hint"] == "45.43 +0~+0.05" and r.checks == ["공차 힌트"]   # 규격과 다르면 사람이 봄
+
+
+def test_unreadable_tolerance_bracket_is_not_defaulted(tmp_path, blanks):
+    cells = {**HH, **h_rows(1)}
+    (r,), _ = read(tmp_path, blanks, [("H", cells)], wrong={"tol_hint": ""}, fixed={"tol_hint": ("", 0.9)})
+    assert r.pages[0]["tol_hint"] == "" and "공차 힌트" in r.checks
+
+
+def test_other_forms_get_no_default(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("T", without(t_page(), "tol_base"))])
+    assert r.pages[0]["tol_base"] == "" and not r.mismatch
+
+
+def test_partial_bracket_and_partial_roughness_stay_as_written(tmp_path, blanks):
+    cells = without({**HH, **h_rows(2)}, "ra_hi", "r1_ra2", "r1_ra3", "r2_ra1", "r2_ra2", "r2_ra3")
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    p = r.pages[0]
+    assert (p["ra_lo"], p["ra_hi"]) == ("1.7", "") and not r.checks and not r.mismatch
+    assert [p.get(f"r{i}_ra{k}", "") for i in (1, 2) for k in (1, 2, 3)] == ["Ra 1.7", "", "", "", "", ""]
+    with pymupdf.open(output.write(r, tmp_path / "o")[0]) as d:
+        text = " ".join(d[0].get_text().split())
+    assert "N/A" not in text and "2.0" not in text and "1.7" in text
+
+
+@pytest.mark.parametrize("kind", ["P", "H"])
+def test_first_row_angle_and_tolerance_fill_down(tmp_path, blanks, kind):
+    ra = "ra" if kind == "P" else "ra1"
+    one = {**HH, "ang_hint": "30", "ra_lo": "0.8", "ra_hi": "1.0", "r1_tol": "+0~+0.05", "r1_ang": "30",
+           "r1_" + ra: "0.9", "r2_" + ra: "0.8", "r3_" + ra: "1.0"}
+    two = {"r1_" + ra: "0.9"}                                         # 둘째 장(머리글 비움)까지 이어짐
+    (r,), _ = read(tmp_path, blanks, [(kind, one), (kind, two)])
+    cells = {k: v for p in r.pages for k, v in p.items() if k.endswith(("_ang", "_tol"))}
+    assert set(cells.values()) == {"30°", "+0~+0.05"} and not r.checks and not r.mismatch
+    n = sum(1 for p in r.pages for k in p if k.endswith("_ang"))
+    assert n == 4                                                     # 쓴 줄만 — 빈 줄을 만들지 않음
+    assert "각도 4행 (첫 줄과 같음)" in [t.label for t in r.tiles]
+
+
+def test_fill_down_only_when_rest_is_blank_and_never_roughness(tmp_path, blanks):
+    cells = without({**HH, **h_rows(3)}, "r3_ang", "r2_ra1", "r3_ra1")
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    p = r.pages[0]
+    assert (p["r2_ang"], p["r3_ang"]) == ("25°", "") and p["r2_ra1"] == p["r3_ra1"] == ""
+    cells = without({**HH, **h_rows(3), "r1_ang": "45"}, "r2_ang", "r3_ang")
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    assert r.pages[0]["r3_ang"] == "45°" and r.checks == ["각도 1행"]    # 범위 밖 알림은 첫 줄 한 번
+
+
+def written(dia="45.43", angle="", ra=(None, None), spec="", note="", tol="+0~+0.05"):
+    return products.Written(values.parse_tol(f"Ø{dia} {tol}"), angle, tuple(v and D(v) for v in ra), spec, note)
+
+
+def test_product_table_loads():
+    rows = products.load()
+    assert len(rows) == 21 and all(p.tol.lo == 0 and p.tol.hi == D("0.05") and p.angles for p in rows)
+    assert rows[4].ra == (D("1.6"), D("1.6")) and rows[6].angles == {D(15), D(30)}
+    for p in rows:                                                   # 표의 모든 줄은 자기 자신과 맞음
+        w = products.Written(p.tol, ",".join(map(str, p.angles)), p.ra, f"{p.type} {p.len}L")
+        assert products.mismatch("P", w) == "", p
+
+
+def test_product_mismatch_message():
+    assert products.mismatch("P", written(angle="30", ra=("1.7", "2.0"))) == \
+        "나까조 성적서 — 품목표와 불일치 (Ø45.43 / 각도 30° / Ra 1.7~2.0, 가장 가까운 TYPE: 70K)"
+    ok = [written(), written(angle="30"), written(angle="15"), written(ra=("1.7", None)),
+          written(angle="45", ra=("1.3", "1.5"), spec="STO401 × 300"),
+          written(angle="30", ra=("0.8", "1.0"), spec="STO-401 (No.2)"), written("47.5", "40", ("1.6", None), "직선무늬 294")]
+    assert [products.mismatch("H", w) for w in ok] == [""] * len(ok)
+    bad = {"NF-G": written(angle="30", spec="NF-G"), "70K": written(angle="30", note="70K 300L"),
+           "STO-401 135°": written(angle="30", spec="STO-401")}
+    for name, w in bad.items():
+        assert products.mismatch("H", w).endswith(f"가장 가까운 TYPE: {name})"), name
+    assert "길이 300" in products.mismatch("H", bad["70K"])
+    assert "Ø45.43 0~0.1" in products.mismatch("H", written(tol="+0~+0.1"))
+
+
+def test_product_length():
+    for s in ("Ø45.43 × 300", "300L", "L300", "L=300", "300mm", "Ø45.43 300"):
+        assert products.find_length(s) == 300, s
+    for s in ("Ø45.43 +0~+0.05", "135°", "500개", "300L 230L", "", "KS-401"):
+        assert products.find_length(s) is None, s
+    assert products.find_length("", "500") is None
+
+
 # ---------------------------------------------------------------- 현황표 대조
 def item(rid, client, spec, name=""):
     return sheetrows.SheetItem(rid, client, name, spec)
@@ -483,6 +582,24 @@ def test_watch_check_file_name_and_no_mark_in_pdf(env, blanks):
     im = np.asarray(Image.open(env.done / names[1]).convert("RGB")).astype(int)
     assert ((im[..., 0] > 190) & (im[..., 1] < 40) & (im[..., 2] < 40)).sum() > 3000        # 빨간 테두리
     assert env.sms == ["성적서 해길상사 — 확인 1칸(각도 1행)"]
+
+
+def test_watch_product_mismatch_sends_one_more_sms(env, blanks, monkeypatch):
+    cells = {**HH, **h_rows(1), "ang_hint": "30", "r1_ang": "30"}
+    w = env.watch([cells, cells])
+    save_pdf(env.inbox / "a.pdf", [scan(blanks, "H", cells)])
+    w.tick()
+    env.t[0] = 15
+    w.tick()
+    assert env.sms == ["성적서 해길상사 완료",
+                       "해길상사 성적서 — 품목표와 불일치 (Ø45.43 / 각도 30° / Ra 1.7~2.0, 가장 가까운 TYPE: 70K)"]
+    assert len(list(env.done.glob("*.pdf"))) == 1 and not list(env.done.glob("*확인필요*"))
+    monkeypatch.setattr(products, "TYPES_YAML", env.tmp / "none.yaml")       # 표를 못 읽어도 성적서는 나옴
+    save_pdf(env.inbox / "b.pdf", [scan(blanks, "H", cells)])
+    w.tick()
+    env.t[0] = 40
+    w.tick()
+    assert env.sms[2:] == ["성적서 해길상사 완료"] and len(list(env.done.glob("*.pdf"))) == 2
 
 
 def test_watch_align_failure_goes_to_check_folder(env, blanks):

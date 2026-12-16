@@ -26,7 +26,8 @@ def exists(con: sqlite3.Connection, report_no: str) -> bool:
 
 def add(con: sqlite3.Connection, r, source, pdf, jpg, now: datetime | None = None) -> None:
     """r = reader.Report. commit 은 부른 쪽이."""
-    body = {"pages": r.pages, "checks": [{"칸": t.label, "값": t.value, "이유": t.reason} for t in r.tiles if t.reason]}
+    body = {"pages": r.pages, "checks": [{"칸": t.label, "값": t.value, "이유": t.reason} for t in r.tiles if t.reason],
+            "mismatch": r.mismatch}
     con.execute(f"INSERT INTO certs({', '.join(COLS)}) VALUES({', '.join('?' * len(COLS))})",
                 (r.report_no, r.kind, r.client, r.day.isoformat(), str(source), str(pdf), str(jpg),
                  json.dumps(body, ensure_ascii=False), len(r.checks), ", ".join(r.checks), r.row_id, len(r.pages),

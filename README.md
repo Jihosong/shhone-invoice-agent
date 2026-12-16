@@ -581,6 +581,8 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
 - 읽기: 코너마크 4개로 정렬 → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
   기록 `logs/ai_calls.jsonl` source=cert_read, 하루 500회까지. 스캔할 때 네 귀퉁이 검은 표시가 잘리면 `[정렬 실패]`.
 - `[확인]` 은 검토 JPG·파일 이름·문자에만 나오고 제출용 PDF 에는 안 들어감. 범위 밖 값도 쓴 그대로 둠.
+- 나까조·해길(제빙기 파이프, `cert/products.py`): 공차 괄호가 비면 45.43 +0~+0.05, 조도·각도 괄호는 비운 채. 공차·각도를 첫 줄에만 썼으면
+  쓴 줄 모두 같은 값, 조도는 안 채움. 읽은 뒤 품목표 `config/cert_types.yaml` 과 대조해 맞는 줄이 없으면 문자 1통 더 (막지 않음).
 
 ## 택배 봉투 자동 출력 (envelope.py)
 
