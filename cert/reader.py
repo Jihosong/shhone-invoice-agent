@@ -31,6 +31,7 @@ class Page:
     ink: dict[str, float] = field(default_factory=dict)
     crop: dict[str, np.ndarray] = field(default_factory=dict)
     inherited: set[str] = field(default_factory=set)   # 앞 장 값을 물려받은 칸
+    note: str = ""                                     # QR 과 종이가 달랐던 사정
     filled: set[str] = field(default_factory=set)      # 빈 칸을 규칙으로 채운 칸 (나까조·해길)
 
     def empty(self, fid: str) -> bool:
@@ -104,7 +105,7 @@ def read_page(img, no: int, vision, tag: str = "") -> Page:
         raise CertError(f"{e} — {no}쪽") from None
     except KeyError as e:
         raise CertError(f"[양식 버전 모름] {e.args[0]} — {no}쪽") from None
-    pg = Page(no, al.kind, lay)
+    pg = Page(no, al.kind, lay, note=f"{no}쪽 {al.note}" if al.note else "")
     groups: dict[str, list[Cell]] = {}
     for fid, f in lay["fields"].items():
         if "fixed" in f:
@@ -217,7 +218,7 @@ class Builder:
         self.spread = angle_spread
         self.taken = taken or (lambda no: False)
         self.tiles: list[Tile] = []
-        self.notes: list[str] = []
+        self.notes: list[str] = [p.note for p in pages if p.note]
         self.head: dict[str, str] = {}
 
     def add(self, p: Page, fid: str, label: str, value: str, reason: str = "", force: bool = False) -> None:
@@ -349,8 +350,11 @@ class Builder:
                 if f["type"] == "signed" and raw:
                     d = sign_of(raw)
                     shown = values.signed(d) if d is not None else raw
+                    printed_plus = p.layout["version"] in forms.PLUS_PRINTED       # v2 부터는 부호를 작업자가 씀
                     if d == 0:
-                        shown = raw if raw[0] in "+-" else "+" + raw
+                        shown = "+" + raw if printed_plus and raw[0] not in "+-" else raw
+                    elif d is not None and raw[0] not in "+-" and not printed_plus:
+                        why = "부호 없음 (+ 로 읽음)"
                 elif f["type"] == "angle":
                     shown = re.sub(r"\s*[°도]$", "", raw)
                 elif f["type"] in ("base", "tol"):

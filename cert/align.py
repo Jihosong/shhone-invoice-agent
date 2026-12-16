@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import product
 from pathlib import Path
 
@@ -21,6 +23,10 @@ DST = np.float32([_C[0], _C[1], _C[3], _C[2]]) * PX                          # T
 MARK_W, MARK_H = _C[1][0] - _C[0][0], _C[2][1] - _C[0][1]                    # 중심 사이 189 × 276 mm
 QR_RE = re.compile(re.escape(forms.QR_PREFIX) + r"([A-Z]+)-(v\d+)")
 QR_SPOTS = ((181, 270), (181, 95))
+# 확정 시안 PDF(v1 7종)는 QR 그림 파일 이름이 같아 7쪽 모두 A-v1 로 찍혔다. 그걸 인쇄한 종이가 있으므로 A-v1 은 그림·표 선으로 확인.
+UNSURE_QR = ("A", "v1")
+FORM_MARGIN = 0.4                     # 그 양식에만 있는 선이 보이는 비율 − 상대 양식에만 있는 선이 보이는 비율
+_CMP = (840, 1188)                    # 비교용 크기 (1mm = 4픽셀)
 
 
 @dataclass
@@ -28,6 +34,7 @@ class Aligned:
     img: np.ndarray      # BGR, PAGE_W × PAGE_H
     kind: str
     version: str
+    note: str = ""       # QR 과 종이가 달라 종이대로 읽은 경우
 
 
 def load_pages(path) -> list[np.ndarray]:
@@ -143,6 +150,43 @@ def read_qr(page: np.ndarray) -> str:
     return ""
 
 
+def _dark(page: np.ndarray, thr: int) -> np.ndarray:
+    g = cv2.cvtColor(cv2.resize(page, _CMP, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    return (g < thr).astype(np.uint8)
+
+
+@lru_cache(maxsize=1)
+def _own_lines() -> dict[tuple[str, str], np.ndarray]:
+    """(가, 나) → v1 빈 양식 '가' 에는 있고 '나' 에는 없는 인쇄 자리."""
+    with tempfile.TemporaryDirectory() as d:
+        pages = load_pages(forms.blank_pdf(Path(d) / "v1.pdf", list(forms.KINDS), version="v1"))
+    ink = {k: _dark(p, 170) for k, p in zip(forms.KINDS, pages)}
+    wide = {k: cv2.dilate(v, np.ones((7, 7), np.uint8)) for k, v in ink.items()}
+    return {(a, b): (ink[a] > 0) & (wide[b] == 0) for a in ink for b in ink if a != b}
+
+
+def printed_kind(page: np.ndarray) -> str:
+    """보정한 쪽에 실제로 인쇄된 v1 양식의 종류 (QR 을 안 봄). 확실하지 않으면 ''."""
+    ink = cv2.dilate(_dark(page, 190), np.ones((5, 5), np.uint8))
+    own = _own_lines()
+    seen = {ab: float(ink[m].mean()) for ab, m in own.items()}
+    margin = {a: min(seen[a, b] - seen[b, a] for b in forms.KINDS if b != a) for a in forms.KINDS}
+    best = max(margin, key=margin.get)
+    return best if margin[best] >= FORM_MARGIN else ""
+
+
+def _checked(page: np.ndarray, kind: str, version: str) -> Aligned:
+    if (kind, version) != UNSURE_QR:
+        return Aligned(page, kind, version)
+    real = printed_kind(page)
+    if not real:
+        raise CertError(f"[양식 QR 다름] QR 은 {kind}-{version} 인데 인쇄된 그림·표가 안 맞음")
+    if real == kind:
+        return Aligned(page, kind, version)
+    return Aligned(page, real, forms.DRAFT if real in forms.DRAFT_KINDS else "v1",
+                   f"QR 은 {kind}-{version} 인데 종이는 {real} 양식 · 종이대로 읽음 (QR 이 잘못 찍힌 시안 인쇄본)")
+
+
 def align(img: np.ndarray) -> Aligned:
     """한 쪽 정렬 + 양식 판별. 코너마크는 네 모서리가 똑같아 방향(0·90·180·270°)은 QR 이 읽히는 쪽으로 정함."""
     quad = find_marks(img)
@@ -156,9 +200,22 @@ def align(img: np.ndarray) -> Aligned:
         text = read_qr(page)
         m = QR_RE.search(text)
         if m and m.group(1) in forms.KINDS:
-            return Aligned(page, m.group(1), m.group(2))
+            return _checked(page, m.group(1), m.group(2))
         other = other or text
     raise CertError("[양식 QR 다름] " + other[:40] if other else "[양식 QR 못 읽음]")
+
+
+def draw_fields(al: Aligned) -> np.ndarray:
+    """정렬된 쪽 위에 그 양식의 모든 칸을 이름과 함께 빨간 사각형으로 (cert read --debug)."""
+    out = al.img.copy()
+    for fid, f in forms.load_layout(al.kind, al.version)["fields"].items():
+        x, t, w, h = f["rect"]
+        a, b = (round(x * PX), round(t * PX)), (round((x + w) * PX), round((t + h) * PX))
+        cv2.rectangle(out, a, b, (0, 0, 255), 2)
+        cv2.putText(out, fid, (a[0] + 4, a[1] + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 1, cv2.LINE_AA)
+    cv2.putText(out, f"{al.kind}-{al.version}", (round(90 * PX), round(12 * PX)), cv2.FONT_HERSHEY_SIMPLEX, 1.5,
+                (0, 0, 255), 3, cv2.LINE_AA)
+    return out
 
 
 def crop(page: np.ndarray, rect, margin: float = 2.0, hide=None) -> np.ndarray:

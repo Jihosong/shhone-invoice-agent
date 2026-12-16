@@ -23,7 +23,7 @@
     python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
     python agent.py notify log [--today]  # 문자 전송 기록(sms_log)
     python agent.py cert blank <종류|all> [--copies N] [--out 폴더]  # 성적서 현장용 빈 양식
-    python agent.py cert read <스캔파일>  # 성적서 판독 시험 (읽기만) / cert find · status · print <ReportNo>
+    python agent.py cert read <스캔파일> [--debug]  # 성적서 판독 시험 (읽기만) / cert find · status · print <ReportNo>
     python agent.py gyeongri check  # 경리나라 웹(크롬) 자동화 타당성 확인 — 데스크톱 세션에서 실행 (data/probe/web_*)
     python agent.py gyeongri upload <xls> [--dry-run]  # 웹 엑셀일괄등록 (중복 확인·대조, dry-run은 저장 안 누름)
     python agent.py gyeongri find --date 2026-11-27 [--client 이름|사업자번호] [--total 합계]  # 목록 조회
@@ -824,11 +824,12 @@ def cmd_cert(args: argparse.Namespace) -> None:
 
     from cert import cli
 
+    sys.stdout.reconfigure(errors="replace")      # 파이프(cp949)로 받으면 '—' 에서 죽지 않게
     if args.cert_cmd == "blank":
         sys.exit(cli.cmd_blank(args.kind, args.copies, args.out))
     if args.cert_cmd == "read":
         from config.settings import settings
-        sys.exit(cli.cmd_read(args.file, settings.DB_PATH, args.out))
+        sys.exit(cli.cmd_read(args.file, settings.DB_PATH, args.out, debug=args.debug))
     con = _db()
     try:
         if args.cert_cmd == "find":
@@ -1019,6 +1020,7 @@ def main() -> None:
     p_cer.add_argument("file")
     p_cer.add_argument("--dry-run", action="store_true", help="안 줘도 같음 - read 는 늘 읽기만 함")
     p_cer.add_argument("--out", help="검토 JPG 폴더 (기본 data/cert/read/<파일>_<시각>)")
+    p_cer.add_argument("--debug", action="store_true", help="정렬된 쪽에 칸 자리를 빨간 사각형으로 그린 _정렬.jpg 도 저장")
     p_cer.set_defaults(func=cmd_cert)
     p_cef = p_ce.add_parser("find", help="만든 성적서 찾기: find <ReportNo 또는 거래처>")
     p_cef.add_argument("query", nargs="+")

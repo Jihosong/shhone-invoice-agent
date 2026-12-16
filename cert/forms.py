@@ -24,8 +24,15 @@ ASSETS = ROOT / "assets" / "cert"
 STAMP = ROOT / "assets" / "stamp.jpg"
 LAYOUTS = Path(__file__).resolve().parent / "layouts"
 FONT_FILES = {"KR": r"C:\Windows\Fonts\malgun.ttf", "KRB": r"C:\Windows\Fonts\malgunbd.ttf"}
-VERSIONS = {"H": ("v1", "v2")}         # 없는 종류는 v1 하나. H-v2: 그림 50→46mm, 표 4mm 위로 (6행 각도 칸이 QR 과 안 겹치게)
+# 없는 종류는 v1 하나. H-v2: 그림 50→46mm, 표 4mm 위로 (6행 각도 칸이 QR 과 안 겹치게).
+# T-v2: Tolerance 줄의 인쇄된 + 를 없애 작업자가 +/- 를 직접 씀
+VERSIONS = {"H": ("v1", "v2"), "T": ("v1", "v2")}
+# v0 = 이미 인쇄해 쓴 확정 시안 PDF. 선·표는 v1 과 같고 글꼴 폭만 달라 괄호·Tolerance 줄(hint) 칸 자리가 다름. 읽기 전용, 새로 안 그림.
+DRAFT = "v0"
+DRAFT_KINDS = ("P", "H", "T")          # 나머지는 hint 칸이 없어 v1 그대로
+DRAFT_EM = {"_": .5, " ": .3, "+": .6, "~": .6, "Ø": .66, "(": .3, ")": .3, "R": .618, "a": .539, "/": .52, "°": .4}  # 시안 글꼴 폭
 W, H = A4
+PLUS_PRINTED = (DRAFT, "v1")           # 태승 Tolerance 줄에 + 가 인쇄된 버전
 GRAY, WHITE = HexColor("#777777"), HexColor("#ffffff")
 QR_PREFIX = "SHHONE-CERT|form="
 MARKS = ((8, 8), (197, 8), (8, 284), (197, 284))   # 코너마크 왼쪽 위 (5×5mm)
@@ -45,6 +52,11 @@ ROWS = {"P": 3, "H": 6, "T": 10}      # 한 장의 측정 줄 수 (번호 이어
 
 def versions(kind: str) -> tuple[str, ...]:
     return VERSIONS.get(kind, ("v1",))
+
+
+def readable(kind: str) -> tuple[str, ...]:
+    """칸 위치 JSON 이 있는 버전 — 그릴 수 있는 버전 + 시안 인쇄본."""
+    return ((DRAFT,) if kind in DRAFT_KINDS else ()) + versions(kind)
 
 
 def _fonts() -> None:
@@ -75,6 +87,11 @@ class Form:
     @property
     def filled(self) -> bool:
         return self.data is not None
+
+    def width(self, s: str, size: float, font: str = "KRB") -> float:
+        if self.version == DRAFT:
+            return sum(DRAFT_EM.get(ch, 1.0) for ch in s) * size / mm      # 표에 없는 글자는 한글(폭 1)
+        return _width(s, size, font)
 
     def val(self, fid: str) -> str:
         return str((self.data or {}).get(fid) or "").replace("[확인]", "").strip()
@@ -286,20 +303,20 @@ class Form:
         """글자 조각을 이어 그림. parts = (글자, 칸 정보 또는 None). 칸 = (id, 이름, 종류) — 그 글자 폭이 입력 자리.
         제출용에서 값이 있는 칸 바로 앞 '+' 는 안 그림 (값에 부호가 들어 있음)."""
         for i, (s, f) in enumerate(parts):
-            w = _width(s, size)
+            w = self.width(s, size)
             nxt = parts[i + 1][1] if i + 1 < len(parts) else None
             signed = s == "+" and nxt and self.val(nxt[0])
             if s.strip() and not signed:
                 self.text(x, base, s, size, True, color)
             if f:
-                lead = _width("+", size) if i and parts[i - 1][0] == "+" else 0.0
+                lead = self.width("+", size) if i and parts[i - 1][0] == "+" else 0.0
                 self.field(f[0], (x, base - 4.4, w, 5.2), f[1], f[2], "hint", border=False, size=size, base=base,
                            color=color, pad=0, lead=lead)
             x += w
 
     def cell_hint(self, x0, w, top, rh, lab, parts):
         hint = "".join(s for s, _ in parts)
-        lw, hw, base = _width(lab, 10), _width(hint, 9), top + rh / 2 + 1.3
+        lw, hw, base = self.width(lab, 10), self.width(hint, 9), top + rh / 2 + 1.3
         sx = x0 + (w - lw - hw - 2) / 2
         self.text(sx, base, lab, 10, True)
         self.segments(sx + lw + 2, base, 9, parts)
@@ -394,10 +411,15 @@ class Form:
     def tolerance_T(self):
         self.text(15, 147, "Tolerance :", 10, True)
         b6 = "_" * 6
+        if self.version in PLUS_PRINTED:
+            lo_hi = [("+", None), (b6, ("tol_lo", "공차 하한", "signed")), (" ~ ", None),
+                     ("+", None), (b6, ("tol_hi", "공차 상한", "signed"))]
+        else:                                # 부호까지 손으로 — 그만큼 넓게
+            lo_hi = [("_" * 8, ("tol_lo", "공차 하한", "signed")), (" ~ ", None),
+                     ("_" * 8, ("tol_hi", "공차 상한", "signed"))]
         self.segments(38, 147, 9.5, [
             ("Ø ", None), ("_" * 8, ("tol_base", "공차 기준값", "base")), ("  ", None),
-            ("+", None), (b6, ("tol_lo", "공차 하한", "signed")), (" ~ ", None),
-            ("+", None), (b6, ("tol_hi", "공차 상한", "signed")), ("   /   Ra ", None),
+            *lo_hi, ("   /   Ra ", None),
             (b6, ("ra_lo", "조도 하한", "limit")), (" ~ ", None), (b6, ("ra_hi", "조도 상한", "limit")),
             ("   /   각도 ", None), (b6, ("ang_hint", "각도 힌트", "angle"))])
 
@@ -466,7 +488,7 @@ class Form:
             if image is None:
                 self.diagram(140, closed=kind == "AC")
             elif kind == "H":
-                up = 0 if self.version == "v1" else 4
+                up = 0 if self.version in (DRAFT, "v1") else 4
                 self.image(140, image, 150, 50 - up, 55 - up)
                 self.table_H(204 - up)
             else:
@@ -537,7 +559,7 @@ def layout_name(kind: str, version: str) -> str:
 def load_layout(kind: str, version: str | None = None) -> dict:
     """그 버전의 칸 위치 (안 주면 마지막 버전). 모르는 버전이면 KeyError."""
     version = version or versions(kind)[-1]
-    if version not in versions(kind):
+    if version not in readable(kind):
         raise KeyError(f"양식 {kind}-{version} 칸 위치 없음 (아는 버전 {', '.join(versions(kind))})")
     return json.loads((LAYOUTS / layout_name(kind, version)).read_text(encoding="utf-8"))
 
@@ -545,7 +567,7 @@ def load_layout(kind: str, version: str | None = None) -> dict:
 def write_layouts(folder: Path = LAYOUTS) -> dict[str, int]:
     folder.mkdir(parents=True, exist_ok=True)
     out = {}
-    for kind, version in ((k, v) for k in KINDS for v in versions(k)):
+    for kind, version in ((k, v) for k in KINDS for v in readable(k)):
         lay = build_layout(kind, version)
         body = ",\n".join(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}" for k, v in lay["fields"].items())
         head = {k: v for k, v in lay.items() if k != "fields"}

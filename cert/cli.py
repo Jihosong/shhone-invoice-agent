@@ -32,7 +32,32 @@ def cmd_blank(kind: str, copies: int = 1, out: str | None = None) -> int:
     return 0
 
 
-def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items=None) -> int:
+def save_aligned(src: Path, folder: Path) -> None:
+    """쪽마다 <파일>_정렬.jpg (둘째 쪽부터 <파일>_2쪽_정렬.jpg): 정렬된 쪽 + 칸 이름·빨간 사각형. AI 를 안 부름."""
+    import cv2
+
+    from cert import align
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        pages = align.load_pages(src)
+    except CertError as e:
+        print(f"정렬 그림 없음: {e}")
+        return
+    for n, img in enumerate(pages, 1):
+        if align.is_blank(img):
+            continue
+        try:
+            al = align.align(img)
+            got = align.draw_fields(al)
+        except (CertError, KeyError) as e:
+            print(f"{n}쪽 정렬 그림 없음: {e}")
+            continue
+        path = folder / (f"{src.stem}_정렬.jpg" if n == 1 else f"{src.stem}_{n}쪽_정렬.jpg")
+        path.write_bytes(cv2.imencode(".jpg", got, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes())   # imwrite 는 한글 경로 안 됨
+        print(f"{n}쪽 {al.kind}-{al.version}  정렬 {path}")
+
+
+def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items=None, debug: bool = False) -> int:
     """읽기만: 값 출력 + 검토 JPG·제출용 PDF 미리보기를 data/cert/read/ 에. 원본·완료 폴더·DB·문자 안 건드림 (DB·시트는 읽기만)."""
     from cert import clients, output, reader, sheetrows, watch
     from cert.vision import VisionError
@@ -41,6 +66,9 @@ def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items
     if not src.is_file():
         print(f"파일 없음: {src}")
         return 1
+    folder = Path(out) if out else OUT / "read" / f"{src.stem}_{datetime.now():%Y%m%d_%H%M%S}"
+    if debug:
+        save_aligned(src, folder)
     cfg = _cfg()
     opts = watch.options(cfg)
     vision = vision or watch.make_vision(opts)
@@ -60,7 +88,6 @@ def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items
     except (CertError, VisionError) as e:
         print(f"실패: {e}")
         return 1
-    folder = Path(out) if out else OUT / "read" / f"{src.stem}_{datetime.now():%Y%m%d_%H%M%S}"
     for r in reports:
         print(f"== {r.report_no}  {r.client}  검사 {r.day}  {len(r.pages)}장 (스캔 {', '.join(map(str, r.source_pages))}쪽)")
         for t in r.tiles:
