@@ -569,7 +569,7 @@ python agent.py gyeongri status                          # 크롬 살아 있음�
 현장에서 손으로 채운 양식 스캔 → 읽기 → 제출용 PDF(디지털 사본). 인쇄는 명령으로만.
 
 ```
-python agent.py cert blank <A|AC|P|H|T|M|C|all> [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 data/cert/blank)
+python agent.py cert blank [A|AC|P|H|T|M|C|all] [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 cert.blank_dir)
 python agent.py cert read <스캔파일> [--debug]   # --debug: 칸 자리를 그린 _정렬.jpg 도.
                                           # 판독 시험: 값·검토 JPG·PDF 미리보기(data/cert/read). 원본·완료 폴더·certs·문자 안 건드림
 python agent.py cert find <ReportNo|거래처> / cert status / cert print <ReportNo>
@@ -579,7 +579,10 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
   좌표가 달라지면 `forms.VERSIONS` 로 그 종류의 버전을 올릴 것. v1 은 `<종류>.json`, 그다음은 `<종류>-v2.json` — 옛 파일을 남겨 두면 QR 버전을
   보고 맞는 칸 위치로 읽음 (없는 버전은 `[양식 버전 모름]` 으로 확인필요). 지금 H-v2 (그림 50→46mm, 표 4mm 위로 — QR 과 안 겹침),
   T-v2 (Tolerance 줄의 인쇄된 + 를 없앰 — 부호를 작업자가 직접 씀, 안 쓰면 `[확인] 부호 없음`).
-- 빈 양식은 `cert blank` 로만 인쇄할 것. 시안 PDF(`reference_blank_v1.pdf` = 참고_현장용_빈양식_7종.pdf)는 7쪽 QR 이 모두 A-v1 로 잘못 찍혀
+- 빈 양식 폴더(`cert.blank_dir`, 기본 `00_AGENT\성적서\빈성적서`): 에이전트가 시작할 때(`cert.enabled` 와 상관없음, dry-run 제외)와 `cert blank` 때
+  7종 `빈양식_<종류>_<버전>.pdf` 와 합본 `빈양식_전체.pdf` 를 최신으로 (`cert/blanks.py`). 내용이 같으면 안 쓰고, 옛 버전은 `이전버전\` 으로.
+  종류를 골라도 이 폴더에는 늘 7종 다. `--copies N` 은 고른 종류의 `…_N장.pdf` 를 더 만들고, `--out` 은 그 폴더에 고른 종류만.
+- 빈 양식은 빈성적서 폴더의 것(`cert blank`)으로만 인쇄할 것. 시안 PDF(`reference_blank_v1.pdf` = 참고_현장용_빈양식_7종.pdf)는 7쪽 QR 이 모두 A-v1 로 잘못 찍혀
   있음. 이미 인쇄한 종이를 위해 A-v1 QR 은 인쇄된 그림·표와 대조해 종이대로 읽음 (`align.printed_kind`).
   그 종이는 괄호·Tolerance 줄 글꼴 폭도 달라 P·H·T 는 칸 위치 `<종류>-v0.json` 을 씀 (읽기 전용).
 - 감시(`config/sheets.yaml` `cert.enabled: true`, 기본 꺼짐): 현장성적서 폴더의 PDF/JPG/PNG 를 한 바퀴에 한 파일. 원본은 `처리됨\YYYY-MM`,

@@ -99,7 +99,7 @@ def _handoff_tmp(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _cert_safe(ops_tmp, monkeypatch):
     """성적서: 실제 Claude API·로그·data/cert 를 안 씀 — 비전 클라이언트를 넣지 않은 테스트는 호출하는 순간 실패."""
-    from cert import cli, vision
+    from cert import blanks, cli, vision
 
     def no_api(self):
         if self.client is None:
@@ -108,6 +108,12 @@ def _cert_safe(ops_tmp, monkeypatch):
     monkeypatch.setattr(vision.CertVision, "_client", no_api)
     monkeypatch.setattr(vision, "CALL_LOG", ops_tmp / "ai_calls.jsonl")
     monkeypatch.setattr(cli, "OUT", ops_tmp / "cert")
+    orig = blanks.blank_dir
+
+    def safe_dir(cfg):             # 실제 sheets.yaml 의 빈성적서 폴더 → 임시
+        d = orig(cfg)
+        return ops_tmp / "빈성적서" if d is not None and "pytest" not in str(d) else d
+    monkeypatch.setattr(blanks, "blank_dir", safe_dir)
 
 
 def pytest_configure(config):

@@ -518,11 +518,12 @@ def wrap(s: str, size: float, room: float) -> list[str]:
 
 # ---------------------------------------------------------------- 파일로
 def blank_pdf(path, kinds, copies: int = 1, version: str | None = None) -> Path:
-    """현장용 빈 양식. kinds = 종류 하나 또는 목록. version 을 안 주면 종류마다 마지막 버전."""
+    """현장용 빈 양식. kinds = 종류 하나 또는 목록. version 을 안 주면 종류마다 마지막 버전.
+    invariant: 만든 시각·ID 를 안 넣어 같은 양식이면 파일 내용도 같음 (blanks.save 가 비교)."""
     _fonts()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    c = canvas.Canvas(str(path), pagesize=A4)
+    c = canvas.Canvas(str(path), pagesize=A4, invariant=1)
     c.setTitle("호닝 검사 보고서 (현장용)")
     for kind in [kinds] if isinstance(kinds, str) else kinds:
         for _ in range(copies):

@@ -16,8 +16,9 @@ def _cfg() -> dict:
     return watcher.load_config()
 
 
-def cmd_blank(kind: str, copies: int = 1, out: str | None = None) -> int:
-    from cert import forms
+def cmd_blank(kind: str = "all", copies: int = 1, out: str | None = None, cfg: dict | None = None) -> int:
+    """빈성적서 폴더(cert.blank_dir)의 7종 + 합본을 최신으로. --out 이면 그 폴더에 고른 종류만, --copies 면 N장 파일을 더 만듦."""
+    from cert import blanks, forms
     kinds = list(forms.KINDS) if kind.lower() == "all" else [kind.upper()]
     if kinds[0] not in forms.KINDS:
         print(f"모르는 양식 {kind!r} — " + ", ".join(f"{k} {v['title']}" for k, v in forms.KINDS.items()) + ", all")
@@ -25,11 +26,25 @@ def cmd_blank(kind: str, copies: int = 1, out: str | None = None) -> int:
     if copies < 1:
         print("--copies 는 1 이상")
         return 1
-    folder = Path(out) if out else OUT / "blank"
-    for k in kinds:
-        name = f"현장용_{k}_{forms.KINDS[k]['title'].replace(' ', '')}" + (f"_{copies}장" if copies > 1 else "")
-        print(forms.blank_pdf(folder / f"{name}.pdf", k, copies))
-    return 0
+    folder = Path(out) if out else blanks.blank_dir(cfg if cfg is not None else _cfg()) or OUT / "blank"
+    done = []
+    try:
+        if not out:
+            done.append(blanks.save(folder))
+        if out or copies > 1:
+            done.append(blanks.save(folder, kinds, copies))
+    except OSError as e:
+        print(f"저장 실패 {folder}: {e}")
+        return 1
+    for s in done:
+        for p in s.files:
+            print(f"{p}  {'저장' if p in s.written else '그대로'}")
+        for p in s.moved:
+            print(f"{p}  옛 버전 옮김")
+    errors = [e for s in done for e in s.errors]
+    for e in errors:
+        print("! " + e)
+    return 1 if errors else 0
 
 
 def save_aligned(src: Path, folder: Path) -> None:

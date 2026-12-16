@@ -22,7 +22,7 @@
     python agent.py notify test "문구"  # SMS 설정 확인용 실제 1통 발송 (.env NCP_*·SMS_*)
     python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
     python agent.py notify log [--today]  # 문자 전송 기록(sms_log)
-    python agent.py cert blank <종류|all> [--copies N] [--out 폴더]  # 성적서 현장용 빈 양식
+    python agent.py cert blank [종류|all] [--copies N] [--out 폴더]  # 성적서 현장용 빈 양식
     python agent.py cert read <스캔파일> [--debug]  # 성적서 판독 시험 (읽기만) / cert find · status · print <ReportNo>
     python agent.py gyeongri check  # 경리나라 웹(크롬) 자동화 타당성 확인 — 데스크톱 세션에서 실행 (data/probe/web_*)
     python agent.py gyeongri upload <xls> [--dry-run]  # 웹 엑셀일괄등록 (중복 확인·대조, dry-run은 저장 안 누름)
@@ -229,6 +229,10 @@ def _run_loop(args: argparse.Namespace) -> None:
     monthly = month_end.MonthEndWatch(cfg) if "pipe" in (cfg.get("sheets") or {}) else None
     import stock
     stockw = stock.StockWatch(cfg, w.con) if "pipe" in (cfg.get("sheets") or {}) else None
+    if not args.dry_run:   # 현장용 빈 양식을 드롭박스 빈성적서 폴더에 최신으로 (cert.enabled 와 상관없음)
+        from cert import blanks
+        blanks.at_start(cfg)
+        hangwatch.progress("성적서 빈 양식 끝")
     certw = None
     if (cfg.get("cert") or {}).get("enabled") and not args.dry_run:
         from cert.watch import CertWatch
@@ -1011,10 +1015,10 @@ def main() -> None:
     p_stu.add_argument("row_id")
     p_stu.set_defaults(func=cmd_stock)
     p_ce = sub.add_parser("cert", help="성적서(호닝 검사 보고서)").add_subparsers(dest="cert_cmd", required=True)
-    p_ceb = p_ce.add_parser("blank", help="현장용 빈 양식 PDF: blank <A|AC|P|H|T|M|C|all>")
-    p_ceb.add_argument("kind")
+    p_ceb = p_ce.add_parser("blank", help="현장용 빈 양식 PDF: blank [A|AC|P|H|T|M|C|all]")
+    p_ceb.add_argument("kind", nargs="?", default="all")
     p_ceb.add_argument("--copies", type=int, default=1, help="한 파일에 몇 장 (기본 1)")
-    p_ceb.add_argument("--out", help="저장 폴더 (기본 data/cert/blank)")
+    p_ceb.add_argument("--out", help="저장 폴더 (기본 config cert.blank_dir = 빈성적서 폴더)")
     p_ceb.set_defaults(func=cmd_cert)
     p_cer = p_ce.add_parser("read", help="스캔을 읽기만 (정확도 시험): 값 출력 + 검토 JPG. 원본·완료성적서·DB·문자 안 건드림")
     p_cer.add_argument("file")

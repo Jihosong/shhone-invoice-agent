@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 import notifier
 import watcher
 from cert import CertError, align, cli, clients, forms, output, products, reader, sheetrows, store, values, watch
+from cert import blanks as blank_store
 from cert.vision import CONF_OK, INK_MIN, CertVision, VisionError, montage
 
 DAY = date(2026, 12, 16)
@@ -282,8 +283,97 @@ def test_cmd_blank(tmp_path, capsys):
     assert cli.cmd_blank("t", 3, str(tmp_path / "o")) == 0
     with pymupdf.open(next((tmp_path / "o").glob("*.pdf"))) as d:
         assert len(d) == 3
-    assert cli.cmd_blank("all") == 0 and len(list((cli.OUT / "blank").glob("*.pdf"))) == 7
+    assert [p.name for p in (tmp_path / "o").iterdir()] == [f"빈양식_T_{forms.versions('T')[-1]}_3장.pdf"]
     assert cli.cmd_blank("Z") == 1 and "모르는 양식" in capsys.readouterr().out
+
+
+BLANK_NAMES = {f"빈양식_{k}_{forms.versions(k)[-1]}.pdf" for k in forms.KINDS} | {"빈양식_전체.pdf"}
+
+
+def test_cmd_blank_default_folder_gets_all_kinds(tmp_path, capsys):
+    cfg = {"cert": {"blank_dir": str(tmp_path / "빈성적서")}}
+    assert cli.cmd_blank(cfg=cfg) == 0
+    assert {p.name for p in (tmp_path / "빈성적서").iterdir()} == BLANK_NAMES
+    assert capsys.readouterr().out.count("저장") == 8
+    assert cli.cmd_blank("T", 2, cfg=cfg) == 0
+    assert {p.name for p in (tmp_path / "빈성적서").iterdir()} == BLANK_NAMES | {blank_store.file_name("T", 2)}
+    assert capsys.readouterr().out.count("그대로") == 8
+    assert cli.cmd_blank(cfg={"cert": {"blank_dir": ""}}) == 0 and len(list((cli.OUT / "blank").iterdir())) == 8
+
+
+def test_blank_dir_config():
+    real = watcher.load_config()["cert"]["blank_dir"]
+    assert real.endswith("\\00_AGENT\\성적서\\빈성적서")
+    assert blank_store.blank_dir({}).name == "빈성적서" and blank_store.blank_dir({"cert": {"blank_dir": ""}}) is None
+
+
+def test_blanks_rewrite_only_changed(tmp_path):
+    s = blank_store.save(tmp_path)
+    assert {p.name for p in s.written} == BLANK_NAMES and not s.errors
+    with pymupdf.open(tmp_path / "빈양식_전체.pdf") as d:
+        assert len(d) == 7
+    assert align.read_qr(align.load_pages(tmp_path / blank_store.file_name("T"))[0]).endswith(f"T-{forms.versions('T')[-1]}")
+    for p in s.files:
+        os.utime(p, (1e9, 1e9))
+    (tmp_path / blank_store.file_name("A")).write_bytes(b"old")
+    s = blank_store.save(tmp_path)
+    assert [p.name for p in s.written] == [blank_store.file_name("A")] and len(s.files) == 8
+    assert (tmp_path / "빈양식_전체.pdf").stat().st_mtime == 1e9
+
+
+def test_blanks_old_versions_move(tmp_path):
+    for n in ("빈양식_T_v1.pdf", "빈양식_T_v1_3장.pdf", "빈양식_T_v99.pdf", "빈양식_메모.pdf", "다른파일_T_v1.pdf"):
+        (tmp_path / n).write_bytes(b"x")
+    (tmp_path / "이전버전").mkdir()
+    (tmp_path / "이전버전" / "빈양식_T_v1.pdf").write_bytes(b"before")
+    s = blank_store.save(tmp_path)
+    assert sorted(p.name for p in (tmp_path / "이전버전").iterdir()) == [
+        "빈양식_T_v1 (2).pdf", "빈양식_T_v1.pdf", "빈양식_T_v1_3장.pdf"]
+    assert (tmp_path / "이전버전" / "빈양식_T_v1.pdf").read_bytes() == b"before" and len(s.moved) == 2
+    assert {p.name for p in tmp_path.glob("*.pdf")} == BLANK_NAMES | {
+        "빈양식_T_v99.pdf", "빈양식_메모.pdf", "다른파일_T_v1.pdf"}
+
+
+def test_blanks_locked_file_does_not_stop_others(tmp_path, monkeypatch):
+    real = type(tmp_path).write_bytes
+
+    def locked(self, data):
+        if self.name == blank_store.file_name("A"):
+            raise PermissionError("열려 있음")
+        return real(self, data)
+    monkeypatch.setattr(type(tmp_path), "write_bytes", locked)
+    s = blank_store.save(tmp_path)
+    assert len(s.written) == 7 and s.errors == [f"{blank_store.file_name('A')} 저장 실패 (PermissionError)"]
+
+
+def test_blanks_at_start(tmp_path, monkeypatch):
+    cfg = {"cert": {"enabled": False, "blank_dir": str(tmp_path / "성적서" / "빈성적서")}}
+    assert blank_store.at_start(cfg) is None and not (tmp_path / "성적서").exists()      # 드롭박스 없는 PC
+    (tmp_path / "성적서").mkdir()
+    assert len(blank_store.at_start(cfg).written) == 8 and blank_store.at_start(cfg).written == []
+    assert blank_store.at_start({"cert": {"blank_dir": ""}}) is None
+    monkeypatch.setattr(blank_store, "save", lambda folder: 1 / 0)
+    assert blank_store.at_start(cfg) is None                                             # 에이전트는 계속
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_run_loop_saves_blanks_at_start(monkeypatch, dry):
+    import argparse
+
+    import agent
+
+    class Stop(Exception):
+        pass
+
+    def stop(*a):
+        raise Stop
+    seen, cfg = [], {"common": {}}
+    monkeypatch.setattr(agent, "_pipeline", lambda d: (cfg, SimpleNamespace(con=None), None, None))
+    monkeypatch.setattr(agent, "_guarded", stop)
+    monkeypatch.setattr(blank_store, "at_start", seen.append)
+    with pytest.raises(Stop):
+        agent._run_loop(argparse.Namespace(dry_run=dry, once=True))
+    assert seen == ([] if dry else [cfg])
 
 
 # ---------------------------------------------------------------- 정렬·QR·칸

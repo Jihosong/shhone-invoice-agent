@@ -301,6 +301,7 @@ cert:
   enabled: false                  # true: 에이전트가 바퀴마다 inbox 감시. 먼저 'agent.py cert read <파일>' 로 정확도 확인
   inbox: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\현장성적서'   # 처리한 원본 → 처리됨\YYYY-MM\, 실패 → 확인필요\
   done: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\완료성적서'
+  blank_dir: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\빈성적서'   # 현장용 빈 양식: 에이전트 시작·cert blank 때 최신으로, 옛 버전 → 이전버전\. enabled 와 상관없음, "" 면 끔
   auto_print: false               # (2단계 예약) 지금은 켜도 인쇄 안 함 — 'agent.py cert print <ReportNo>' 로만
   model: claude-haiku-5-5         # 1차 판독
   fallback: claude-sonnet-5-5     # 확신 낮은 칸만 재판독
