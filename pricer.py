@@ -65,7 +65,7 @@ class AiUnavailable(Exception):
 
 
 class QuoteDeferred(Exception):
-    """③ 견적서: 그 거래처 견적 캐시가 오늘 것이 아니라 바퀴 끝에 다시 읽음 → 이 행은 이번 바퀴 건너뜀 (시트·DB 그대로)."""
+    """③ 견적서: 그 거래처 견적 캐시가 2시간 넘어 바퀴 끝에 다시 읽음 → 이 행은 이번 바퀴 건너뜀 (시트·DB 그대로)."""
 
 
 HUMAN_KEEP_DAYS = 90  # 이 기간 안의 사람 단가는 재견적 대신 복원 (사양이 같을 때)
@@ -753,7 +753,7 @@ class Pricer:
     def quote_from_quotes(self, inp, max_conf=None, rx=None, use_ai: bool = True):
         """③ 같은 거래처 6개월 내 견적서 유사품 → (단가, 산출근거, 상태, method, conf) 또는 None (④로).
         1차(동일품 규칙) 일치 = high, 2차(Haiku '같다') = mid. 상한(max_conf·레이덱스)이 있으면 그 아래로 — 확인 흐름은 그대로.
-        1차 실패 + 그 거래처 캐시가 오늘 것 아님 + 바퀴 끝 sync 가능 → QuoteDeferred (이 행은 다음 바퀴에)."""
+        1차 실패 + 그 거래처 캐시가 2시간 넘음 + 바퀴 끝 sync 가능 → QuoteDeferred (이 행은 다음 바퀴에)."""
         import quote_price
 
         if not inp.client or self.con is None:
@@ -761,7 +761,7 @@ class Pricer:
         try:
             hit = quote_price.find(self.con, inp, None, use_ai=False)
             if hit is None and self.quote_sync is not None and self.quote_sync.want(inp.client, inp.reg_no):
-                logger.info("견적서 캐시가 오늘 것 아님 거래처={} → 바퀴 끝에 그 거래처 견적서 다시 읽고 다음 바퀴에 견적",
+                logger.info("견적서 캐시가 2시간 넘음 거래처={} → 바퀴 끝에 그 거래처 견적서 다시 읽고 다음 바퀴에 견적",
                             inp.client)
                 raise QuoteDeferred(inp.client)
             if hit is None and use_ai:

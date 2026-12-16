@@ -658,6 +658,27 @@ def read_today(con: sqlite3.Connection, client: str = "", reg_no: str = "", toda
     return False
 
 
+def read_age(con: sqlite3.Connection, client: str = "", reg_no: str = "", now: datetime | None = None) -> float | None:
+    """그 거래처 견적 캐시를 읽은 지 몇 초 (전체 목록·그 사업자번호·그 이름 중 가장 최근). 읽은 적 없으면 None."""
+    now = now or datetime.now()
+    best = None
+    try:
+        for k in (ALL_KEY, reg_no, client):
+            if not k:
+                continue
+            got = con.execute("SELECT read_at FROM quote_reads WHERE key=?", (k,)).fetchone()
+            if not got or not got[0]:
+                continue
+            try:
+                age = (now - datetime.fromisoformat(str(got[0]))).total_seconds()
+            except ValueError:
+                continue
+            best = age if best is None else min(best, age)
+    except sqlite3.OperationalError:
+        return None
+    return best
+
+
 def summary_line(st: dict, dry_run: bool = False) -> str:
     return ((("(dry-run, DB 안 바꿈) " if dry_run else "") +
              f"견적서 {st['seen']}건 읽음: 저장 {st['saved']}건 (품목 {st['items']}줄, 품목 못 읽음 {st['no_items']}건), "
@@ -701,6 +722,7 @@ def format_items(rows: list[dict]) -> list[str]:
 
 # ---------------------------------------------------------------- 에이전트 자동 실행
 INTERVAL_SEC = 30 * 60
+CACHE_MAX_AGE_SEC = 2 * 60 * 60   # 거래처 견적 캐시가 이보다 오래되면 (동일품 이력 없는 행을 만났을 때) 그 거래처만 다시 읽음
 
 
 def _default_runner(clients: list[str] | None) -> tuple[int, list[str]]:
@@ -724,14 +746,16 @@ def _default_lock():
 class QuoteSync:
     """견적서 sync 자동 실행 (에이전트 바퀴 끝, agent.py _run_loop).
     - 하루 1회 전체: 오늘 전체 목록을 아직 안 읽었으면 (재시작 뒤 첫 바퀴 = 매일 06:00 재시작 뒤).
-    - 거래처만: pricer 가 '동일품 이력 없음 + 그 거래처 캐시가 오늘 것 아님'으로 want()를 부르면 이번 바퀴 끝에 그 거래처만.
+    - 거래처만: pricer 가 '동일품 이력 없음 + 그 거래처 캐시가 2시간 넘음'으로 want()를 부르면 이번 바퀴 끝에 그 거래처만.
       그 행은 이번 바퀴 견적을 미룬다(want()가 True) — 다음 바퀴에 새 캐시로 ③, 그래도 없으면 ④.
-    - 전체 빈도 30분에 1회 (unreg_sync 처럼). 경리나라 잠금은 try_acquire — 바쁘면 다음 바퀴. 같은 거래처는 하루 한 번만 시도.
+    - 전체 빈도 30분에 1회 (unreg_sync 처럼). 경리나라 잠금은 try_acquire — 바쁘면 다음 바퀴. 같은 거래처는 2시간에 한 번만 시도
+      (읽기 실패로 캐시가 안 새로워져도 30분마다 다시 열지 않게).
     - enabled=False(sheets.yaml gyeongri.quote_list.auto)면 아무것도 안 함 — want() 는 늘 False (③는 있는 캐시로만).
     어떤 예외도 밖으로 안 냄."""
 
     def __init__(self, con: sqlite3.Connection | None = None, enabled: bool = True, runner=None, lock_factory=None,
-                 clock=time.monotonic, interval: float = INTERVAL_SEC, headless=None, today=date.today):
+                 clock=time.monotonic, interval: float = INTERVAL_SEC, headless=None, today=date.today,
+                 now=datetime.now, max_age: float = CACHE_MAX_AGE_SEC):
         self.con = con
         self.enabled = enabled
         self.runner = runner or _default_runner
@@ -740,9 +764,11 @@ class QuoteSync:
         self.interval = interval
         self.headless = headless
         self.today = today
+        self.now = now
+        self.max_age = max_age
         self.last_run: float | None = None
         self.pending: dict[str, str] = {}      # 이번 바퀴 끝에 읽을 거래처 (키 → 이름)
-        self.tried: dict[str, date] = {}       # 거래처 키 → 마지막 시도 날짜 (하루 한 번)
+        self.tried: dict[str, float] = {}      # 거래처 키 → 마지막 시도 clock() (max_age 에 한 번)
         self._busy_logged = False
         self.full_tried: date | None = None    # 하루 1회 전체를 시도한 날 (실패해도 그날은 다시 안 함 — 매 30분 크롬 방지)
 
@@ -760,7 +786,11 @@ class QuoteSync:
         if not self.enabled or not client or self.con is None:
             return False
         key = reg_no or client
-        if self.tried.get(key) == self.today() or read_today(self.con, client, reg_no, self.today()):
+        last = self.tried.get(key)
+        if last is not None and self.clock() - last < self.max_age:
+            return False
+        age = read_age(self.con, client, reg_no, self.now())
+        if age is not None and age < self.max_age:
             return False
         if key in self.pending:
             return True
@@ -795,7 +825,7 @@ class QuoteSync:
         if self._is_headless():
             self.last_run = self.clock()
             for k in self.pending:
-                self.tried[k] = day
+                self.tried[k] = self.clock()
             self.pending.clear()
             return "headless"
         lk = self.lock_factory()
@@ -809,7 +839,7 @@ class QuoteSync:
         if full:
             self.full_tried = day
         for k in self.pending:
-            self.tried[k] = day
+            self.tried[k] = self.clock()
         self.pending.clear()
         try:
             logger.info("견적서 sync ({})", "하루 1회 전체" if targets is None else "거래처 " + ", ".join(targets))

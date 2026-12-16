@@ -4,7 +4,7 @@
 """
 import json
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -118,7 +118,7 @@ def test_sheets_yaml_quote_fields_fixed():
     do = qc["detail_open"]
     assert do["enabled"] is True and do["fn"] == "fn_PopupCall" and do["args"] == ["{TRANS_STAT_SEQ}"]
     assert do["click"] == ".popupcall" and do["page"] == "trgm_srch_etc" and do["max"] == 100
-    assert qc.get("auto") is False       # 여전히 읽기 전용·자동 꺼짐
+    assert qc.get("auto") is True        # 자동 켜짐 (하루 1회 전체 + 캐시 2시간 넘은 거래처만), 여전히 읽기 전용
 
 
 def test_parse_real_list_response_with_yaml_fields():
@@ -153,7 +153,7 @@ def test_merge_six_month_cut_and_other_client(con):
                                            "reg_no": OTHER_REG, "total": 1}},
               "items": {"20261214-D001": [{"item": "호닝", "spec": "Ø50", "qty": 1, "unit_price": 1, "remark": ""}]},
               "raw": {}}
-    st = qs.merge(con, parsed, today=today, client="가사")
+    st = qs.merge(con, parsed, today=today, client="가사", now="2026-12-14T09:00:00")
     assert (st["saved"], st["old"], st["other_client"], st["items"]) == (1, 1, 1, 1)
     assert [r[0] for r in con.execute("SELECT quote_no FROM quotes")] == ["20261214-D001"]
     assert qs.read_today(con, "가사", REG, today) and not qs.read_today(con, "나다", OTHER_REG, today)
@@ -163,7 +163,7 @@ def test_merge_complete_removes_vanished_and_old(con):
     today = date(2026, 12, 14)
     add_quote(con, "20261201-D001", "2026-12-01")          # 경리나라에서 지워짐
     add_quote(con, "20260101-D001", "2026-01-01")          # 6개월 넘음
-    st = qs.merge(con, {"quotes": {}, "items": {}, "raw": {}}, today=today, complete=True)
+    st = qs.merge(con, {"quotes": {}, "items": {}, "raw": {}}, today=today, complete=True, now="2026-12-14T09:00:00")
     assert st["removed"] == 1
     assert con.execute("SELECT COUNT(*) FROM quotes").fetchone()[0] == 0
     assert con.execute("SELECT COUNT(*) FROM quote_items").fetchone()[0] == 0
@@ -356,17 +356,45 @@ def test_no_defer_when_cache_today_or_tried(con, tmp_path):
     assert price == 61000 and sync.pending == {}
 
 
-def test_thirty_minute_limit_and_once_per_client_per_day(con):
+def test_thirty_minute_limit_and_once_per_client_per_two_hours(con):
     clock, runs = [0.0], []
     sync = mk_sync(con, clock, runs)
     sync.full_tried = TODAY                               # 오늘 전체는 시도함(실패) → 거래처만
     assert sync.want("가사", REG) and sync.maybe_run() == "ok" and runs == [["가사"]]
     con.execute("DELETE FROM quote_reads WHERE key=?", (REG,))
     clock[0] = 60
-    assert not sync.want("가사", REG)                    # 오늘 이미 시도한 거래처
+    assert not sync.want("가사", REG)                    # 2시간 안에 이미 시도한 거래처
     assert not sync.want("나다", OTHER_REG)              # 30분 안 → 미루지 않음 (④로)
     clock[0] = 31 * 60
     assert sync.want("나다", OTHER_REG) and sync.maybe_run() == "ok" and runs[-1] == ["나다"]
+
+
+def test_client_reread_when_cache_older_than_two_hours(con):
+    clock, runs = [0.0], []
+    sync = mk_sync(con, clock, runs)
+    sync.full_tried = TODAY
+    wall = [datetime(2026, 12, 14, 9, 0, 0)]
+    sync.now = lambda: wall[0]
+    qs.mark_read(con, [qs.ALL_KEY], now="2026-12-14T06:00:00")    # 오늘 06:00 전체 읽음 → 3시간 지남
+    assert sync.want("가사", REG) and sync.maybe_run() == "ok" and runs == [["가사"]]
+    qs.mark_read(con, [REG, "가사"], now="2026-12-14T09:00:00")   # 러너가 실제 시각으로 적은 것을 고정
+    clock[0], wall[0] = 31 * 60, datetime(2026, 12, 14, 10, 0, 0)
+    assert not sync.want("가사", REG)                             # 그 거래처 캐시 1시간 → 그대로 ③/④
+    clock[0], wall[0] = 2 * 3600 + 60, datetime(2026, 12, 14, 11, 1, 0)
+    assert sync.want("가사", REG)                                 # 2시간 넘음 → 다시 읽기
+    assert sync.maybe_run() == "ok" and runs[-1] == ["가사"]
+
+
+def test_failed_client_read_retried_after_two_hours_not_thirty_minutes(con):
+    clock, runs = [0.0], []
+    sync = qs.QuoteSync(con, runner=lambda t: (runs.append(t), (1, ["실패"]))[1], lock_factory=lambda: Lock(),
+                        clock=lambda: clock[0], headless=False)
+    sync.full_tried = TODAY
+    assert sync.want("가사", REG) and sync.maybe_run() == "fail"   # 캐시 없음 → 시도, 실패
+    clock[0] = 31 * 60
+    assert not sync.want("가사", REG)                             # 30분 지나도 같은 거래처는 2시간 안 → 미루지 않음
+    clock[0] = 2 * 3600
+    assert sync.want("가사", REG)
 
 
 def test_daily_full_once_and_busy_lock(con):

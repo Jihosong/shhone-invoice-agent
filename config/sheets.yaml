@@ -329,7 +329,7 @@ gyeongri:
     statement_printer: ""            # 명세표 프린터 큐 (SumatraPDF -print-to "<큐>"). 비면 윈도우 기본 프린터
     envelope_printer: SHHONE-봉투     # 택배 봉투 프린터 큐 (scripts/setup_envelope_queue.py 가 만듦). 없으면 봉투 기능만 꺼짐
   quote_list:                        # 견적서 → DB (gyeongri/quotes_sync.py, 단가 ③). 견적서는 읽기만 — 만들기·수정·삭제·복사·인쇄 없음
-    auto: false                      # true: 에이전트가 하루 1회 전체 + 동일품 없는 거래처만(30분에 1회) 읽음.
+    auto: true                      # true: 에이전트가 하루 1회 전체 + 동일품 없는 거래처만(캐시 2시간 넘으면, 30분에 1회) 읽음.
                                      #   'agent.py gyeongri quotes sync --dry-run' 결과(logs/web_quote_list_*)를 확인한 뒤 켠다
     row_data: ""                     # 줄 숨은 JSON (비우면 거래명세표 목록과 같은 list.row_data)
     row: ""                          # 줄 (비우면 list.row)

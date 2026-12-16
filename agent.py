@@ -224,7 +224,7 @@ def _run_loop(args: argparse.Namespace) -> None:
     qauto = bool(((cfg.get("gyeongri") or {}).get("quote_list") or {}).get("auto", False))
     quotes = quotes_sync.QuoteSync(getattr(w, "con", None), enabled=qauto and not args.dry_run)
     if p is not None:
-        p.quote_sync = quotes   # pricer: 동일품 이력 없음 + 캐시가 오늘 것 아님 → 그 거래처만 바퀴 끝에 다시 읽기 (그 행은 한 바퀴 미룸)
+        p.quote_sync = quotes   # pricer: 동일품 이력 없음 + 그 거래처 캐시가 2시간 넘음 → 그 거래처만 바퀴 끝에 다시 읽기 (그 행은 한 바퀴 미룸)
     import month_end
     monthly = month_end.MonthEndWatch(cfg) if "pipe" in (cfg.get("sheets") or {}) else None
     import stock
