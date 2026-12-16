@@ -1,8 +1,9 @@
 """성적서 양식 7종 그리기 (A4, mm 좌표 — 왼쪽 위 기준). 확정 시안(2026-12-16) 좌표 그대로, 글꼴만 맑은 고딕.
 
-현장용(빈칸·코너마크·QR=SHHONE-CERT|form=<종류>-v1)과 제출용(값 채움·QR=Report No. 메타)을 같은 코드로 그린다.
+현장용(빈칸·코너마크·QR=SHHONE-CERT|form=<종류>-<버전>)과 제출용(값 채움·QR=Report No. 메타)을 같은 코드로 그린다.
 입력 칸은 그리면서 Form.field() 로 위치를 적어 두고, 그것이 layouts/<종류>.json (읽기가 씀).
-양식 좌표를 바꾸면 VERSION 을 올리고 `python -m cert.forms` 로 JSON 을 다시 만든다 (이미 인쇄된 양식은 옛 JSON 필요).
+양식 좌표를 바꾸면 VERSIONS 에 새 버전을 더하고 `python -m cert.forms` 로 JSON 을 다시 만든다. 옛 버전도 그릴 수 있게 두고
+옛 JSON 도 남긴다 — 이미 인쇄된 종이는 QR 의 버전에 맞는 JSON 으로 읽는다. 새로 그리는 것은 늘 마지막 버전.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ ASSETS = ROOT / "assets" / "cert"
 STAMP = ROOT / "assets" / "stamp.jpg"
 LAYOUTS = Path(__file__).resolve().parent / "layouts"
 FONT_FILES = {"KR": r"C:\Windows\Fonts\malgun.ttf", "KRB": r"C:\Windows\Fonts\malgunbd.ttf"}
-VERSION = "v1"
+VERSIONS = {"H": ("v1", "v2")}         # 없는 종류는 v1 하나. H-v2: 그림 50→46mm, 표 4mm 위로 (6행 각도 칸이 QR 과 안 겹치게)
 W, H = A4
 GRAY, WHITE = HexColor("#777777"), HexColor("#ffffff")
 QR_PREFIX = "SHHONE-CERT|form="
@@ -40,6 +41,10 @@ KINDS = {
     "C": dict(title="씨에스엠", client="씨에스엠", item="중통 임호닝", image="drawing_csm.png"),
 }
 ROWS = {"P": 3, "H": 6, "T": 10}      # 한 장의 측정 줄 수 (번호 이어가는 양식)
+
+
+def versions(kind: str) -> tuple[str, ...]:
+    return VERSIONS.get(kind, ("v1",))
 
 
 def _fonts() -> None:
@@ -59,8 +64,10 @@ def _width(s: str, size: float, font: str = "KRB") -> float:
 class Form:
     """한 장 그리기. data=None 이면 현장용(빈칸), dict(칸ID → 글자)면 제출용. fields 에 칸 위치가 쌓인다."""
 
-    def __init__(self, c, kind: str, data: dict | None = None, report_no: str = "", meta: str = ""):
+    def __init__(self, c, kind: str, data: dict | None = None, report_no: str = "", meta: str = "",
+                 version: str | None = None):
         self.c, self.kind, self.data = c, kind, data
+        self.version = version or versions(kind)[-1]
         self.report_no, self.meta = report_no, meta
         self.fields: dict[str, dict] = {}
         self.qr: list[float] = []
@@ -344,7 +351,7 @@ class Form:
             for x0, w, lab, key, typ in cols:
                 self.cell(f"r{i}_{key}", x0, t, w, rh, f"{lab} {i}행", typ)
 
-    def table_H(self, top=204, rh=9):
+    def table_H(self, top, rh=9):
         hh = 8
         tol, ra, ang = self.hints(7)
         self.label(15, top, 14, hh * 2, "No.")
@@ -421,7 +428,7 @@ class Form:
     def footer(self):
         import qrcode
 
-        fid, left = f"{self.kind}-{VERSION}", self.kind == "T"
+        fid, left = f"{self.kind}-{self.version}", self.kind == "T"
         q = qrcode.QRCode(box_size=4, border=0)
         q.add_data(self.meta if self.filled else QR_PREFIX + fid)
         q.make()
@@ -459,11 +466,14 @@ class Form:
             if image is None:
                 self.diagram(140, closed=kind == "AC")
             elif kind == "H":
-                self.image(140, image, 150, 50, 55)
+                up = 0 if self.version == "v1" else 4
+                self.image(140, image, 150, 50 - up, 55 - up)
+                self.table_H(204 - up)
             else:
                 self.image(140, image)
-            {"A": self.table_A, "AC": self.table_A, "P": self.table_P, "H": self.table_H,
-             "M": self.table_MC, "C": self.table_MC}[kind]()
+            if kind != "H":
+                {"A": self.table_A, "AC": self.table_A, "P": self.table_P, "M": self.table_MC,
+                 "C": self.table_MC}[kind]()
         self.footer()
         self.c.showPage()
         return self
@@ -485,8 +495,8 @@ def wrap(s: str, size: float, room: float) -> list[str]:
 
 
 # ---------------------------------------------------------------- 파일로
-def blank_pdf(path, kinds, copies: int = 1) -> Path:
-    """현장용 빈 양식. kinds = 종류 하나 또는 목록."""
+def blank_pdf(path, kinds, copies: int = 1, version: str | None = None) -> Path:
+    """현장용 빈 양식. kinds = 종류 하나 또는 목록. version 을 안 주면 종류마다 마지막 버전."""
     _fonts()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,7 +504,7 @@ def blank_pdf(path, kinds, copies: int = 1) -> Path:
     c.setTitle("호닝 검사 보고서 (현장용)")
     for kind in [kinds] if isinstance(kinds, str) else kinds:
         for _ in range(copies):
-            Form(c, kind).draw()
+            Form(c, kind, version=version).draw()
     c.save()
     return path
 
@@ -512,31 +522,36 @@ def filled_pdf(path, kind: str, pages: list[dict], report_no: str, meta: str) ->
     return path
 
 
-def build_layout(kind: str) -> dict:
+def build_layout(kind: str, version: str | None = None) -> dict:
     """양식을 그려 보고 칸 위치를 뽑음 (mm, 왼쪽 위 기준 [x, 위, 폭, 높이])."""
     _fonts()
-    f = Form(canvas.Canvas(BytesIO(), pagesize=A4), kind).draw()
-    return {"kind": kind, "version": VERSION, "title": KINDS[kind]["title"], "page_mm": [210, 297],
+    f = Form(canvas.Canvas(BytesIO(), pagesize=A4), kind, version=version).draw()
+    return {"kind": kind, "version": f.version, "title": KINDS[kind]["title"], "page_mm": [210, 297],
             "marks": [[x, t, MARK, MARK] for x, t in MARKS], "qr": f.qr, "fields": f.fields}
 
 
-def load_layout(kind: str, version: str = VERSION) -> dict:
-    lay = json.loads((LAYOUTS / f"{kind}.json").read_text(encoding="utf-8"))
-    if lay["version"] != version:
-        raise KeyError(f"양식 {kind}-{version} 칸 위치 없음 (지금 {lay['version']})")
-    return lay
+def layout_name(kind: str, version: str) -> str:
+    return f"{kind}.json" if version == "v1" else f"{kind}-{version}.json"
+
+
+def load_layout(kind: str, version: str | None = None) -> dict:
+    """그 버전의 칸 위치 (안 주면 마지막 버전). 모르는 버전이면 KeyError."""
+    version = version or versions(kind)[-1]
+    if version not in versions(kind):
+        raise KeyError(f"양식 {kind}-{version} 칸 위치 없음 (아는 버전 {', '.join(versions(kind))})")
+    return json.loads((LAYOUTS / layout_name(kind, version)).read_text(encoding="utf-8"))
 
 
 def write_layouts(folder: Path = LAYOUTS) -> dict[str, int]:
     folder.mkdir(parents=True, exist_ok=True)
     out = {}
-    for kind in KINDS:
-        lay = build_layout(kind)
+    for kind, version in ((k, v) for k in KINDS for v in versions(k)):
+        lay = build_layout(kind, version)
         body = ",\n".join(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}" for k, v in lay["fields"].items())
         head = {k: v for k, v in lay.items() if k != "fields"}
         text = json.dumps(head, ensure_ascii=False)[:-1] + ',\n "fields": {\n' + body + "\n }}\n"
-        (folder / f"{kind}.json").write_text(text, encoding="utf-8")
-        out[kind] = len(lay["fields"])
+        (folder / layout_name(kind, version)).write_text(text, encoding="utf-8", newline="\n")
+        out[f"{kind}-{version}"] = len(lay["fields"])
     return out
 
 

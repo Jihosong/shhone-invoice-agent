@@ -29,12 +29,12 @@ def blanks(tmp_path_factory):
     return dict(zip(forms.KINDS, align.load_pages(path)))
 
 
-def scan(blanks, kind, cells, angle=0.0, scale=1.0, turn=0):
+def scan(blanks, kind, cells, angle=0.0, scale=1.0, turn=0, version=None):
     """빈 양식에 글자를 써 넣고 스캐너 유리(A4보다 조금 큼) 위에 삐딱하게 놓은 그림."""
     im = Image.fromarray(cv2.cvtColor(blanks[kind], cv2.COLOR_BGR2RGB))
     d = ImageDraw.Draw(im)
     for fid, s in cells.items():
-        x, t, w, h = forms.load_layout(kind)["fields"][fid]["rect"]
+        x, t, w, h = forms.load_layout(kind, version)["fields"][fid]["rect"]
         size = int(min(h * 0.62, 4.2) * align.PX)
         font = ImageFont.truetype(forms.FONT_FILES["KR"], size)
         while d.textlength(s, font=font) > (w - 1) * align.PX and size > 12:
@@ -136,8 +136,8 @@ def _geometry(page):
 
 
 def test_blank_forms_same_geometry_as_reference(tmp_path):
-    """참고 PDF(확정 시안)와 선·표·그림·도장·QR·코너마크 자리가 같음 (글꼴만 다름)."""
-    with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", list(forms.KINDS))) as mine, \
+    """v1 은 참고 PDF(확정 시안)와 선·표·그림·도장·QR·코너마크 자리가 같음 (글꼴만 다름)."""
+    with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", list(forms.KINDS), version="v1")) as mine, \
             pymupdf.open(forms.ASSETS / "reference_blank_v1.pdf") as ref:
         assert len(mine) == len(ref) == 7
         for kind, a, b in zip(forms.KINDS, mine, ref):
@@ -149,12 +149,53 @@ def test_layout_json_matches_code():
     counts = {}
     for kind in forms.KINDS:
         lay = forms.load_layout(kind)
-        assert lay == json.loads(json.dumps(forms.build_layout(kind))), f"{kind}: python -m cert.forms 로 다시 만들 것"
+        for v in forms.versions(kind):
+            assert forms.load_layout(kind, v) == json.loads(json.dumps(forms.build_layout(kind, v))), \
+                f"{kind}-{v}: python -m cert.forms 로 다시 만들 것"
         counts[kind] = len(lay["fields"])
         for fid, f in lay["fields"].items():
             x, t, w, h = f["rect"]
             assert w > 3 and h > 3 and 0 < x and x + w <= 196 and t + h < 290, fid
     assert counts == {"A": 19, "AC": 19, "P": 24, "H": 45, "T": 93, "M": 19, "C": 19}
+
+
+def test_haegil_v2_moves_table_off_the_qr():
+    """H-v2: 표 칸만 4mm 위로, 머리글·QR 은 그대로, 어느 칸도 QR 과 안 겹침. 나머지 6종은 v1."""
+    v1, v2 = forms.load_layout("H", "v1"), forms.load_layout("H")
+    assert (v1["version"], v2["version"]) == ("v1", "v2") and (forms.LAYOUTS / "H-v2.json").is_file()
+    assert v1["qr"] == v2["qr"] and v1["fields"].keys() == v2["fields"].keys()
+    for fid, a in v1["fields"].items():
+        (x, t, w, h), b = a["rect"], v2["fields"][fid]["rect"]
+        up = 0 if a["group"] == "head" else 4
+        assert b == pytest.approx([x, t - up, w, h]), fid
+
+    def over(lay):
+        x, t, w, h = lay["qr"]
+        return [k for k, f in lay["fields"].items() if f["rect"][0] < x + w and f["rect"][0] + f["rect"][2] > x
+                and f["rect"][1] < t + h and f["rect"][1] + f["rect"][3] > t]
+    assert over(v1) == ["r6_ang"] and over(v2) == []
+    assert {forms.load_layout(k)["version"] for k in forms.KINDS if k != "H"} == {"v1"}
+    for kind, version in (("A", "v2"), ("H", "v3")):
+        with pytest.raises(KeyError):
+            forms.load_layout(kind, version)
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_haegil_both_versions_are_read(tmp_path, version):
+    """이미 인쇄한 v1 종이도 QR 버전대로 읽고, 제출용은 새 양식으로."""
+    page = {"H": align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", "H", version=version))[0]}
+    cells = {**HH, **h_rows(6)}
+    img = scan(page, "H", cells, 1.2, 0.98, version=version)
+    assert align.align(img).version == version
+    v, _ = vis(tmp_path, [cells])
+    (r,) = reader.read_file(save_pdf(tmp_path / "s.pdf", [img]), v, master(*MASTER))
+    assert not r.checks and r.pages[0]["r6_ang"] == "25°" and r.pages[0]["r6_tol"] == "+0.01"
+    lay = forms.load_layout("H", version)
+    done, empty = align.align(img).img, align.align(page["H"]).img
+    for k in h_rows(6):
+        f = lay["fields"][k]
+        assert align.ink_mm2(done, f["rect"], f["border"], lay["qr"]) >= INK_MIN, k
+        assert align.ink_mm2(empty, f["rect"], f["border"], lay["qr"]) < INK_MIN, k
 
 
 def test_filled_uses_same_boxes_and_has_no_corner_marks(tmp_path):
@@ -187,7 +228,7 @@ def test_align_qr_and_crops(blanks, kind, angle, scale, turn):
     ids = [k for k, f in lay["fields"].items() if "fixed" not in f]
     cells = {k: "0.57" for k in ids[::2]}            # 한 칸 걸러 씀 → 이웃 칸과 안 섞이는지
     al = align.align(scan(blanks, kind, cells, angle, scale, turn))
-    assert (al.kind, al.version) == (kind, "v1")
+    assert (al.kind, al.version) == (kind, "v2" if kind == "H" else "v1")
     ink = {k: align.ink_mm2(al.img, lay["fields"][k]["rect"], lay["fields"][k]["border"], lay["qr"]) for k in ids}
     assert {k for k, v in ink.items() if v >= INK_MIN} == set(cells)
     g = cv2.cvtColor(al.img, cv2.COLOR_BGR2GRAY)     # 코너마크가 제자리 (0.3mm 안)
