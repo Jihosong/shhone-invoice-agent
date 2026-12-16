@@ -1,0 +1,22 @@
+{"kind": "A", "version": "v1", "title": "기본 뚫린", "page_mm": [210, 297], "marks": [[8, 8, 5, 5], [197, 8, 5, 5], [8, 284, 5, 5], [197, 284, 5, 5]], "qr": [181, 270, 14, 14],
+ "fields": {
+  "client": {"rect": [28, 64.6, 57, 7], "label": "수신", "type": "client", "group": "head", "border": false},
+  "in_y": {"rect": [35.5, 79.4, 10.5, 5.4], "label": "입고일자 년", "type": "date", "group": "head", "border": false},
+  "in_m": {"rect": [51, 79.4, 7, 5.4], "label": "입고일자 월", "type": "date", "group": "head", "border": false},
+  "in_d": {"rect": [63, 79.4, 7, 5.4], "label": "입고일자 일", "type": "date", "group": "head", "border": false},
+  "insp_y": {"rect": [35.5, 85.9, 10.5, 5.4], "label": "검사일자 년", "type": "date", "group": "head", "border": false},
+  "insp_m": {"rect": [51, 85.9, 7, 5.4], "label": "검사일자 월", "type": "date", "group": "head", "border": false},
+  "insp_d": {"rect": [63, 85.9, 7, 5.4], "label": "검사일자 일", "type": "date", "group": "head", "border": false},
+  "item": {"rect": [15, 121, 45, 14], "label": "품명", "type": "text", "group": "head", "border": true},
+  "spec": {"rect": [60, 121, 45, 14], "label": "규격", "type": "spec", "group": "head", "border": true},
+  "qty": {"rect": [105, 121, 15, 14], "label": "수량", "type": "qty", "group": "head", "border": true},
+  "note": {"rect": [120, 121, 75, 14], "label": "비고", "type": "text", "group": "head", "border": true},
+  "X_A": {"rect": [50, 232, 45, 10], "label": "A-X", "type": "num", "group": "table", "border": true},
+  "X_B": {"rect": [95, 232, 45, 10], "label": "B-X", "type": "num", "group": "table", "border": true},
+  "X_C": {"rect": [140, 232, 55, 10], "label": "C-X", "type": "num", "group": "table", "border": true},
+  "Y_A": {"rect": [50, 242, 45, 10], "label": "A-Y", "type": "num", "group": "table", "border": true},
+  "Y_B": {"rect": [95, 242, 45, 10], "label": "B-Y", "type": "num", "group": "table", "border": true},
+  "Y_C": {"rect": [140, 242, 55, 10], "label": "C-Y", "type": "num", "group": "table", "border": true},
+  "ra": {"rect": [50, 259, 40, 10], "label": "조도", "type": "ra", "group": "table", "border": true},
+  "ang": {"rect": [140, 259, 55, 10], "label": "해칭 각도", "type": "angle", "group": "table", "border": true}
+ }}

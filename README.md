@@ -30,6 +30,7 @@ shhone-invoice-agent/
 │   ├── record.py         # 업로드 성공 뒤 DB·시트·파일 이동
 │   ├── quotes_sync.py    # 견적서 목록 읽기(읽기 전용) → quotes·quote_items, 하루 1회·거래처별 자동 sync
 │   └── cli.py            # agent.py gyeongri upload / find / color / manager / status
+├── cert/                 # 성적서: 양식(forms·layouts)·정렬(align)·판독(vision·reader)·값(values)·결과(output·store)·감시(watch)
 ├── issuer/
 │   ├── excel_upload.py   # 엑셀일괄등록 파일 만들기
 │   ├── outbox.py         # 발행기: 명세표발행대기 → outbox 파일 → 마감
@@ -563,6 +564,23 @@ python agent.py gyeongri status                          # 크롬 살아 있음�
 
 **2026-11-29 NUC dry-run**: `20261129_0944.xls` — (주)선기산업 2026-11-27 품목 1 합계 525,800. 중복 확인(11-27 목록 11건에 없음) →
 화면에 1줄 읽힘(오류 칸 0, 거래처 자동 매칭) → 대조 일치 → 저장 안 누르고 화면 비움. 49초.
+
+## 성적서 자동화 1단계 (cert/ — 호닝 검사 보고서)
+현장에서 손으로 채운 양식 스캔 → 읽기 → 제출용 PDF(디지털 사본). 인쇄는 명령으로만.
+
+```
+python agent.py cert blank <A|AC|P|H|T|M|C|all> [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 data/cert/blank)
+python agent.py cert read <스캔파일>      # 판독 시험: 값·검토 JPG·PDF 미리보기(data/cert/read). 원본·완료 폴더·certs·문자 안 건드림
+python agent.py cert find <ReportNo|거래처> / cert status / cert print <ReportNo>
+```
+- 양식: A 기본 뚫린 · AC 기본 막힌 · P 코리아나까조 · H 해길상사 · T 태승기계 · M 모베이스 · C 씨에스엠. 현장용과 제출용은 `cert/forms.py` 가
+  같은 좌표로 그림. 칸 위치(mm)는 `cert/layouts/<종류>.json` — 양식 코드를 고치면 `python -m cert.forms` 로 다시 만들기. 이미 나눠 준 종이와
+  좌표가 달라지면 `VERSION` 도 올릴 것 (QR 의 버전이 다른 종이는 `[양식 버전 모름]` 으로 확인필요).
+- 감시(`config/sheets.yaml` `cert.enabled: true`, 기본 꺼짐): 현장성적서 폴더의 PDF/JPG/PNG 를 한 바퀴에 한 파일. 원본은 `처리됨\YYYY-MM`,
+  사람이 봐야 하면 `확인필요`. 결과는 완료성적서에 `<거래처>_<검사일>_<ReportNo>[_확인필요].pdf` 와 `…_검토.jpg`, 문자 1통.
+- 읽기: 코너마크 4개로 정렬 → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
+  기록 `logs/ai_calls.jsonl` source=cert_read, 하루 500회까지. 스캔할 때 네 귀퉁이 검은 표시가 잘리면 `[정렬 실패]`.
+- `[확인]` 은 검토 JPG·파일 이름·문자에만 나오고 제출용 PDF 에는 안 들어감. 범위 밖 값도 쓴 그대로 둠.
 
 ## 택배 봉투 자동 출력 (envelope.py)
 

@@ -1,0 +1,257 @@
+"""읽은 글자 → 제출용 값. 값 정규화(공차·조도·각도·날짜)와 범위 검사. 전부 순수 함수, 숫자는 Decimal."""
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+NA = "N/A"
+D0 = Decimal(0)
+NUM = r"(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)"
+_NA_RE = re.compile(r"^n\s*[/.\\]?\s*a\.?$", re.I)
+_NUM_RE = re.compile(rf"^{NUM}$")
+_SIGNED_RE = re.compile(rf"^([+-]?)({NUM})$")
+_FULL_RE = re.compile(rf"^Ø?({NUM})([+-]|\|)({NUM})$")  # 57.15+0.025 (부호를 빠뜨린 '57.15 0.025' 는 +)
+_RANGE_RE = re.compile(rf"^({NUM})~({NUM})$")
+NEAR = Decimal(2)                                        # 치수 − 기준값이 이보다 크면 같은 치수로 안 봄
+
+
+def clean(text) -> str:
+    """모양만 정리: 전각→반각, 지름 기호 → Ø, 긴 빼기표 → -, 물결 → ~, N/A 통일."""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    s = re.sub("[φΦϕ⌀ø∅]", "Ø", s)
+    s = re.sub("[−–—‐‑]", "-", s)
+    s = re.sub("[〜～∼˜]", "~", s)
+    s = s.replace("º", "°").replace("˚", "°")
+    s = re.sub(r"[ \t]+", " ", s)
+    return NA if _NA_RE.match(s) else s
+
+
+def tight(text) -> str:
+    """공백 없앤 글자. 숫자와 숫자 사이 공백은 '|' 로 남김 ('45.43 0' 이 45.430 이 되지 않게)."""
+    s = re.sub(r"(?<=\d)\s+(?=\d)", "|", clean(text))
+    s = re.sub(r"\s+", "", s)
+    return re.sub(r"(?<=\d),(?=\d)", ".", s)             # 소수점을 쉼표로 쓴 것
+
+
+def dec(s) -> Decimal:
+    return Decimal(str(s))
+
+
+def plain(d: Decimal) -> str:
+    return format(d, "f")
+
+
+def signed(d: Decimal) -> str:
+    """편차 표기: +0.025 / -0.01 / 0."""
+    return "0" if d == 0 else ("+" if d > 0 else "-") + plain(abs(d))
+
+
+# ---------------------------------------------------------------- 공차·범위
+@dataclass(frozen=True)
+class Tol:
+    base: Decimal | None = None
+    lo: Decimal | None = None
+    hi: Decimal | None = None
+    base_text: str = ""
+
+
+def _sgn(sign: str, num: str) -> Decimal:
+    return -dec(num) if sign == "-" else dec(num)
+
+
+def parse_tol(text) -> Tol:
+    """'Ø45.43 +0~+0.05' · '45.5~45.53' · 'Ø25.4-0.0~-0.025' · 'Ø30 ±0.02' · 'Ø185+0.03' → 기준값·하한·상한.
+    기준값이 둘 이상이라 하나로 못 정하면 base=None (추측하지 않음)."""
+    s = tight(text)
+    if not s or s == NA:
+        return Tol()
+    found = re.findall(rf"Ø({NUM})(?=([+±-]?))", s)
+    bases = [b for b, _ in found]
+    if not bases:   # Ø 를 안 쓴 것: 맨 앞 숫자만 (Ra·각도·길이 숫자를 기준값으로 잘못 잡지 않게)
+        m = re.match(rf"({NUM})(?!\d)", s)
+        bases = [m.group(1)] if m and dec(m.group(1)) >= 3 else []
+    uniq = list(dict.fromkeys(bases))
+    if len(uniq) == 2 and re.search(rf"Ø{re.escape(uniq[0])}~Ø?{re.escape(uniq[1])}", s):
+        uniq = uniq[:1]                                  # Ø45.5~Ø45.53
+    if len(uniq) > 1:
+        with_tol = list(dict.fromkeys(b for b, sg in found if sg))
+        uniq = with_tol if len(with_tol) == 1 else []
+    base = uniq[0] if uniq else None
+    rest = s.split(base, 1)[1] if base else ("" if bases else s)
+    if base is None and bases:
+        return Tol()
+    rest = rest.removeprefix("|")
+    lo = hi = None
+    if base and (m := re.match(rf"~Ø?({NUM})", rest)) and D0 < dec(m.group(1)) - dec(base) < 1:
+        lo, hi = D0, dec(m.group(1)) - dec(base)
+    elif m := re.match(rf"\(?±({NUM})", rest):
+        lo, hi = -dec(m.group(1)), dec(m.group(1))
+    elif m := re.match(rf"\(?([+-]?)({NUM})(?:~([+-]?)|/([+-]))({NUM})", rest):
+        lo, hi = sorted((_sgn(m.group(1), m.group(2)), _sgn(m.group(3) or m.group(4) or "", m.group(5))))
+    elif m := re.match(rf"\(?([+-])({NUM})", rest):
+        lo, hi = sorted((D0, _sgn(m.group(1), m.group(2))))
+    if lo is not None and max(abs(lo), abs(hi)) > NEAR:
+        lo = hi = None
+    return Tol(dec(base) if base else None, lo, hi, base or "")
+
+
+def parse_limit(text) -> Decimal | None:
+    s = re.sub(r"^(Ra)", "", tight(text), flags=re.I)
+    return dec(s) if _NUM_RE.match(s) else None
+
+
+def parse_ra_range(text) -> tuple[Decimal | None, Decimal | None]:
+    """규격 글 속 'Ra0.8~1.0' → (0.8, 1.0). 범위가 아니면 (None, None)."""
+    m = re.search(rf"Ra({NUM})~({NUM})", tight(text), re.I)
+    return (dec(m.group(1)), dec(m.group(2))) if m else (None, None)
+
+
+def parse_angle(text, spread=5) -> tuple[Decimal | None, Decimal | None]:
+    """각도 힌트: '25~35' 그대로, '30±3', 값 하나 '30' 이면 ±spread."""
+    spread = dec(spread)
+    s = re.sub(r"[°도]", "", tight(text))
+    if m := _RANGE_RE.match(s):
+        return dec(m.group(1)), dec(m.group(2))
+    if m := re.match(rf"^({NUM})±({NUM})$", s):
+        return dec(m.group(1)) - dec(m.group(2)), dec(m.group(1)) + dec(m.group(2))
+    return (dec(s) - spread, dec(s) + spread) if _NUM_RE.match(s) else (None, None)
+
+
+def outside(v: Decimal | None, lo, hi) -> bool:
+    return v is not None and ((lo is not None and v < lo) or (hi is not None and v > hi))
+
+
+# ---------------------------------------------------------------- 측정값
+@dataclass
+class Val:
+    text: str                          # 제출용에 쓸 글자
+    nums: tuple[Decimal, ...] = ()     # 범위 검사할 숫자 (편차·Ra·각도)
+    problem: str = ""                  # 사람이 볼 이유 ('' = 문제 없음)
+    base: str = ""                     # 칸에 적힌 기준값
+
+
+def split_dev(text, base: Decimal | None) -> tuple[Decimal | None, str, str]:
+    """측정 칸 글자 → (편차, 칸에 적힌 기준값, 문제). '57.15+0.025'·'57.175'·'+0.025'·'0.025' 모두 0.025."""
+    s = tight(text).replace("±0", "0")
+    if m := _FULL_RE.match(s):
+        why = f"기준값 {m.group(1)} ≠ {plain(base)}" if base is not None and dec(m.group(1)) != base else ""
+        return _sgn(m.group(2), m.group(3)), m.group(1), why
+    if not (m := _SIGNED_RE.match(s.removeprefix("Ø"))):
+        return None, "", "숫자 아님"
+    v = _sgn(m.group(1), m.group(2))
+    if m.group(1) or (abs(v) < 1 and not s.startswith("Ø")):
+        return (v, "", "") if abs(v) <= NEAR else (None, "", "편차가 너무 큼")
+    if base is None:
+        return None, "", "기준값을 몰라 편차로 못 바꿈"
+    if abs(v - base) <= NEAR:
+        return v - base, "", ""
+    return None, "", f"기준값 {plain(base)} 과 안 맞음"
+
+
+def dev_value(text, base: Decimal | None, base_text: str, first: bool) -> Val:
+    """태승·모베이스·씨에스엠: A열 X축 첫 칸만 'Ø기준값 편차', 나머지는 편차만."""
+    s = clean(text)
+    if s in ("", NA):
+        return Val(s)
+    d, own, why = split_dev(s, base)
+    if d is None or why:
+        return Val(s, problem=why, base=own)             # 값은 쓴 그대로
+    shown = signed(d)
+    if first:
+        b = base_text or own
+        if b:
+            shown = f"Ø{b} {shown}"
+        else:
+            why = "기준값 없음"
+    return Val(shown, (d,), why, own)
+
+
+def num_value(text, base: Decimal | None = None) -> Val:
+    """기본·나까조·해길 공차 칸: 쓴 모양 그대로 (공백만 정리), 범위 검사용 편차만 계산."""
+    s = clean(text)
+    if s in ("", NA):
+        return Val(s)
+    t = tight(s)
+    if m := _FULL_RE.match(t):
+        return Val(f"{'Ø' if t.startswith('Ø') else ''}{m.group(1)} {m.group(2).replace('|', '+')}{m.group(3)}",
+                   (_sgn(m.group(2), m.group(3)),) if base is None or dec(m.group(1)) == base else (),
+                   "" if base is None or dec(m.group(1)) == base else f"기준값 {m.group(1)} ≠ {plain(base)}")
+    if not _SIGNED_RE.match(t.removeprefix("Ø")):
+        return Val(s, problem="숫자 아님")
+    d, _, why = split_dev(t, base)
+    return Val(t, (d,) if d is not None else (), why if base is not None else "")
+
+
+def ra_value(text) -> Val:
+    s = clean(text)
+    if s in ("", NA):
+        return Val(s)
+    t = re.sub(r"(?i)^ra[:=]?|[μµu]m$", "", tight(s))
+    if _NUM_RE.match(t):
+        return Val("Ra " + plain(dec(t)), (dec(t),))
+    if m := _RANGE_RE.match(t):
+        a, b = dec(m.group(1)), dec(m.group(2))
+        return Val(f"Ra {plain(a)}~{plain(b)}", (a, b))
+    return Val(s, problem="숫자 아님")
+
+
+def angle_value(text) -> Val:
+    s = clean(text)
+    if s in ("", NA):
+        return Val(s)
+    t = re.sub(r"^각도|[°도]", "", tight(s))
+    if _NUM_RE.match(t):
+        return Val(t + "°", (dec(t),))
+    if m := _RANGE_RE.match(t):
+        return Val(f"{m.group(1)}~{m.group(2)}°", (dec(m.group(1)), dec(m.group(2))))
+    return Val(s, problem="숫자 아님")
+
+
+def shape_ok(typ: str, text) -> bool:
+    """그 칸에 나올 만한 모양인가 (아니면 더 좋은 모델로 다시 읽음). 빈 칸·N/A 는 늘 통과."""
+    s = clean(text)
+    if s in ("", NA):
+        return True
+    t = tight(s)
+    if typ in ("num", "dev"):
+        return bool(_FULL_RE.match(t) or _SIGNED_RE.match(t.removeprefix("Ø").replace("±", "")))
+    if typ == "ra":
+        return not ra_value(s).problem
+    if typ == "angle":
+        return not angle_value(s).problem or parse_angle(s) != (None, None)
+    if typ == "limit":
+        return parse_limit(s) is not None
+    if typ == "signed":
+        return bool(_SIGNED_RE.match(t))
+    if typ == "base":
+        return bool(_NUM_RE.match(t.removeprefix("Ø")))
+    if typ == "tol":
+        return parse_tol(s) != Tol()
+    if typ == "date":
+        return t.isdigit()
+    if typ in ("qty", "spec"):
+        return bool(re.search(r"\d", t))
+    return True
+
+
+# ---------------------------------------------------------------- 날짜
+def read_date(y, m, d, fallback: date) -> tuple[tuple[str, str, str], date | None, str]:
+    """년·월·일 칸 → (쓸 글자 셋, 날짜, 문제). 다 비었으면 (빈칸, None, '')."""
+    raw = [re.sub(r"\D", "", clean(v)) for v in (y, m, d)]
+    if not any(clean(v) for v in (y, m, d)):
+        return ("", "", ""), None, ""
+    why = ""
+    if not raw[0]:
+        raw[0], why = str(fallback.year), "년 빈칸"
+    if len(raw[0]) == 2:
+        raw[0] = "20" + raw[0]
+    try:
+        got = date(*(int(v) for v in raw))
+    except ValueError:
+        return tuple(clean(v) for v in (y, m, d)), None, "날짜 아님"
+    if abs((got - fallback).days) > 366:
+        why = "스캔 날짜와 1년 넘게 차이"
+    return (str(got.year), str(got.month), str(got.day)), got, why

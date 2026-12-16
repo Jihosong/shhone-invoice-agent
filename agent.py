@@ -22,6 +22,8 @@
     python agent.py notify test "문구"  # SMS 설정 확인용 실제 1통 발송 (.env NCP_*·SMS_*)
     python agent.py notify summary      # 지금 시점 일일 요약 1통 즉시 발송 (테스트용)
     python agent.py notify log [--today]  # 문자 전송 기록(sms_log)
+    python agent.py cert blank <종류|all> [--copies N] [--out 폴더]  # 성적서 현장용 빈 양식
+    python agent.py cert read <스캔파일>  # 성적서 판독 시험 (읽기만) / cert find · status · print <ReportNo>
     python agent.py gyeongri check  # 경리나라 웹(크롬) 자동화 타당성 확인 — 데스크톱 세션에서 실행 (data/probe/web_*)
     python agent.py gyeongri upload <xls> [--dry-run]  # 웹 엑셀일괄등록 (중복 확인·대조, dry-run은 저장 안 누름)
     python agent.py gyeongri find --date 2026-11-27 [--client 이름|사업자번호] [--total 합계]  # 목록 조회
@@ -227,6 +229,10 @@ def _run_loop(args: argparse.Namespace) -> None:
     monthly = month_end.MonthEndWatch(cfg) if "pipe" in (cfg.get("sheets") or {}) else None
     import stock
     stockw = stock.StockWatch(cfg, w.con) if "pipe" in (cfg.get("sheets") or {}) else None
+    certw = None
+    if (cfg.get("cert") or {}).get("enabled") and not args.dry_run:
+        from cert.watch import CertWatch
+        certw = CertWatch(cfg, w.con, progress=hangwatch.progress)
     while True:
         started = time.monotonic()
         _guarded(lambda: _quote_cycle(w, p))
@@ -252,6 +258,12 @@ def _run_loop(args: argparse.Namespace) -> None:
             hangwatch.progress("재고 차감 끝")
         if not args.dry_run:   # 보류-미등록 행이 있으면 거래처 sync (30분에 1회, 같은 행에 신규 0곳 2회 연속이면 2시간·문자 1통) → 다음 바퀴에 해제
             unreg.maybe_run(w.snapshots)
+            if certw is not None:   # 현장성적서 스캔 → 완료성적서 (한 바퀴에 한 파일)
+                try:
+                    certw.tick(w.snapshots)
+                except Exception:
+                    logger.exception("성적서 처리 실패 — 다음 바퀴에 다시")
+                hangwatch.progress("성적서 끝")
             quotes.maybe_run()   # 견적서: 하루 1회 전체(재시작 뒤 첫 바퀴) + 요청된 거래처만 — 30분에 최대 1회 (gyeongri.lock)
         w.api.report()  # 1분마다 Sheets API 호출 수 (한도 사용자당 60/분)
         notifier.tick()  # 문자: 파일 생성 즉시·확인 필요 10분 묶음·조용 시간 이월·매일 일일 요약
@@ -806,6 +818,30 @@ def cmd_stock(args: argparse.Namespace) -> None:
         print(s)
 
 
+def cmd_cert(args: argparse.Namespace) -> None:
+    """agent.py cert blank | read | find | status | print."""
+    import sys
+
+    from cert import cli
+
+    if args.cert_cmd == "blank":
+        sys.exit(cli.cmd_blank(args.kind, args.copies, args.out))
+    if args.cert_cmd == "read":
+        from config.settings import settings
+        sys.exit(cli.cmd_read(args.file, settings.DB_PATH, args.out))
+    con = _db()
+    try:
+        if args.cert_cmd == "find":
+            rc = cli.cmd_find(con, " ".join(args.query))
+        elif args.cert_cmd == "status":
+            rc = cli.cmd_status(con)
+        else:
+            rc = cli.cmd_print(con, args.report_no)
+    finally:
+        con.close()
+    sys.exit(rc)
+
+
 def cmd_calibrate(args: argparse.Namespace) -> None:
     print("calibrate: TODO")
 
@@ -973,6 +1009,24 @@ def main() -> None:
     p_stu = p_st.add_parser("undo", help="그 행 차감 되돌림: undo <행ID>")
     p_stu.add_argument("row_id")
     p_stu.set_defaults(func=cmd_stock)
+    p_ce = sub.add_parser("cert", help="성적서(호닝 검사 보고서)").add_subparsers(dest="cert_cmd", required=True)
+    p_ceb = p_ce.add_parser("blank", help="현장용 빈 양식 PDF: blank <A|AC|P|H|T|M|C|all>")
+    p_ceb.add_argument("kind")
+    p_ceb.add_argument("--copies", type=int, default=1, help="한 파일에 몇 장 (기본 1)")
+    p_ceb.add_argument("--out", help="저장 폴더 (기본 data/cert/blank)")
+    p_ceb.set_defaults(func=cmd_cert)
+    p_cer = p_ce.add_parser("read", help="스캔을 읽기만 (정확도 시험): 값 출력 + 검토 JPG. 원본·완료성적서·DB·문자 안 건드림")
+    p_cer.add_argument("file")
+    p_cer.add_argument("--dry-run", action="store_true", help="안 줘도 같음 - read 는 늘 읽기만 함")
+    p_cer.add_argument("--out", help="검토 JPG 폴더 (기본 data/cert/read/<파일>_<시각>)")
+    p_cer.set_defaults(func=cmd_cert)
+    p_cef = p_ce.add_parser("find", help="만든 성적서 찾기: find <ReportNo 또는 거래처>")
+    p_cef.add_argument("query", nargs="+")
+    p_cef.set_defaults(func=cmd_cert)
+    p_ce.add_parser("status", help="오늘 처리·확인필요 수").set_defaults(func=cmd_cert)
+    p_cep = p_ce.add_parser("print", help="제출용 PDF 를 명세표 프린터로 (수동): print <ReportNo>")
+    p_cep.add_argument("report_no")
+    p_cep.set_defaults(func=cmd_cert)
     p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
     p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")
     p_ait.add_argument("--timeout", type=float, default=45.0, help="요청 timeout 초 (재시도 없음, 기본 45)")

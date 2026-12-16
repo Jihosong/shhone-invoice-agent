@@ -34,6 +34,7 @@ def migrate(con: sqlite3.Connection) -> bool:
     import pricer
     import stock
     import watcher
+    from cert import store as cert_store
     from gyeongri import quotes_sync, record
 
     if con.in_transaction:
@@ -45,6 +46,7 @@ def migrate(con: sqlite3.Connection) -> bool:
     pricer.ensure_job_quotes(con)
     stock.ensure_tables(con)
     quotes_sync.ensure_tables(con)
+    cert_store.ensure_tables(con)
     con.commit()
     if key is not None:
         _done.add(key)

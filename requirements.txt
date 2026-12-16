@@ -22,3 +22,8 @@ requests
 pytest
 pypdf
 pymupdf
+numpy
+opencv-python-headless
+pyzbar
+qrcode
+reportlab

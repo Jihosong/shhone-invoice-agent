@@ -610,6 +610,14 @@ class Notifier:
                          (self.now().isoformat(timespec="seconds"), "unreg", "", "", with_prefix(text)))
         self.tick(summary=False)
 
+    def cert_alert(self, text: str) -> None:
+        """성적서 처리 결과 (cert/watch.py — 스캔 한 파일에 한 통). 파일 생성 문자와 같은 한도·조용 시간 규칙."""
+        if not self.on("cert_alert") or self.con is None:
+            return
+        self.con.execute("INSERT INTO notify_queue(at, kind, ref, status, text) VALUES(?,?,?,?,?)",
+                         (self.now().isoformat(timespec="seconds"), "cert", "", "", with_prefix(text)))
+        self.tick(summary=False)
+
     def upload_failed(self, text: str) -> None:
         """web 모드 자동 업로드 실패·보류 — 4번 오류처럼 즉시 (한도·조용 시간 무시). 접두 포함 완성 문구."""
         if self.on("errors"):
@@ -695,7 +703,7 @@ class Notifier:
         for i in fresh:
             if i[2] == "file":
                 out.append(("file", file_message(i[5]), [i]))
-            elif i[2] in ("web", "stock", "unreg"):   # 등록 성공·재고 경고·미등록 거래처 — 완성 문구 그대로
+            elif i[2] in ("web", "stock", "unreg", "cert"):   # 등록 성공·재고 경고·미등록 거래처·성적서 — 완성 문구 그대로
                 out.append(("file", i[5], [i]))
         checks = [i for i in fresh if i[2] in CHECK_KINDS]
         if checks:
@@ -712,7 +720,7 @@ class Notifier:
 
     def _send_group(self, items, header: str) -> None:
         files = [i for i in items if i[2] == "file"]
-        webs = [i for i in items if i[2] in ("web", "stock", "unreg")]
+        webs = [i for i in items if i[2] in ("web", "stock", "unreg", "cert")]
         checks = [i for i in items if i[2] in CHECK_KINDS]
         self.dispatch("file" if (files or webs) and not checks else "check",
                       combined_message([i[5] for i in files], [(i[4], i[5]) for i in checks], [i[5] for i in webs],
@@ -945,6 +953,18 @@ def unreg_alert(text: str) -> None:
             logger.warning("미등록 거래처 알림 실패: {}", e)
     else:
         logger.info("미등록 거래처 알림(notifier 미설정): {}", text)
+
+
+def cert_alert(text: str) -> None:
+    """성적서 처리 결과 문자 (조용 시간·일일 한도 규칙). setup() 전엔 기록만."""
+    sent.append(text)
+    if _inst is not None:
+        try:
+            _inst.cert_alert(text)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("성적서 알림 실패: {}", e)
+    else:
+        logger.info("성적서 알림(notifier 미설정): {}", text)
 
 
 def upload_failed(text: str) -> None:

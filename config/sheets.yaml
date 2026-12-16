@@ -111,6 +111,7 @@ notify:
   summary_time: "17:30"         # 매일(주말 포함) 이 시각 넘은 뒤 한 번 (재시작해도 하루 한 번)
   errors: true                  # 4
   stock_alert: true             # 5 호닝파이프 재고 경고 (1번과 같은 한도·조용 시간)
+  cert_alert: true              # 7 성적서 처리 결과 (스캔 한 파일에 한 통, 1번과 같은 한도·조용 시간)
   unreg_alert: true             # 6 보류-미등록 행: 거래처 sync 2회 연속 '신규 0곳' → 한 통 (1번과 같은 한도·조용 시간)
   daily_limit: 30               # 1·2번 하루 최대 통수 (요약·오류 제외). 넘으면 로그만
   quiet_start: "19:00"          # 조용 시간 시작 ~
@@ -294,6 +295,17 @@ sheets:
       note_col: 10               # J 최근 변동 (머리글이 비면 '최근 변동'을 써 넣음, 다른 글이면 메모 안 씀)
       paint_cols: 10             # 부족 줄 배경 A~J
     price_table: data/price_table.xlsx   # 예비
+
+# 성적서(호닝 검사 보고서) — cert/ 패키지. 현장 양식 스캔 → 읽기 → 제출용 PDF. 재시작해야 반영
+cert:
+  enabled: false                  # true: 에이전트가 바퀴마다 inbox 감시. 먼저 'agent.py cert read <파일>' 로 정확도 확인
+  inbox: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\현장성적서'   # 처리한 원본 → 처리됨\YYYY-MM\, 실패 → 확인필요\
+  done: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\완료성적서'
+  auto_print: false               # (2단계 예약) 지금은 켜도 인쇄 안 함 — 'agent.py cert print <ReportNo>' 로만
+  model: claude-haiku-5-5         # 1차 판독
+  fallback: claude-sonnet-5-5     # 확신 낮은 칸만 재판독
+  settle_sec: 15                  # 파일 크기가 이 시간 동안 안 변해야 처리 (Dropbox 동기화 중 방지)
+  angle_tol_deg: 5                # 각도 힌트가 값 하나('30°')면 ± 이 각도까지 정상
 
 # 경리나라 웹(크롬) 자동화 — gyeongri/web.py · agent.py gyeongri check
 gyeongri:

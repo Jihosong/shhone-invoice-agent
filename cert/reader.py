@@ -1,0 +1,454 @@
+"""스캔 파일 → 보고서(Report) 목록. 폴더·DB 는 건드리지 않음 (watch·cli 가 함).
+
+쪽마다 정렬·양식 판별·칸 읽기 → 같은 양식·같은 공차/힌트끼리 묶기 → 현황표 대조 → 값 정규화·범위 검사.
+"""
+from __future__ import annotations
+
+import re
+import secrets
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+from loguru import logger
+
+from cert import CertError, align, clients, forms, sheetrows, values
+from cert.vision import CONF_OK, INK_MIN, Cell
+
+HEAD_INHERIT = ("client", "in_y", "in_m", "in_d", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
+DATES = (("in", "입고일자"), ("insp", "검사일자"))
+
+
+@dataclass
+class Page:
+    """읽은 한 쪽. text/conf/crop/ink 는 칸ID 별."""
+    no: int
+    kind: str
+    layout: dict
+    text: dict[str, str] = field(default_factory=dict)
+    conf: dict[str, float] = field(default_factory=dict)
+    ink: dict[str, float] = field(default_factory=dict)
+    crop: dict[str, np.ndarray] = field(default_factory=dict)
+    inherited: set[str] = field(default_factory=set)   # 앞 장 값을 물려받은 칸
+
+    def low(self, fid: str) -> str:
+        """읽기 자체가 미심쩍은 이유 ('' = 괜찮음)."""
+        if fid in self.inherited or fid not in self.crop:
+            return ""
+        if self.conf[fid] < CONF_OK:
+            return "판독 확신 낮음"
+        has = self.ink[fid] >= INK_MIN
+        if has and not self.text[fid]:
+            return "글씨가 있는데 못 읽음"
+        if self.text[fid] and not has:
+            return "빈 칸으로 보이는데 글자가 읽힘"
+        return ""
+
+
+@dataclass
+class Tile:
+    """검토 그림 한 칸: 손글씨 조각 | 읽은 값."""
+    label: str
+    crop: np.ndarray | None
+    value: str
+    reason: str = ""          # 있으면 [확인] (빨간 테두리)
+
+
+@dataclass
+class Report:
+    kind: str
+    client: str               # 제출용·파일 이름에 쓰는 거래처명
+    day: date                 # 검사일자 (파일 이름·ReportNo)
+    report_no: str
+    row_id: str
+    pages: list[dict]         # 제출용 장마다 {칸ID: 글자}
+    tiles: list[Tile]
+    source_pages: list[int]
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def checks(self) -> list[str]:
+        return [t.label for t in self.tiles if t.reason]
+
+    @property
+    def base_name(self) -> str:
+        who = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", self.client).strip(" ._") or "수신미상"
+        return f"{who}_{self.day:%Y%m%d}_{self.report_no}" + ("_확인필요" if self.checks else "")
+
+    @property
+    def meta(self) -> str:
+        p = self.pages[0]
+        item = " ".join(v for v in (p.get("item") or forms.KINDS[self.kind]["item"], p.get("spec") or tol_text(p)) if v)
+        return f"SHHONE QC Report {self.report_no} | {self.client} | {item} | 검사 {self.day.isoformat()}"
+
+
+def tol_text(cells: dict) -> str:
+    """태승 Tolerance 줄 → 'Ø57.15 +0~+0.025'."""
+    b, lo, hi = (cells.get(k) or "" for k in ("tol_base", "tol_lo", "tol_hi"))
+    return f"Ø{b} {lo}~{hi}" if b else ""
+
+
+# ---------------------------------------------------------------- 쪽 읽기
+def read_page(img, no: int, vision, tag: str = "") -> Page:
+    try:
+        al = align.align(img)
+        lay = forms.load_layout(al.kind, al.version)
+    except CertError as e:
+        raise CertError(f"{e} — {no}쪽") from None
+    except KeyError as e:
+        raise CertError(f"[양식 버전 모름] {e.args[0]} — {no}쪽") from None
+    pg = Page(no, al.kind, lay)
+    groups: dict[str, list[Cell]] = {}
+    for fid, f in lay["fields"].items():
+        if "fixed" in f:
+            continue
+        c = Cell(fid, f["type"], align.crop(al.img, f["rect"], 2.0, lay["qr"]),
+                 align.ink_mm2(al.img, f["rect"], f["border"], lay["qr"]))
+        pg.crop[fid], pg.ink[fid] = c.img, c.ink
+        groups.setdefault("table" if f["group"] == "table" else "head", []).append(c)
+    for name in ("head", "table"):
+        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip())
+        for fid, a in got.items():
+            pg.text[fid], pg.conf[fid] = a["text"], a["conf"]
+    return pg
+
+
+def read_pages(path, vision, progress=None) -> list[Page]:
+    path = Path(path)
+    imgs = [(i, im) for i, im in enumerate(align.load_pages(path), 1) if not align.is_blank(im)]
+    if not imgs:
+        raise CertError("[빈 파일] 글자가 있는 쪽이 없음")
+    out = []
+    for i, im in imgs:
+        if progress:
+            progress(f"성적서 {path.name} {i}쪽")
+        out.append(read_page(im, i, vision, path.name))
+    return out
+
+
+# ---------------------------------------------------------------- 묶기
+def inherit(pages: list[Page]) -> None:
+    """둘째 장부터 통째로 비운 머리글·힌트는 같은 양식 앞 장 값으로 (수신, 날짜 셋, 규격 …, 힌트 전체)."""
+    last: dict[str, Page] = {}
+    for p in pages:
+        prev = last.get(p.kind)
+        if prev is not None:
+            hint = [k for k, f in p.layout["fields"].items() if f["group"] == "hint"]
+            for ids in (["client"], ["in_y", "in_m", "in_d"], ["insp_y", "insp_m", "insp_d"], ["item"], ["spec"],
+                        ["qty"], ["note"], hint):
+                ids = [k for k in ids if k in p.text]
+                if ids and not any(p.text[k] or p.ink[k] >= INK_MIN for k in ids):
+                    for k in ids:
+                        p.text[k], p.conf[k] = prev.text[k], prev.conf[k]
+                        p.inherited.add(k)
+        last[p.kind] = p
+
+
+def limits(p: Page, angle_spread=5) -> dict:
+    """그 쪽의 공차·조도·각도 기준 (힌트 → 없으면 규격 글)."""
+    t = p.text
+    if "tol_base" in t:
+        base = values.tight(t["tol_base"]).removeprefix("Ø")
+        tol = values.parse_tol("Ø" + base) if base else values.Tol()
+        tol = values.Tol(tol.base, sign_of(t["tol_lo"]), sign_of(t["tol_hi"]), tol.base_text)
+        if tol.lo is not None and tol.hi is not None and tol.lo > tol.hi:
+            tol = values.Tol(tol.base, tol.hi, tol.lo, tol.base_text)
+    else:
+        tol = values.parse_tol(hint_tol(t)) if t.get("tol_hint") else values.Tol()
+        if tol == values.Tol() or (tol.base is None and tol.lo is None):
+            tol = values.parse_tol(t.get("spec"))
+    ra = (values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
+    if ra == (None, None):
+        ra = values.parse_ra_range(t.get("spec"))
+    return {"tol": tol, "ra": ra, "ang": values.parse_angle(t.get("ang_hint"), angle_spread)}
+
+
+def hint_tol(t: dict) -> str:
+    """공차 힌트 글자. 인쇄된 'Ø' 뒤에 쓰므로 치수로 시작하면 Ø 를 붙임."""
+    s = values.clean(t.get("tol_hint"))
+    return "Ø" + s if re.match(r"\d{1,3}(?:\.\d+)?", s) and values.tight(s)[:2] not in ("0.", "0~", "0|") else s
+
+
+def sign_of(text):
+    m = re.match(rf"^([+-]?)({values.NUM})$", values.tight(text))
+    return (-values.dec(m.group(2)) if m.group(1) == "-" else values.dec(m.group(2))) if m else None
+
+
+def group_key(p: Page) -> tuple:
+    lim = limits(p)
+    tol = lim["tol"]
+    key = (p.kind, tol.base, tol.lo, tol.hi, lim["ra"], lim["ang"])
+    if p.kind == "T":
+        return key
+    who = re.sub(r"\s", "", p.text.get("client", ""))
+    return (*key, who, sheetrows.numbers(p.text.get("spec")))
+
+
+def group(pages: list[Page]) -> list[list[Page]]:
+    out: dict[tuple, list[Page]] = {}
+    for p in pages:
+        out.setdefault(group_key(p), []).append(p)
+    return list(out.values())
+
+
+# ---------------------------------------------------------------- 보고서
+class Builder:
+    """한 묶음(같은 양식·같은 기준의 쪽들) → Report."""
+
+    def __init__(self, pages: list[Page], scan_day: date, master=None, sheet_items=(), angle_spread=5, taken=None):
+        self.pages, self.first = pages, pages[0]
+        self.kind = self.first.kind
+        self.scan_day, self.master, self.items = scan_day, master, list(sheet_items or ())
+        self.spread = angle_spread
+        self.taken = taken or (lambda no: False)
+        self.tiles: list[Tile] = []
+        self.notes: list[str] = []
+        self.head: dict[str, str] = {}
+
+    def add(self, p: Page, fid: str, label: str, value: str, reason: str = "", force: bool = False) -> None:
+        """검토 칸 하나. 아무것도 안 쓰인 칸은 이유가 있을 때만."""
+        reason = p.low(fid) or reason
+        if value or reason or force or p.ink.get(fid, 0) >= INK_MIN:
+            self.tiles.append(Tile(label, p.crop.get(fid), value, reason))
+
+    def build(self) -> Report:
+        day = self.header()
+        self.same_head()
+        lim = limits(Page(0, self.kind, self.first.layout, {**self.first.text, "spec": self.head.get("spec", "")}),
+                     self.spread)
+        self.hints(lim)
+        body = self.numbered(lim) if self.kind in forms.ROWS else self.single(lim)
+        pages = [{**self.head, **b} for b in body] or [dict(self.head)]
+        return Report(self.kind, self.client, day, self.number(day), self.row_id, pages, self.tiles,
+                      [p.no for p in self.pages], self.notes)
+
+    def number(self, day: date) -> str:
+        tail = self.row_id[:6].upper()
+        no = f"SH-{self.kind}-{day:%Y%m%d}-{tail}"
+        while not tail or self.taken(no):       # 행을 못 찾았거나 그 행 번호를 이미 씀 (공차별 보고서·다시 찍은 스캔)
+            tail = secrets.token_hex(3).upper()
+            no = f"SH-{self.kind}-{day:%Y%m%d}-{tail}"
+        return no
+
+    # ------------------------------------------------------------ 머리글
+    def header(self) -> date:
+        p, t = self.first, self.first.text
+        fixed = forms.KINDS[self.kind]
+        if fixed["client"]:
+            self.client = fixed["client"]
+            official = clients.official(self.master, self.client)
+        else:
+            hit = clients.match(self.master, t.get("client", ""))
+            self.client = official = hit.name
+            if hit.sure:                          # 거래처 목록과 정확히 맞으면 확신 낮아도 통과
+                p.conf["client"] = 1.0
+            self.add(p, "client", "수신", hit.name, "" if hit.sure else hit.how, True)
+        self.head["client"] = self.client
+        day = self.scan_day
+        for pre, label in DATES:
+            ids = [f"{pre}_{k}" for k in "ymd"]
+            shown, got, why = values.read_date(*(t.get(i, "") for i in ids), self.scan_day)
+            low = next((p.low(i) for i in ids if p.low(i)), "")
+            crop = [p.crop[i] for i in ids if i in p.crop]
+            if pre == "insp":
+                if got:
+                    day = got
+                elif not any(shown) and not low:
+                    shown = (str(day.year), str(day.month), str(day.day))
+                    why = ""
+            self.head.update(zip(ids, shown))
+            text = "-".join(shown) if any(shown) else ""
+            if text or low or why:
+                self.tiles.append(Tile(label, hstack(crop), text, low or why))
+        self.reconcile(official)
+        for fid, label in (("qty", "수량"), ("note", "비고")):
+            if fid in t:
+                self.head[fid] = t[fid]
+                self.add(p, fid, label, t[fid])
+        return day
+
+    def reconcile(self, official: str) -> None:
+        """현황표 대조: 닮은 미출고 행이 있으면 품명·규격 글자를 그 값으로 (전용 양식의 인쇄된 품명은 그대로)."""
+        p, t = self.first, self.first.text
+        self.row_id = ""
+        item, spec = t.get("item", ""), t.get("spec", "")
+        if "spec" not in t:                       # 태승: 품목 표 없음 — Tolerance 로 행ID 만 찾음
+            got, _ = sheetrows.best(self.items, official, "", tol_text(t))
+            self.row_id = got.row_id if got else ""
+            return
+        got, score = sheetrows.best(self.items, official, item, spec)
+        why_item = why_spec = ""
+        if got:
+            self.row_id = got.row_id
+            same = sheetrows.numbers(spec) == sheetrows.numbers(got.spec)
+            if not same:
+                why_spec = f"손글씨 '{spec}' 와 현황표 숫자가 다름"
+            self.notes.append(f"현황표 {got.row_id} 대조({score:.2f}): 규격 '{spec}' → '{got.spec}'")
+            spec = got.spec
+            if same:
+                p.conf["spec"] = 1.0              # 숫자까지 같은 행이 있음 → 읽기 확인됨
+            if "item" in t and got.item and (not item or sheetrows.similar(item, got.item) >= 0.5):
+                if item and sheetrows.similar(item, got.item) < sheetrows.MIN_SIMILAR:
+                    why_item = f"손글씨 '{item}' 와 현황표 품명이 다름"
+                item = got.item
+                if not why_item and t["item"]:
+                    p.conf["item"] = 1.0
+        if "item" in t:
+            self.head["item"] = item
+            self.add(p, "item", "품명", item, why_item)
+        self.head["spec"] = spec
+        self.add(p, "spec", "규격", spec, why_spec)
+
+    def same_head(self) -> None:
+        """둘째 장부터 다시 쓴 머리글이 첫 장과 다르면 [확인] (제출용은 첫 장 값)."""
+        for n, p in enumerate(self.pages[1:], 2):
+            for fid in HEAD_INHERIT:
+                if fid not in p.text or fid in p.inherited:
+                    continue
+                a, b = values.tight(self.first.text[fid]), values.tight(p.text[fid])
+                if a != b and b:
+                    self.tiles.append(Tile(f"{n}장째 {p.layout['fields'][fid]['label']}", p.crop[fid], p.text[fid],
+                                           "첫 장과 다름"))
+
+    def hints(self, lim: dict) -> None:
+        for n, p in enumerate(self.pages, 1):
+            for fid, f in p.layout["fields"].items():
+                if f["group"] != "hint" or (n > 1 and fid in p.inherited):
+                    continue
+                raw, why = p.text.get(fid, ""), ""
+                shown = raw
+                if f["type"] == "signed" and raw:
+                    d = sign_of(raw)
+                    shown = values.signed(d) if d is not None else raw
+                    if d == 0:
+                        shown = raw if raw[0] in "+-" else "+" + raw
+                elif f["type"] == "angle":
+                    shown = re.sub(r"\s*[°도]$", "", raw)
+                elif f["type"] in ("base", "tol"):
+                    shown = raw.removeprefix("Ø").strip()
+                if raw and not values.shape_ok(f["type"], raw):
+                    why = "숫자 아님"
+                if n == 1:
+                    self.head[fid] = shown
+                label = f["label"] if n == 1 else f"{n}장째 {f['label']}"
+                self.add(p, fid, label, shown, why)
+        if self.kind == "T" and lim["tol"].base is None:
+            p = self.first
+            if not any(t.label == "공차 기준값" and t.reason for t in self.tiles):
+                self.tiles.append(Tile("공차 기준값", p.crop.get("tol_base"), p.text.get("tol_base", ""), "기준값 없음"))
+
+    # ------------------------------------------------------------ 측정값
+    def measure(self, p: Page, fid: str, typ: str, lim: dict, label: str, first: bool = False) -> str:
+        """칸 하나 정규화 + 범위 검사 → 제출용 글자 (검토 칸도 추가)."""
+        raw, tol = p.text.get(fid, ""), lim["tol"]
+        if typ == "dev":
+            base, text = tol.base, tol.base_text
+            if base is None and self.own_base:
+                base, text = values.dec(self.own_base), self.own_base
+            v, rng = values.dev_value(raw, base, text, first), (tol.lo, tol.hi)
+        elif typ == "num":
+            v, rng = values.num_value(raw, tol.base), (tol.lo, tol.hi)
+        elif typ == "ra":
+            v, rng = values.ra_value(raw), lim["ra"]
+        else:
+            v, rng = values.angle_value(raw), lim["ang"]
+        why = v.problem
+        if not why and any(values.outside(n, *rng) for n in v.nums):
+            why = "범위 밖 " + "~".join("" if r is None else values.plain(r) for r in rng)
+        self.add(p, fid, label, v.text, why)
+        return v.text
+
+    def find_base(self, pages: list[Page]) -> None:
+        """Tolerance·규격에 기준값이 없으면 측정 칸에 적힌 기준값 (모두 같을 때만)."""
+        own = {values.split_dev(p.text[k], None)[1] for p in pages for k, f in p.layout["fields"].items()
+               if f["type"] == "dev" and p.text.get(k)} - {""}
+        self.own_base = own.pop() if len(own) == 1 else ""
+
+    def single(self, lim: dict) -> list[dict]:
+        """기본·모베이스·씨에스엠: 한 장 = 한 개. 여러 장이면 장마다 그대로."""
+        self.find_base(self.pages)
+        out = []
+        for n, p in enumerate(self.pages, 1):
+            pre = f"{n}장째 " if len(self.pages) > 1 else ""
+            out.append({fid: self.measure(p, fid, f["type"], lim, pre + f["label"], fid == "X_A")
+                        for fid, f in p.layout["fields"].items() if f["group"] == "table"})
+        return out
+
+    def numbered(self, lim: dict) -> list[dict]:
+        """나까조·해길·태승: 안 쓴 줄을 빼고 번호를 이어 매겨 다시 나눔."""
+        self.find_base(self.pages)
+        rows = []
+        for p in self.pages:
+            for i in range(1, forms.ROWS[self.kind] + 1):
+                ids = [k for k, f in p.layout["fields"].items() if f["group"] == "table" and k.startswith(f"r{i}_")]
+                meas = [k for k in ids if not k.endswith("_tag")]
+                if any(p.text.get(k) or p.ink.get(k, 0) >= INK_MIN for k in meas):
+                    rows.append((p, i, ids))
+        tags = self.tags(rows) if self.kind == "T" else []
+        per, out = forms.ROWS[self.kind], []
+        for n, (p, i, ids) in enumerate(rows, 1):
+            slot = (n - 1) % per + 1
+            if slot == 1:
+                out.append({f"no{k}": str(n + k - 1) for k in range(1, per + 1)})
+            for fid in ids:
+                part = fid.split("_", 1)[1]
+                new = f"r{slot}_{part}"
+                if part == "tag":
+                    out[-1][new], why = tags[n - 1]
+                    self.add(p, fid, f"TAG #{n}", tags[n - 1][0], why)
+                    continue
+                label = {"tol": f"공차 {n}행", "ang": f"각도 {n}행"}.get(part)
+                if label is None:
+                    if self.kind == "T":
+                        label = f"Ra #{n}" if part == "ra" else f"#{n} {part[2]}-{part[0]}"
+                    else:
+                        label = f"조도 {n}행" if part == "ra" else f"조도 {n}-{part[2:]}"
+                out[-1][new] = self.measure(p, fid, p.layout["fields"][fid]["type"], lim, label, new == "r1_X_A")
+        return out
+
+    def tags(self, rows) -> list[tuple[str, str]]:
+        """태승 TAG: 비었거나 1,2,3… 순번이면 장을 넘어 #1…로 다시 매김. 그 밖(제품 고유 번호)은 쓴 그대로."""
+        raw = [values.clean(p.text.get(f"r{i}_tag", "")) for p, i, _ in rows]
+        nums = [re.fullmatch(r"#?\s*(\d+)\s*번?", r) for r in raw]
+        plain_no = all(not r or (m and int(m.group(1)) in (i, n))
+                       for n, (r, m, (_, i, _)) in enumerate(zip(raw, nums, rows), 1))
+        if plain_no:
+            for n, (p, i, _) in enumerate(rows, 1):   # 순번은 자리로 정해지므로 읽기 확신은 안 따짐
+                p.conf[f"r{i}_tag"] = 1.0
+                p.ink[f"r{i}_tag"] = INK_MIN if p.text.get(f"r{i}_tag") else 0.0
+            return [(f"#{n}", "") for n in range(1, len(rows) + 1)]
+        return [(r, "" if r else "TAG 빈칸") for r in raw]
+
+
+def hstack(imgs: list[np.ndarray]) -> np.ndarray | None:
+    if not imgs:
+        return None
+    h = max(i.shape[0] for i in imgs)
+    out = []
+    for i in imgs:
+        a = np.full((h, i.shape[1] + 8, 3), 255, np.uint8)
+        a[:i.shape[0], :i.shape[1]] = i
+        out.append(a)
+    return np.hstack(out)
+
+
+def scan_day(path) -> date:
+    return date.fromtimestamp(Path(path).stat().st_mtime)
+
+
+def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=None, progress=None) -> list[Report]:
+    """파일 하나(여러 쪽 = 한 작업) → 보고서들. 사람이 봐야 하면 CertError, AI 가 안 되면 VisionError."""
+    day = scan_day(path)
+    pages = read_pages(path, vision, progress)
+    inherit(pages)
+    used: set[str] = set()
+    out = []
+    for g in group(pages):
+        r = Builder(g, day, master, sheet_items, angle_spread,
+                    lambda no: no in used or bool(taken and taken(no))).build()
+        used.add(r.report_no)
+        out.append(r)
+        for n in r.notes:
+            logger.info("성적서 {} — {}", r.report_no, n)
+    return out

@@ -1,0 +1,601 @@
+"""성적서(cert/): 가짜 스캔(빈 양식을 코드로 만들고 칸에 글꼴 글자를 그려 회전·배율) → 정렬·QR·칸 자르기·정규화·
+이어 번호·확인 판정·감시·명령. 비전은 가짜 클라이언트 — 실제 API·DB·폴더 안 건드림."""
+import json
+import os
+import sqlite3
+from datetime import date, datetime
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pymupdf
+import pytest
+from PIL import Image, ImageDraw, ImageFont
+
+import notifier
+import watcher
+from cert import CertError, align, cli, clients, forms, output, reader, sheetrows, store, values, watch
+from cert.vision import CONF_OK, INK_MIN, CertVision, VisionError, montage
+
+DAY = date(2026, 12, 16)
+
+
+# ---------------------------------------------------------------- 가짜 스캔·가짜 비전
+@pytest.fixture(scope="module")
+def blanks(tmp_path_factory):
+    """종류 → 300dpi 빈 양식 그림 (BGR)."""
+    path = forms.blank_pdf(tmp_path_factory.mktemp("cert") / "all.pdf", list(forms.KINDS))
+    return dict(zip(forms.KINDS, align.load_pages(path)))
+
+
+def scan(blanks, kind, cells, angle=0.0, scale=1.0, turn=0):
+    """빈 양식에 글자를 써 넣고 스캐너 유리(A4보다 조금 큼) 위에 삐딱하게 놓은 그림."""
+    im = Image.fromarray(cv2.cvtColor(blanks[kind], cv2.COLOR_BGR2RGB))
+    d = ImageDraw.Draw(im)
+    for fid, s in cells.items():
+        x, t, w, h = forms.load_layout(kind)["fields"][fid]["rect"]
+        size = int(min(h * 0.62, 4.2) * align.PX)
+        font = ImageFont.truetype(forms.FONT_FILES["KR"], size)
+        while d.textlength(s, font=font) > (w - 1) * align.PX and size > 12:
+            size -= 1
+            font = ImageFont.truetype(forms.FONT_FILES["KR"], size)
+        d.text(((x + w / 2) * align.PX, (t + h / 2) * align.PX), s, font=font, fill=(20, 30, 120), anchor="mm")
+    a = cv2.copyMakeBorder(cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR), 110, 110, 110, 110, cv2.BORDER_CONSTANT,
+                           value=(250, 250, 250))
+    h, w = a.shape[:2]
+    a = cv2.warpAffine(a, cv2.getRotationMatrix2D((w / 2, h / 2), angle, scale), (w, h), borderValue=(250, 250, 250))
+    return np.rot90(a, turn).copy() if turn else a
+
+
+def save_pdf(path, imgs):
+    pages = [Image.fromarray(cv2.cvtColor(i, cv2.COLOR_BGR2RGB)) for i in imgs]
+    pages[0].save(path, save_all=True, append_images=pages[1:], resolution=300)
+    stamp = datetime(2026, 12, 16, 15, 0).timestamp()
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+class FakeClaude:
+    """쪽마다 정해 둔 글자를 답함. low = {칸ID: 1차 conf}, fixed = {칸ID: 2차(Sonnet) 답}, wrong = {칸ID: 1차 글자}."""
+
+    def __init__(self, pages, low=None, fixed=None, wrong=None, fail=()):
+        self.pages, self.low, self.fixed, self.wrong = pages, low or {}, fixed or {}, wrong or {}
+        self.fail = set(fail)
+        self.page, self.calls = -1, []
+        self.messages = self
+
+    def create(self, **kw):
+        text = kw["messages"][0]["content"][1]["text"]
+        ids = [ln.split(":")[0] for ln in text.splitlines()[1:]]
+        second = "sonnet" in kw["model"]
+        self.calls.append((kw["model"], ids, kw))
+        if kw["model"] in self.fail:
+            raise ConnectionError("끊김")
+        if not second and "in_y" in ids:
+            self.page += 1
+        cells = []
+        for i in ids:
+            s, conf = self.pages[self.page].get(i, ""), 0.97
+            if second:
+                s, conf = self.fixed.get(i, (s, conf))
+            else:
+                s, conf = self.wrong.get(i, s), self.low.get(i, conf)
+            cells.append({"id": i, "text": s, "conf": conf})
+        return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1000, output_tokens=200),
+                               content=[SimpleNamespace(type="text", text=json.dumps({"cells": cells}))])
+
+
+def vis(tmp_path, pages, **kw):
+    fake = FakeClaude(pages, **kw)
+    return CertVision(client=fake, log_path=tmp_path / "ai.jsonl"), fake
+
+
+def master(*names, aliases=None):
+    return watcher.ClientMaster([(n, f"100-00-{i:05d}", 5, "2026-12-01", None) for i, n in enumerate(names)],
+                                aliases, DAY)
+
+
+MASTER = ("주식회사 해길상사", "태승기계", "코리아 나까조(주)", "씨에스엠", "대한정밀", "(주)한빛유압기계")
+DATES = {"in_y": "2026", "in_m": "12", "in_d": "14", "insp_y": "2026", "insp_m": "12", "insp_d": "16"}
+HH = {**DATES, "spec": "Ø45.43 +0~+0.05", "qty": "500개", "tol_hint": "45.43 +0~+0.05", "ra_lo": "1.5", "ra_hi": "1.9",
+      "ang_hint": "25"}
+
+
+def h_rows(n, start=1):
+    out = {}
+    for i in range(start, start + n):
+        out.update({f"r{i}_tol": f"+0.0{i}" if i < 6 else "+0.01", f"r{i}_ra1": "1.6", f"r{i}_ra2": "1.7",
+                    f"r{i}_ra3": "1.8", f"r{i}_ang": "25"})
+    return out
+
+
+def t_page(base="57.15", lo="0", hi="0.03", n=2, **over):
+    out = {**DATES, "tol_base": base, "tol_lo": lo, "tol_hi": hi, "ra_lo": "0.2", "ra_hi": "0.4", "ang_hint": "60"}
+    for i in range(1, n + 1):
+        out[f"r{i}_ra"] = "0.3"
+        for ax in "XY":
+            for c in "ABC":
+                out[f"r{i}_{ax}_{c}"] = "+0.02"
+    return {**out, **over}
+
+
+def read(tmp_path, blanks, kind_pages, m=None, items=(), **kw):
+    imgs = [scan(blanks, k, c, 1.3 if i % 2 else -1.1, 0.98) for i, (k, c) in enumerate(kind_pages)]
+    path = save_pdf(tmp_path / "scan.pdf", imgs)
+    v, fake = vis(tmp_path, [c for _, c in kind_pages], **kw)
+    return reader.read_file(path, v, m or master(*MASTER), items), fake
+
+
+# ---------------------------------------------------------------- 양식
+def _geometry(page):
+    mm = 25.4 / 72
+    lines = sorted((g["type"], *(round(v * mm, 1) for v in g["rect"])) for g in page.get_drawings())
+    images = sorted(tuple(round(v * mm, 1) for v in page.get_image_rects(i[0])[0]) for i in page.get_images())
+    return lines, images
+
+
+def test_blank_forms_same_geometry_as_reference(tmp_path):
+    """참고 PDF(확정 시안)와 선·표·그림·도장·QR·코너마크 자리가 같음 (글꼴만 다름)."""
+    with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", list(forms.KINDS))) as mine, \
+            pymupdf.open(forms.ASSETS / "reference_blank_v1.pdf") as ref:
+        assert len(mine) == len(ref) == 7
+        for kind, a, b in zip(forms.KINDS, mine, ref):
+            assert _geometry(a) == _geometry(b), kind
+            assert "".join(a.get_text().split()) and "Malgun" in str(a.get_fonts())
+
+
+def test_layout_json_matches_code():
+    counts = {}
+    for kind in forms.KINDS:
+        lay = forms.load_layout(kind)
+        assert lay == json.loads(json.dumps(forms.build_layout(kind))), f"{kind}: python -m cert.forms 로 다시 만들 것"
+        counts[kind] = len(lay["fields"])
+        for fid, f in lay["fields"].items():
+            x, t, w, h = f["rect"]
+            assert w > 3 and h > 3 and 0 < x and x + w <= 196 and t + h < 290, fid
+    assert counts == {"A": 19, "AC": 19, "P": 24, "H": 45, "T": 93, "M": 19, "C": 19}
+
+
+def test_filled_uses_same_boxes_and_has_no_corner_marks(tmp_path):
+    cells = {**HH, **h_rows(6), "note": "비고 [확인] 글"}
+    pdf = forms.filled_pdf(tmp_path / "f.pdf", "H", [cells], "SH-H-20261216-ABC123", "SHHONE QC Report SH-H")
+    with pymupdf.open(pdf) as doc:
+        text = doc[0].get_text()
+        assert "SH-H-20261216-ABC123" in text and "[확인]" not in text and "현장 기록용" not in text
+        r = doc[0].search_for("+0.03")[0]           # 공차 3행 값이 그 칸 안에
+        x, t, w, h = (v * 72 / 25.4 for v in forms.load_layout("H")["fields"]["r3_tol"]["rect"])
+        assert x < r.x0 and r.x1 < x + w and t < r.y0 + 2 and r.y1 - 2 < t + h
+    img = align.load_pages(pdf)[0]
+    assert align.find_marks(img) is None
+    assert align.read_qr(img) == "SHHONE QC Report SH-H"
+
+
+def test_cmd_blank(tmp_path, capsys):
+    assert cli.cmd_blank("t", 3, str(tmp_path / "o")) == 0
+    with pymupdf.open(next((tmp_path / "o").glob("*.pdf"))) as d:
+        assert len(d) == 3
+    assert cli.cmd_blank("all") == 0 and len(list((cli.OUT / "blank").glob("*.pdf"))) == 7
+    assert cli.cmd_blank("Z") == 1 and "모르는 양식" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 정렬·QR·칸
+@pytest.mark.parametrize("kind", list(forms.KINDS))
+@pytest.mark.parametrize("angle,scale,turn", [(1.0, 1.05, 0), (-2.0, 0.95, 0), (2.0, 1.05, 2), (-1.5, 0.97, 1)])
+def test_align_qr_and_crops(blanks, kind, angle, scale, turn):
+    lay = forms.load_layout(kind)
+    ids = [k for k, f in lay["fields"].items() if "fixed" not in f]
+    cells = {k: "0.57" for k in ids[::2]}            # 한 칸 걸러 씀 → 이웃 칸과 안 섞이는지
+    al = align.align(scan(blanks, kind, cells, angle, scale, turn))
+    assert (al.kind, al.version) == (kind, "v1")
+    ink = {k: align.ink_mm2(al.img, lay["fields"][k]["rect"], lay["fields"][k]["border"], lay["qr"]) for k in ids}
+    assert {k for k, v in ink.items() if v >= INK_MIN} == set(cells)
+    g = cv2.cvtColor(al.img, cv2.COLOR_BGR2GRAY)     # 코너마크가 제자리 (0.3mm 안)
+    for x, t in forms.MARKS:
+        a = g[int((t - 2) * align.PX):int((t + 7) * align.PX), int((x - 2) * align.PX):int((x + 7) * align.PX)]
+        ys, xs = np.nonzero(a < 120)
+        assert abs(xs.mean() / align.PX - 4.5) < 0.3 and abs(ys.mean() / align.PX - 4.5) < 0.3
+
+
+def test_perspective_is_corrected(blanks):
+    a = scan(blanks, "M", {"X_A": "+0.02"})
+    h, w = a.shape[:2]
+    src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    m = cv2.getPerspectiveTransform(src, np.float32([[25, 10], [w - 8, 0], [w, h - 12], [0, h]]))
+    al = align.align(cv2.warpPerspective(a, m, (w, h), borderValue=(250, 250, 250)))
+    f = forms.load_layout("M")["fields"]
+    assert align.ink_mm2(al.img, f["X_A"]["rect"], True) >= INK_MIN > align.ink_mm2(al.img, f["X_B"]["rect"], True)
+
+
+def test_no_marks_or_no_qr(blanks):
+    a = blanks["A"].copy()
+    a[:200, :200] = 255
+    with pytest.raises(CertError, match="정렬 실패"):
+        align.align(a)
+    b = blanks["A"].copy()
+    x, t, w, h = (int(v * align.PX) for v in forms.load_layout("A")["qr"])
+    b[t - 5:t + h + 5, x - 5:x + w + 5] = 255
+    with pytest.raises(CertError, match="QR 못 읽음"):
+        align.align(b)
+
+
+def test_montage_fits_api_limit(blanks):
+    from cert.vision import Cell
+    al = align.align(blanks["T"])
+    f = al and forms.load_layout("T")["fields"]
+    m = montage([Cell(k, v["type"], align.crop(al.img, v["rect"])) for k, v in f.items() if v["group"] == "table"])
+    assert max(m.shape) <= 2576 and -(-m.shape[0] // 28) * -(-m.shape[1] // 28) <= 4784
+
+
+# ---------------------------------------------------------------- 정규화
+@pytest.mark.parametrize("raw", ["Ø57.15 +0.025", "57.15+0.025", "φ57.15 + 0.025", "57.175", "+0.025", "0.025", "0,025",
+                                 ".025", "57.15 0.025"])
+def test_dev_same_result_either_way(raw):
+    base = D("57.15")
+    assert values.dev_value(raw, base, "57.15", True).text == "Ø57.15 +0.025"
+    assert values.dev_value(raw, base, "57.15", False).text == "+0.025"
+
+
+def test_dev_problems_keep_raw():
+    base = D("57.15")
+    for raw in ("5715", "75.15 +0.02", "60", "가.02", "5 7"):
+        v = values.dev_value(raw, base, "57.15", False)
+        assert v.problem and v.text == raw
+    assert values.dev_value("n/a", base, "57.15", True).text == "N/A"
+    assert values.dev_value("", base, "57.15", True).text == ""
+    assert values.dev_value("-0.01", base, "57.15", False).text == "-0.01"
+    assert values.dev_value("57.15", base, "57.15", False).text == values.dev_value("0", base, "57.15", False).text == "0"
+    assert values.dev_value("+0.02", None, "", True).problem == "기준값 없음"
+
+
+def test_ra_angle_tol():
+    assert [values.ra_value(s).text for s in ("0.52", "Ra0.52", "Ra 0.52", "NA", "")] == ["Ra 0.52"] * 3 + ["N/A", ""]
+    assert values.ra_value("052").problem                     # 소수점 빠짐
+    assert [values.angle_value(s).text for s in ("30", "30°", "30도")] == ["30°"] * 3
+    T = values.Tol
+    assert values.parse_tol("Ø45.43+0~+0.05") == T(D("45.43"), D(0), D("0.05"), "45.43")
+    assert values.parse_tol("Ra1.7 Ø45.43 0~+0.2") == T(D("45.43"), D(0), D("0.2"), "45.43")
+    assert values.parse_tol("Ø25.4-0.0~-0.025") == T(D("25.4"), D("-0.025"), D("0.0"), "25.4")
+    assert values.parse_tol("Ø45.5~45.53 Ra1.7 15도") == T(D("45.5"), D(0), D("0.03"), "45.5")
+    assert values.parse_tol("Ø30 +0.03 / 720 × 2개") == T(D(30), D(0), D("0.03"), "30")
+    assert values.parse_tol("Ø74(Ø74.5+0.0~Ø75+0.0)").base is None     # 기준값 둘 → 추측 안 함
+
+
+def test_read_date():
+    assert values.read_date("26", "12", "8", DAY) == (("2026", "12", "8"), date(2026, 12, 8), "")
+    assert values.read_date("", "", "", DAY) == (("", "", ""), None, "")
+    assert values.read_date("", "12", "8", DAY)[2] == "년 빈칸"
+    assert values.read_date("2026", "13", "8", DAY)[1:] == (None, "날짜 아님")
+
+
+# ---------------------------------------------------------------- 판독 (가짜 비전)
+def test_vision_request_and_retry_only_doubtful(tmp_path, blanks):
+    cells = {**DATES, "spec": "Ø57.15 +0~+0.03", **{f"{a}_{c}": "+0.02" for a in "XY" for c in "ABCD"}}
+    (r,), fake = read(tmp_path, blanks, [("C", cells)], low={"X_B": 0.5}, wrong={"Y_C": "+0.O2", "X_D": ""},
+                      fixed={"X_B": ("+0.02", 0.95)})
+    assert [m for m, *_ in fake.calls] == ["claude-haiku-5-5", "claude-haiku-5-5", "claude-sonnet-5-5"]
+    assert set(fake.calls[2][1]) == {"X_B", "Y_C", "X_D"}          # 확신 낮음·숫자 꼴 아님·글씨 있는데 빈 답
+    assert not r.checks and r.pages[0]["X_A"] == "Ø57.15 +0.02" and r.pages[0]["Y_D"] == "+0.02"
+    img = fake.calls[0][2]["messages"][0]["content"][0]
+    assert img["type"] == "image" and img["source"]["media_type"] == "image/jpeg"
+    log = [json.loads(x) for x in (tmp_path / "ai.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {x["source"] for x in log} == {"cert_read"} and len(log) == 3 and all(x["cost_usd"] > 0 for x in log)
+
+
+def test_vision_failures(tmp_path, blanks):
+    with pytest.raises(VisionError):
+        read(tmp_path, blanks, [("C", DATES)], fail=("claude-haiku-5-5", "claude-sonnet-5-5"))
+    (r,), _ = read(tmp_path, blanks, [("C", {**DATES, "spec": "Ø57.15 +0~+0.03", "X_A": "+0.02"})],
+                   low={"X_A": CONF_OK - 0.1}, fail=("claude-sonnet-5-5",))
+    assert r.checks == ["A-X"] and r.pages[0]["X_A"] == "Ø57.15 +0.02"   # 2차가 안 되면 1차 값 + [확인]
+
+
+def test_haegil_range_checks_and_message(tmp_path, blanks):
+    cells = {**HH, **h_rows(3), "r2_tol": "+0.07", "r1_ra3": "2.1", "r3_ang": "N/A"}
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    assert r.checks == ["조도 1-3", "공차 2행"]
+    assert r.pages[0]["r2_tol"] == "+0.07" and r.pages[0]["r1_ra3"] == "Ra 2.1" and r.pages[0]["r3_ang"] == "N/A"
+    assert watch.message([r]) == "성적서 해길상사 — 확인 2칸(조도 1-3, 공차 2행)"
+    assert r.base_name.startswith("해길상사_20261216_SH-H-20261216-") and r.base_name.endswith("_확인필요")
+    r.tiles = [t for t in r.tiles if not t.reason]
+    assert watch.message([r]) == "성적서 해길상사 완료" and not r.base_name.endswith("_확인필요")
+
+
+def test_haegil_two_sheets_continue_numbers_and_inherit_header(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, **h_rows(5)}), ("H", h_rows(3))])
+    assert len(r.pages) == 2 and not r.checks and r.source_pages == [1, 2]
+    assert [r.pages[0][f"no{i}"] for i in (1, 6)] == ["1", "6"] and r.pages[1]["no1"] == "7"
+    assert r.pages[0]["r6_tol"] == "+0.01" and r.pages[1]["r2_tol"] == "+0.03" and "r3_tol" not in r.pages[1]
+    assert r.pages[1]["tol_hint"] == r.pages[0]["tol_hint"] == "45.43 +0~+0.05"      # 8행 = 6 + 2
+    assert r.pages[1]["spec"] == HH["spec"]
+
+
+def test_nakajo_different_hint_makes_two_reports(tmp_path, blanks):
+    p = {**DATES, "spec": "STO401", "tol_hint": "45.43 +0~+0.05", "ra_lo": "0.8", "ra_hi": "1.0", "ang_hint": "30",
+         "r1_tol": "+0.03", "r1_ra": "0.9", "r1_ang": "30"}
+    q = {**p, "tol_hint": "45.5 +0~+0.05"}
+    reports, _ = read(tmp_path, blanks, [("P", p), ("P", p), ("P", q)])
+    assert [len(r.pages) for r in reports] == [1, 1] and [r.source_pages for r in reports] == [[1, 2], [3]]
+    assert reports[0].pages[0]["r2_tol"] == "+0.03" and len({r.report_no for r in reports}) == 2
+
+
+def test_taeseung_split_by_tolerance_numbers_and_base_once(tmp_path, blanks):
+    a = t_page(n=10, r1_X_A="57.17", r1_tag="#1", r2_tag="2")
+    b = t_page(n=2, r1_X_A="Ø57.15 +0.02")
+    c = t_page("25.4", "-0.025", "0", n=1, **{f"r1_{x}_{k}": "-0.01" for x in "XY" for k in "ABC"})
+    reports, _ = read(tmp_path, blanks, [("T", a), ("T", c), ("T", b)])
+    assert [r.source_pages for r in reports] == [[1, 3], [2]]
+    one, two = reports
+    assert not one.checks and not two.checks, (one.checks, two.checks)
+    assert len(one.pages) == 2
+    assert one.pages[0]["r1_X_A"] == "Ø57.15 +0.02" and one.pages[0]["r2_X_A"] == one.pages[0]["r1_Y_A"] == "+0.02"
+    assert one.pages[0]["r10_tag"] == "#10" and one.pages[1]["r1_tag"] == "#11" and one.pages[1]["r2_tag"] == "#12"
+    assert one.pages[0]["tol_hi"] == "+0.03" and one.pages[0]["r1_ra"] == "Ra 0.3"
+    assert two.pages[0]["r1_X_A"] == "Ø25.4 -0.01" and two.pages[0]["tol_lo"] == "-0.025"
+
+
+def test_taeseung_serial_tags_are_kept(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(n=2, r1_tag="K-17", r2_tag="K-21"))])
+    assert (r.pages[0]["r1_tag"], r.pages[0]["r2_tag"]) == ("K-17", "K-21") and not r.checks
+
+
+def test_blank_inspection_date_uses_scan_file_date(tmp_path, blanks):
+    cells = {k: v for k, v in HH.items() if not k.startswith("insp")} | h_rows(1)
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    assert r.day == DAY and [r.pages[0][f"insp_{k}"] for k in "ymd"] == ["2026", "12", "16"] and not r.checks
+
+
+def test_basic_form_client_matching(tmp_path, blanks):
+    cells = {**DATES, "client": "대한 정밀", "item": "실린더", "spec": "Ø30 +0~+0.03", "qty": "2", "X_A": "30.02",
+             "ra": "0.4", "ang": "45"}
+    (r,), _ = read(tmp_path, blanks, [("A", cells)])
+    assert r.client == "대한정밀" and not r.checks and r.pages[0]["X_A"] == "30.02" and r.pages[0]["ang"] == "45°"
+    (r,), _ = read(tmp_path, blanks, [("AC", {**cells, "client": "대한정일", "X_A": "30.05"})])
+    assert r.client == "대한정밀" and r.checks == ["수신", "A-X"]      # 비슷하지만 확신 낮음 · 범위 밖
+
+
+def test_client_match_rules():
+    m = master(*MASTER, aliases={"한빛": "(주)한빛유압기계"})
+    assert clients.match(m, "㈜ 한빛유압기계") == clients.ClientHit("(주)한빛유압기계", True, "")
+    assert clients.match(m, "한빛").name == "(주)한빛유압기계"
+    far = clients.match(m, "쿠쿠")
+    assert far.name == "쿠쿠" and not far.sure
+    assert not clients.match(m, "").sure
+    assert clients.official(m, "해길상사") == "주식회사 해길상사"
+
+
+def test_blank_back_side_skipped_and_wrong_file(tmp_path, blanks):
+    back = np.full_like(blanks["H"], 250)
+    imgs = [scan(blanks, "H", {**HH, **h_rows(1)}), back]
+    v, _ = vis(tmp_path, [{**HH, **h_rows(1)}])
+    (r,) = reader.read_file(save_pdf(tmp_path / "a.pdf", imgs), v, master(*MASTER))
+    assert r.source_pages == [1]
+    with pytest.raises(CertError, match="빈 파일"):
+        reader.read_file(save_pdf(tmp_path / "b.pdf", [back]), v)
+    (tmp_path / "c.pdf").write_bytes(b"not a pdf")
+    with pytest.raises(CertError, match="열기 실패"):
+        reader.read_file(tmp_path / "c.pdf", v)
+
+
+# ---------------------------------------------------------------- 현황표 대조
+def item(rid, client, spec, name=""):
+    return sheetrows.SheetItem(rid, client, name, spec)
+
+
+def test_sheet_reconcile(tmp_path, blanks):
+    items = [item("ab12cd34", "주식회사 해길상사", "Ø45.43 +0.0~+0.05"), item("ffff0000", "태승기계", "Ø45.43 +0~+0.05")]
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, **h_rows(1)})], items=items)
+    assert r.pages[0]["spec"] == "Ø45.43 +0.0~+0.05" and r.report_no == "SH-H-20261216-AB12CD" and not r.checks
+    assert r.pages[0]["qty"] == "500개"                                         # 수량은 손글씨 그대로
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, "spec": "Ø45.48 +0~+0.05", **h_rows(1)})], items=items)
+    assert r.pages[0]["spec"] == "Ø45.43 +0.0~+0.05" and r.checks == ["규격"]   # 숫자가 다르면 바꾸되 [확인]
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, "spec": "모델 TX-9", **h_rows(1)})], items=items)
+    assert r.pages[0]["spec"] == "모델 TX-9" and not r.row_id
+
+
+def test_sheet_best_refuses_tie():
+    items = [item("a" * 8, "가", "Ø30 +0~+0.02"), item("b" * 8, "가", "Ø30 +0~+0.03")]
+    assert sheetrows.best(items, "가", "", "Ø30 +0~+0.0")[0] is None
+    assert sheetrows.best(items, "가", "", "Ø30 +0~+0.03")[0].row_id == "b" * 8
+
+
+def test_row_items_skip_shipped():
+    scfg = watcher.load_config()["sheets"]["imgagong"]
+    row = [""] * 25
+    for name, v in (("main_msg", "시린더호닝"), ("spec_qty", "Ø30 +0.0~+0.03 / 720 × 2개"), ("row_id", "ab12cd34"),
+                    ("shipped", "FALSE"), ("item_text", "시린더호닝")):
+        row[scfg["columns"][name] - 1] = v
+    (it,) = sheetrows.row_items(scfg, row, "대한정밀")
+    assert it.row_id == "ab12cd34" and it.item == "시린더호닝" and "30" in it.spec and "2개" not in it.spec
+    snap = {"imgagong": {"rows": [{"row": row, "client_resolved": "대한정밀"}]}}
+    assert sheetrows.from_snapshots({"sheets": {"imgagong": scfg}}, snap) == [it]
+    row[scfg["columns"]["shipped"] - 1] = "TRUE"
+    assert sheetrows.row_items(scfg, row, "대한정밀") == []
+
+
+def test_from_sheets_reads_current_tab_only():
+    cfg = watcher.load_config()
+    cfg = {"common": cfg["common"], "sheets": {"pipe": cfg["sheets"]["pipe"]}}
+    n = max(cfg["sheets"]["pipe"]["columns"].values())
+
+    def row(day, who, size, shipped, rid):
+        r = [day, who, "H.P", size, "500", "3개", "TRUE", shipped] + [""] * (n - 8)
+        r[cfg["sheets"]["pipe"]["columns"]["row_id"] - 1] = rid
+        return r
+    tabs = [SimpleNamespace(title=t, index=i, get_all_values=lambda t=t: [["날짜"] * n, row("12/1", "해길상사", "45x55", "FALSE", "a" * 8),
+                                                                row("", "", "50x60", "FALSE", "b" * 8),
+                                                                row("12/2", "태승기계", "30x40", "TRUE", "c" * 8)]
+                            if t == "당월" else pytest.fail("다른 탭을 읽음")) for i, t in enumerate(("11월", "당월"))]
+    got = sheetrows.from_sheets(cfg, master(*MASTER), lambda _id: SimpleNamespace(worksheets=lambda: tabs))
+    assert [(i.row_id, i.client, i.spec) for i in got] == [("a" * 8, "주식회사 해길상사", "45x55 / 500L"),
+                                                          ("b" * 8, "주식회사 해길상사", "50x60 / 500L")]
+
+
+# ---------------------------------------------------------------- 감시
+@pytest.fixture
+def env(tmp_path, blanks):
+    con = sqlite3.connect(":memory:")
+    store.ensure_tables(con)
+    inbox, done = tmp_path / "현장성적서", tmp_path / "완료성적서"
+    inbox.mkdir()
+    cfg = {"cert": {"enabled": True, "inbox": str(inbox), "done": str(done)}, "sheets": {}}
+    e = SimpleNamespace(con=con, inbox=inbox, done=done, cfg=cfg, t=[0.0], sms=[], tmp=tmp_path)
+
+    def watcher_for(pages, **kw):
+        v, e.fake = vis(tmp_path, pages, **kw)
+        return watch.CertWatch(cfg, con, v, master(*MASTER), clock=lambda: e.t[0],
+                               now=lambda: datetime(2026, 12, 16, 16, 0), notify=e.sms.append)
+    e.watch = watcher_for
+    return e
+
+
+def test_watch_waits_for_stable_size_then_processes(env, blanks):
+    cells = {**HH, **h_rows(1)}
+    w = env.watch([cells])
+    path = env.inbox / "스캔1.pdf"
+    path.write_bytes(b"%PDF part")
+    assert w.tick() is None
+    env.t[0] = 14
+    save_pdf(path, [scan(blanks, "H", cells, 1.0)])      # 아직 동기화 중 — 크기 바뀜
+    assert w.tick() is None
+    env.t[0] = 28
+    assert w.tick() is None and not env.fake.calls
+    env.t[0] = 29
+    assert w.tick() == path
+    no, src, pdf, n = env.con.execute("SELECT report_no, source_path, result_path, n_check FROM certs").fetchone()
+    assert src == str(env.inbox / "처리됨" / "2026-12" / "스캔1.pdf") and os.path.exists(src) and not path.exists()
+    assert sorted(p.name for p in env.done.iterdir()) == [f"해길상사_20261216_{no}.pdf", f"해길상사_20261216_{no}_검토.jpg"]
+    assert n == 0 and env.sms == ["성적서 해길상사 완료"] and os.path.exists(pdf)
+    assert w.tick() is None and len(env.sms) == 1
+
+
+def test_watch_check_file_name_and_no_mark_in_pdf(env, blanks):
+    cells = {**HH, **h_rows(1), "r1_ang": "45"}
+    w = env.watch([cells])
+    save_pdf(env.inbox / "a.pdf", [scan(blanks, "H", cells)])
+    w.tick()
+    env.t[0] = 15
+    w.tick()
+    names = sorted(p.name for p in env.done.iterdir())
+    assert names[0].endswith("_확인필요.pdf") and names[1].endswith("_확인필요_검토.jpg")
+    with pymupdf.open(env.done / names[0]) as d:
+        assert "확인" not in "".join(p.get_text() for p in d) and "45°" in d[0].get_text()
+    im = np.asarray(Image.open(env.done / names[1]).convert("RGB")).astype(int)
+    assert ((im[..., 0] > 190) & (im[..., 1] < 40) & (im[..., 2] < 40)).sum() > 3000        # 빨간 테두리
+    assert env.sms == ["성적서 해길상사 — 확인 1칸(각도 1행)"]
+
+
+def test_watch_align_failure_goes_to_check_folder(env, blanks):
+    w = env.watch([])
+    bad = blanks["A"].copy()
+    bad[:300, :300] = 255
+    save_pdf(env.inbox / "b.pdf", [bad])
+    w.tick()
+    env.t[0] = 20
+    w.tick()
+    assert (env.inbox / "확인필요" / "b.pdf").exists() and not env.done.exists()
+    assert len(env.sms) == 1 and "[정렬 실패]" in env.sms[0] and "b.pdf" in env.sms[0]
+
+
+def test_watch_ai_outage_keeps_file_and_retries(env, blanks):
+    w = env.watch([], fail=("claude-haiku-5-5", "claude-sonnet-5-5"))
+    path = save_pdf(env.inbox / "c.pdf", [blanks["H"]])
+    w.tick()
+    env.t[0] = 15
+    assert w.tick() is None and path.exists() and not env.sms
+    n = len(env.fake.calls)
+    env.t[0] = 30
+    assert w.tick() is None and len(env.fake.calls) == n          # 2분 안에는 다시 안 부름
+    env.t[0] = 140
+    assert w.tick() is None and path.exists()
+    env.t[0] = 270
+    assert w.tick() == path and (env.inbox / "확인필요" / "c.pdf").exists() and "[판독 실패]" in env.sms[0]
+
+
+def test_watch_db_failure_restores_original(env, blanks, monkeypatch):
+    cells = {**HH, **h_rows(1)}
+    w = env.watch([cells])
+    save_pdf(env.inbox / "d.pdf", [scan(blanks, "H", cells)])
+    w.tick()
+    env.t[0] = 15
+    monkeypatch.setattr(store, "add", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    w.tick()
+    assert (env.inbox / "확인필요" / "d.pdf").exists() and not list(env.done.iterdir())
+    assert "[처리 오류]" in env.sms[0]
+
+
+def test_watch_disabled_touches_nothing(env):
+    env.cfg["cert"]["enabled"] = False
+    w = env.watch([])
+    (env.inbox / "x.pdf").write_bytes(b"x")
+    assert w.tick() is None and not w.seen
+    real = watcher.load_config()["cert"]
+    assert real["enabled"] is False and real["auto_print"] is False
+    assert real["model"] == "claude-haiku-5-5" and real["fallback"] == "claude-sonnet-5-5"
+
+
+def test_row_id_number_not_reused(env, blanks):
+    """같은 행 성적서가 이미 있으면 난수 번호 (덮어쓰기 없음)."""
+    items = [item("ab12cd34", "주식회사 해길상사", "Ø45.43 +0~+0.05")]
+    pg = reader.Page(1, "H", forms.load_layout("H"), {**{k: "" for k in forms.load_layout("H")["fields"]}, **HH})
+    pg.conf = dict.fromkeys(pg.text, 1.0)
+    first = reader.Builder([pg], DAY, master(*MASTER), items).build()
+    assert first.report_no == "SH-H-20261216-AB12CD"
+    again = reader.Builder([pg], DAY, master(*MASTER), items, taken=lambda no: no == first.report_no).build()
+    assert again.report_no != first.report_no and len(again.report_no) == len(first.report_no)
+
+
+def test_cert_sms_follows_quiet_hours(tmp_path):
+    from tests.test_notifier import make
+    n, _, clock, post = make(tmp_path, now=datetime(2026, 12, 16, 20, 0))      # 조용 시간 → 이월
+    n.cert_alert("성적서 해길상사 완료")
+    assert not post.calls
+    clock.t = datetime(2026, 12, 17, 7, 40)
+    n.tick(summary=False)
+    assert len(post.calls) == 1 and "성적서 해길상사 완료" in post.bodies[0]
+
+
+# ---------------------------------------------------------------- 명령
+def test_cmd_read_only_reads(tmp_path, blanks, capsys, monkeypatch):
+    db = tmp_path / "agent.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE clients(name TEXT, reg_no TEXT, n_statements INTEGER, last_date TEXT)")
+    con.commit()
+    con.close()
+    before = db.read_bytes()
+    monkeypatch.setattr(watcher, "ALIASES_YAML", tmp_path / "none.yaml")
+    cells = {**HH, **h_rows(1), "r1_tol": "+0.09"}
+    src = save_pdf(tmp_path / "s.pdf", [scan(blanks, "H", cells)])
+    v, _ = vis(tmp_path, [cells])
+    sent = len(notifier.sent)
+    assert cli.cmd_read(str(src), str(db), vision=v, items=[]) == 0
+    out = capsys.readouterr().out
+    assert "공차 1행" in out and "[확인] 범위 밖 0~0.05" in out and "확인 1칸" in out
+    made = [p for p in (cli.OUT / "read").rglob("*") if p.is_file()]
+    assert sorted(p.suffix for p in made) == [".jpg", ".pdf"]
+    assert src.exists() and db.read_bytes() == before and len(notifier.sent) == sent
+
+
+def test_cmd_find_status_print(env, capsys):
+    r = reader.Report("H", "해길상사", DAY, "SH-H-20261216-AB12CD", "ab12cd34", [{"spec": "Ø45"}],
+                      [reader.Tile("공차 1행", None, "+0.09", "범위 밖")], [1])
+    pdf, jpg = output.write(r, env.done)
+    store.add(env.con, r, "원본.pdf", pdf, jpg, now=datetime(2026, 12, 16, 10))
+    assert cli.cmd_find(env.con, "해길") == 0 and cli.cmd_find(env.con, "ab12cd") == 0 and cli.cmd_find(env.con, "없음") == 1
+    assert cli.cmd_status(env.con, env.cfg, DAY) == 0
+    assert "오늘 처리 1건 (확인 칸 있는 것 1건)" in capsys.readouterr().out
+    renamed = pdf.rename(pdf.with_name("해길상사_SH-H-20261216-AB12CD.pdf"))      # 사람이 이름을 바꿈
+    jobs = []
+    queue = SimpleNamespace(name="명세표", check_ready=lambda: "", job_ids=set,
+                            watch=lambda *a, **k: SimpleNamespace(ok=True, reason=""))
+    sender = SimpleNamespace(start=jobs.append, finish=lambda p: (0, ""))
+    assert cli.cmd_print(env.con, "sh-h-20261216-ab12cd", env.cfg, queue, sender) == 0
+    assert jobs == [renamed] and "주의: 확인 1칸" in capsys.readouterr().out
+    assert cli.cmd_print(env.con, "SH-X", env.cfg, queue, sender) == 1 and len(jobs) == 1
+
+
+def test_schema_migrates_certs():
+    import schema
+    con = sqlite3.connect(":memory:")
+    schema.migrate(con)
+    assert {r[1] for r in con.execute("PRAGMA table_info(certs)")} == set(store.COLS)
