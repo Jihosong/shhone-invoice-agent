@@ -22,7 +22,7 @@ _C = [(x + forms.MARK / 2, t + forms.MARK / 2) for x, t in forms.MARKS]      # �
 DST = np.float32([_C[0], _C[1], _C[3], _C[2]]) * PX                          # TL TR BR BL
 MARK_W, MARK_H = _C[1][0] - _C[0][0], _C[2][1] - _C[0][1]                    # 중심 사이 189 × 276 mm
 QR_RE = re.compile(re.escape(forms.QR_PREFIX) + r"([A-Z]+)-(v\d+)")
-QR_SPOTS = ((181, 270), (181, 95))
+QR_SPOTS = ((181, 270), (181, 95), (181, 95 - forms.ROW_UP))
 # 확정 시안 PDF(v1 7종)는 QR 그림 파일 이름이 같아 7쪽 모두 A-v1 로 찍혔다. 그걸 인쇄한 종이가 있으므로 A-v1 은 그림·표 선으로 확인.
 UNSURE_QR = ("A", "v1")
 FORM_MARGIN = 0.4                     # 그 양식에만 있는 선이 보이는 비율 − 상대 양식에만 있는 선이 보이는 비율
@@ -142,7 +142,7 @@ def _decode(img: np.ndarray) -> str:
 
 
 def read_qr(page: np.ndarray) -> str:
-    """보정한 쪽의 QR 자리 두 곳(아래 오른쪽, 태승 그림 띠) → 글자. 없으면 ''."""
+    """보정한 쪽의 QR 자리(아래 오른쪽, 태승 그림 띠 — v3 부터 조금 위) → 글자. 없으면 ''."""
     for x, t in QR_SPOTS:
         a = page[int((t - 3) * PX):int((t + 17) * PX), int((x - 3) * PX):int((x + 17) * PX)]
         if a.size and (text := _decode(a) or _decode(cv2.resize(a, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))):

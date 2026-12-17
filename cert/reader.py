@@ -16,8 +16,8 @@ from loguru import logger
 from cert import CertError, align, clients, forms, products, sheetrows, values
 from cert.vision import CONF_OK, INK_MIN, Cell
 
-HEAD_INHERIT = ("client", "in_y", "in_m", "in_d", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
-DATES = (("in", "입고일자"), ("insp", "검사일자"))
+HEAD_INHERIT = ("client", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
+UNUSED = ("in_y", "in_m", "in_d")          # 옛 버전 종이에만 있는 입고일자 — 안 읽음 (2026-12-17)
 
 
 @dataclass
@@ -108,7 +108,7 @@ def read_page(img, no: int, vision, tag: str = "") -> Page:
     pg = Page(no, al.kind, lay, note=f"{no}쪽 {al.note}" if al.note else "")
     groups: dict[str, list[Cell]] = {}
     for fid, f in lay["fields"].items():
-        if "fixed" in f:
+        if "fixed" in f or fid in UNUSED:
             continue
         c = Cell(fid, f["type"], align.crop(al.img, f["rect"], 2.0, lay["qr"]),
                  align.ink_mm2(al.img, f["rect"], f["border"], lay["qr"]))
@@ -136,14 +136,13 @@ def read_pages(path, vision, progress=None) -> list[Page]:
 
 # ---------------------------------------------------------------- 묶기
 def inherit(pages: list[Page]) -> None:
-    """둘째 장부터 통째로 비운 머리글·힌트는 같은 양식 앞 장 값으로 (수신, 날짜 셋, 규격 …, 힌트 전체)."""
+    """둘째 장부터 통째로 비운 머리글·힌트는 같은 양식 앞 장 값으로 (수신, 검사일자, 규격 …, 힌트 전체)."""
     last: dict[str, Page] = {}
     for p in pages:
         prev = last.get(p.kind)
         if prev is not None:
             hint = [k for k, f in p.layout["fields"].items() if f["group"] == "hint"]
-            for ids in (["client"], ["in_y", "in_m", "in_d"], ["insp_y", "insp_m", "insp_d"], ["item"], ["spec"],
-                        ["qty"], ["note"], hint):
+            for ids in (["client"], ["insp_y", "insp_m", "insp_d"], ["item"], ["spec"], ["qty"], ["note"], hint):
                 ids = [k for k in ids if k in p.text]
                 if ids and not any(p.text[k] or p.ink[k] >= INK_MIN for k in ids):
                     for k in ids:
@@ -275,21 +274,18 @@ class Builder:
             self.add(p, "client", "수신", hit.name, "" if hit.sure else hit.how, True)
         self.head["client"] = self.client
         day = self.scan_day
-        for pre, label in DATES:
-            ids = [f"{pre}_{k}" for k in "ymd"]
-            shown, got, why = values.read_date(*(t.get(i, "") for i in ids), self.scan_day)
-            low = next((p.low(i) for i in ids if p.low(i)), "")
-            crop = [p.crop[i] for i in ids if i in p.crop]
-            if pre == "insp":
-                if got:
-                    day = got
-                elif not any(shown) and not low:
-                    shown = (str(day.year), str(day.month), str(day.day))
-                    why = ""
-            self.head.update(zip(ids, shown))
-            text = "-".join(shown) if any(shown) else ""
-            if text or low or why:
-                self.tiles.append(Tile(label, hstack(crop), text, low or why))
+        ids = [f"insp_{k}" for k in "ymd"]
+        shown, got, why = values.read_date(*(t.get(i, "") for i in ids), self.scan_day)
+        low = next((p.low(i) for i in ids if p.low(i)), "")
+        crop = [p.crop[i] for i in ids if i in p.crop]
+        if got:
+            day = got
+        elif not any(shown) and not low:
+            shown, why = (str(day.year), str(day.month), str(day.day)), ""
+        self.head.update(zip(ids, shown))
+        text = "-".join(shown) if any(shown) else ""
+        if text or low or why:
+            self.tiles.append(Tile("검사일자", hstack(crop), text, low or why))
         self.reconcile(official)
         for fid, label in (("qty", "수량"), ("note", "비고")):
             if fid in t:

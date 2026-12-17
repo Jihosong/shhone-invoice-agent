@@ -25,8 +25,12 @@ STAMP = ROOT / "assets" / "stamp.jpg"
 LAYOUTS = Path(__file__).resolve().parent / "layouts"
 FONT_FILES = {"KR": r"C:\Windows\Fonts\malgun.ttf", "KRB": r"C:\Windows\Fonts\malgunbd.ttf"}
 # 없는 종류는 v1 하나. H-v2: 그림 50→46mm, 표 4mm 위로 (6행 각도 칸이 QR 과 안 겹치게).
-# T-v2: Tolerance 줄의 인쇄된 + 를 없애 작업자가 +/- 를 직접 씀
-VERSIONS = {"H": ("v1", "v2"), "T": ("v1", "v2")}
+# T-v2: Tolerance 줄의 인쇄된 + 를 없애 작업자가 +/- 를 직접 씀.
+# 7종 마지막 버전(ONE_DATE): 입고일자 줄을 없애고 그 아래를 모두 ROW_UP 만큼 위로 (태승은 그림 띠의 QR 도). 나까조·해길은 괄호도 넓힘.
+VERSIONS = {"A": ("v1", "v2"), "AC": ("v1", "v2"), "P": ("v1", "v2"), "H": ("v1", "v2", "v3"), "T": ("v1", "v2", "v3"),
+            "M": ("v1", "v2"), "C": ("v1", "v2")}
+ONE_DATE = {"A": 2, "AC": 2, "P": 2, "H": 3, "T": 3, "M": 2, "C": 2}      # 이 버전부터 날짜는 검사일자 하나
+ROW_UP = 6.5                           # 날짜 줄 간격 (mm)
 # v0 = 이미 인쇄해 쓴 확정 시안 PDF. 선·표는 v1 과 같고 글꼴 폭만 달라 괄호·Tolerance 줄(hint) 칸 자리가 다름. 읽기 전용, 새로 안 그림.
 DRAFT = "v0"
 DRAFT_KINDS = ("P", "H", "T")          # 나머지는 hint 칸이 없어 v1 그대로
@@ -80,6 +84,8 @@ class Form:
                  version: str | None = None):
         self.c, self.kind, self.data = c, kind, data
         self.version = version or versions(kind)[-1]
+        self.one_date = int(self.version[1:]) >= ONE_DATE[kind]
+        self.up = ROW_UP if self.one_date else 0
         self.report_no, self.meta = report_no, meta
         self.fields: dict[str, dict] = {}
         self.qr: list[float] = []
@@ -270,7 +276,7 @@ class Form:
             self.text(30, 71, client, 11, True)
         self.field("client", (28, 64.6, 57, 7), "수신", "client", "head", border=False, fixed=client, size=11,
                    align="l", base=71, pad=2)
-        for i, (lab, pre) in enumerate((("입고일자", "in"), ("검사일자", "insp"))):
+        for i, (lab, pre) in enumerate((("입고일자", "in"), ("검사일자", "insp"))[self.one_date:]):
             t = 84 + i * 6.5
             self.text(15, t, lab + " :", 10, True)
             for part, unit, ux, x0, x1, fx, fr in (("y", "년", 47, 36, 45, 35.5, 46), ("m", "월", 59, 52, 57, 51, 58),
@@ -282,7 +288,7 @@ class Form:
                 self.field(fid, (fx, t - 4.6, fr - fx, 5.4), f"{lab} {unit}", "date", "head", border=False,
                            align="r", base=t, pad=0)
 
-    def item_table(self, top=111):
+    def item_table(self, top):
         item = KINDS[self.kind]["item"]
         self.text(15, top - 6, "귀사 제품의 호닝 작업 결과에 대해 아래와 같이 보고 합니다.", 10, True)
         for x0, w, lab, fid in ((15, 45, "품명", "item"), (60, 45, "규격", "spec"), (105, 15, "수량", "qty"),
@@ -329,7 +335,7 @@ class Form:
         self.rect(x, top, w, h)
         self.field(fid, (x, top, w, h), label, typ, **kw)
 
-    def table_A(self, top=222, rh=10):
+    def table_A(self, top, rh=10):
         cols = ((50, 45, "A"), (95, 45, "B"), (140, 55, "C"))
         self.label(15, top, 35, rh, "측정부위")
         for x0, w, lab in cols:
@@ -345,10 +351,12 @@ class Form:
         self.label(100, t, 40, rh, "해칭 각도")
         self.cell("ang", 140, t, 55, rh, "해칭 각도", "angle", align="l", pad=3)
 
-    @staticmethod
-    def hints(deg_gap):
-        gap = " " * 8
-        return ([("(Ø", None), (gap * 2, ("tol_hint", "공차 힌트", "tol")), (")", None)],
+    def hints(self, deg_gap):
+        """괄호 안 빈칸 (공차, 조도 앞·뒤, 각도)."""
+        wide, gap = " " * 16, " " * 8
+        if self.one_date:
+            wide, gap, deg_gap = " " * 22, " " * 11, 12
+        return ([("(Ø", None), (wide, ("tol_hint", "공차 힌트", "tol")), (")", None)],
                 [("(Ra", None), (gap, ("ra_lo", "조도 힌트 하한", "limit")), ("~", None),
                  (gap, ("ra_hi", "조도 힌트 상한", "limit")), (")", None)],
                 [("(", None), (" " * deg_gap, ("ang_hint", "각도 힌트", "angle")), ("°)", None)])
@@ -356,7 +364,7 @@ class Form:
     def row_no(self, i):
         return self.val(f"no{i}") or str(i)
 
-    def table_P(self, top=222, rh=10):
+    def table_P(self, top, rh=10):
         cols = ((30, 60, "공차", "tol", "num"), (90, 60, "조도", "ra", "ra"), (150, 45, "각도", "ang", "angle"))
         self.label(15, top, 15, rh, "No.")
         for (x0, w, lab, _, _), parts in zip(cols, self.hints(8)):
@@ -391,7 +399,7 @@ class Form:
             t += rh
         self.text(15, t + 5, "* 조도는 측정 구간 안에서 3곳 (1·2·3) 측정값", 7.5, color=GRAY)
 
-    def table_MC(self, top=222, rh=10):
+    def table_MC(self, top, rh=10):
         cols = tuple((55 + 35 * i, 35, lab) for i, lab in enumerate("ABCD"))
         self.rect(15, top, 40, rh)
         for x0, w, lab in cols:
@@ -408,8 +416,8 @@ class Form:
                 self.cell(f"{ax}_{lab}", x0, t, w, rh, f"{lab}-{ax}", "dev")
         self.text(15, top + rh * 3 + 7, "(측정결과는 요구 치수 기준의 ± 공차를 mm로 나타냄)", 9, True)
 
-    def tolerance_T(self):
-        self.text(15, 147, "Tolerance :", 10, True)
+    def tolerance_T(self, base):
+        self.text(15, base, "Tolerance :", 10, True)
         b6 = "_" * 6
         if self.version in PLUS_PRINTED:
             lo_hi = [("+", None), (b6, ("tol_lo", "공차 하한", "signed")), (" ~ ", None),
@@ -417,13 +425,13 @@ class Form:
         else:                                # 부호까지 손으로 — 그만큼 넓게
             lo_hi = [("_" * 8, ("tol_lo", "공차 하한", "signed")), (" ~ ", None),
                      ("_" * 8, ("tol_hi", "공차 상한", "signed"))]
-        self.segments(38, 147, 9.5, [
+        self.segments(38, base, 9.5, [
             ("Ø ", None), ("_" * 8, ("tol_base", "공차 기준값", "base")), ("  ", None),
             *lo_hi, ("   /   Ra ", None),
             (b6, ("ra_lo", "조도 하한", "limit")), (" ~ ", None), (b6, ("ra_hi", "조도 상한", "limit")),
             ("   /   각도 ", None), (b6, ("ang_hint", "각도 힌트", "angle"))])
 
-    def table_T(self, top=152, rh=6.2):
+    def table_T(self, top, rh=6.2):
         hh = 8
         cols = ((41, 42, "A"), (83, 42, "B"), (125, 42, "C"))
         self.rect(15, top, 14, hh)
@@ -454,7 +462,7 @@ class Form:
         q = qrcode.QRCode(box_size=4, border=0)
         q.add_data(self.meta if self.filled else QR_PREFIX + fid)
         q.make()
-        top = 95 if left else 270          # 태승: 그림 띠 오른쪽
+        top = 95 - self.up if left else 270          # 태승: 그림 띠 오른쪽
         self.qr = [181, top, 14, 14]
         self.c.drawImage(ImageReader(q.make_image().convert("RGB")), 181 * mm, y(top + 14), width=14 * mm,
                          height=14 * mm)
@@ -474,28 +482,28 @@ class Form:
                 self.c.rect(x0 * mm, y(t0 + MARK), MARK * mm, MARK * mm, stroke=0, fill=1)
 
     def draw(self) -> "Form":
-        kind, image = self.kind, KINDS[self.kind].get("image")
+        kind, image, up = self.kind, KINDS[self.kind].get("image"), self.up
         self.header()
         if kind == "T":
-            x0, t0, w, h = self.image(95, image, 140, 40, 42)
+            x0, t0, w, h = self.image(95 - up, image, 140, 40, 42)
             # 도면 픽셀 측정값(647px 높이 기준): 외경 134~445, 내경 146~432, 중심선 289
             r_out, r_in = h * (445 - 134) / 647 / 2, h * (432 - 146) / 647 / 2
             self.axis_circle(x0 + w + 4 + r_out + 3, t0 + h * 289 / 647, r_out, r_in)
-            self.tolerance_T()
-            self.table_T()
+            self.tolerance_T(147 - up)
+            self.table_T(152 - up)
         else:
-            self.item_table()
+            self.item_table(111 - up)
             if image is None:
-                self.diagram(140, closed=kind == "AC")
+                self.diagram(140 - up, closed=kind == "AC")
             elif kind == "H":
-                up = 0 if self.version in (DRAFT, "v1") else 4
-                self.image(140, image, 150, 50 - up, 55 - up)
-                self.table_H(204 - up)
+                cut = 0 if self.version in (DRAFT, "v1") else 4
+                self.image(140 - up, image, 150, 50 - cut, 55 - cut)
+                self.table_H(204 - cut - up)
             else:
-                self.image(140, image)
+                self.image(140 - up, image)
             if kind != "H":
                 {"A": self.table_A, "AC": self.table_A, "P": self.table_P, "M": self.table_MC,
-                 "C": self.table_MC}[kind]()
+                 "C": self.table_MC}[kind](222 - up)
         self.footer()
         self.c.showPage()
         return self

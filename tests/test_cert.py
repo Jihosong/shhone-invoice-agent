@@ -73,7 +73,7 @@ class FakeClaude:
         self.calls.append((kw["model"], ids, kw))
         if kw["model"] in self.fail:
             raise ConnectionError("끊김")
-        if not second and "in_y" in ids:
+        if not second and "insp_y" in ids:
             self.page += 1
         cells = []
         for i in ids:
@@ -98,7 +98,8 @@ def master(*names, aliases=None):
 
 
 MASTER = ("주식회사 해길상사", "태승기계", "코리아 나까조(주)", "씨에스엠", "대한정밀", "(주)한빛유압기계")
-DATES = {"in_y": "2026", "in_m": "12", "in_d": "14", "insp_y": "2026", "insp_m": "12", "insp_d": "16"}
+OLD_IN = {"in_y": "2026", "in_m": "12", "in_d": "14"}         # 옛 버전 종이에만 있는 입고일자
+DATES = {"insp_y": "2026", "insp_m": "12", "insp_d": "16"}
 HH = {**DATES, "spec": "Ø45.43 +0~+0.05", "qty": "500개", "tol_hint": "45.43 +0~+0.05", "ra_lo": "1.7", "ra_hi": "2.0",
       "ang_hint": "25"}
 
@@ -157,12 +158,12 @@ def test_layout_json_matches_code():
         for fid, f in lay["fields"].items():
             x, t, w, h = f["rect"]
             assert w > 3 and h > 3 and 0 < x and x + w <= 196 and t + h < 290, fid
-    assert counts == {"A": 19, "AC": 19, "P": 24, "H": 45, "T": 93, "M": 19, "C": 19}
+    assert counts == {"A": 16, "AC": 16, "P": 21, "H": 42, "T": 90, "M": 16, "C": 16}
 
 
 def test_haegil_v2_moves_table_off_the_qr():
-    """H-v2: 표 칸만 4mm 위로, 머리글·QR 은 그대로, 어느 칸도 QR 과 안 겹침. 나머지 6종은 v1."""
-    v1, v2 = forms.load_layout("H", "v1"), forms.load_layout("H")
+    """H-v2: 표 칸만 4mm 위로, 머리글·QR 은 그대로, 어느 칸도 QR 과 안 겹침."""
+    v1, v2 = forms.load_layout("H", "v1"), forms.load_layout("H", "v2")
     assert (v1["version"], v2["version"]) == ("v1", "v2") and (forms.LAYOUTS / "H-v2.json").is_file()
     assert v1["qr"] == v2["qr"] and v1["fields"].keys() == v2["fields"].keys()
     for fid, a in v1["fields"].items():
@@ -175,10 +176,59 @@ def test_haegil_v2_moves_table_off_the_qr():
         return [k for k, f in lay["fields"].items() if f["rect"][0] < x + w and f["rect"][0] + f["rect"][2] > x
                 and f["rect"][1] < t + h and f["rect"][1] + f["rect"][3] > t]
     assert over(v1) == ["r6_ang"] and over(v2) == []
-    assert {k for k in forms.KINDS if forms.load_layout(k)["version"] != "v1"} == {"H", "T"}
-    for kind, version in (("A", "v2"), ("H", "v3")):
+    for kind, version in (("A", "v3"), ("H", "v4")):
         with pytest.raises(KeyError):
             forms.load_layout(kind, version)
+
+
+def test_newest_forms_have_one_date_and_move_up(tmp_path):
+    """7종 마지막 버전: 입고일자 없음, 검사일자가 그 자리로, 아래는 모두 6.5mm 위로. 해길 6행 각도와 QR 사이 6mm 이상."""
+    assert {k: forms.versions(k)[-1] for k in forms.KINDS} == {
+        "A": "v2", "AC": "v2", "P": "v2", "H": "v3", "T": "v3", "M": "v2", "C": "v2"}
+    for kind in forms.KINDS:
+        prev, last = forms.versions(kind)[-2:]
+        a, lay = forms.load_layout(kind, prev), forms.load_layout(kind)
+        assert a["fields"].keys() - lay["fields"].keys() == set(OLD_IN)
+        assert lay["qr"][1] == a["qr"][1] - (6.5 if kind == "T" else 0)
+        for fid, f in lay["fields"].items():
+            old = a["fields"][fid]
+            up = 0 if fid == "client" else 6.5
+            assert f["rect"][1] == pytest.approx(old["rect"][1] - up), (kind, fid)
+            if f["group"] != "hint" or kind == "T":
+                assert f["rect"] == pytest.approx([old["rect"][0], old["rect"][1] - up, *old["rect"][2:]]), (kind, fid)
+        for version, n in ((prev, 1), (last, 0)):
+            with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", kind, version=version)) as d:
+                assert d[0].get_text().count("입고일자") == n and "검사일자" in d[0].get_text()
+    h = forms.load_layout("H")
+    x, t, w, hh = h["fields"]["r6_ang"]["rect"]
+    assert h["qr"][1] - (t + hh) >= 6
+
+
+@pytest.mark.parametrize("kind", ["P", "H"])
+def test_hint_brackets_are_wider(kind):
+    """괄호 빈칸: 공차 22칸, 조도 앞뒤 똑같이 11칸, 각도 12칸 — 머리글 칸 안에 들어감."""
+    prev, last = (forms.load_layout(kind, v)["fields"] for v in forms.versions(kind)[-2:])
+    w = {k: last[k]["rect"][2] for k in ("tol_hint", "ra_lo", "ra_hi", "ang_hint")}
+    assert w["ra_lo"] == w["ra_hi"] and all(w[k] > prev[k]["rect"][2] * 1.3 for k in w)
+    for k, col in (("tol_hint", "r1_tol"), ("ang_hint", "r1_ang")):
+        x, cw = last[col]["rect"][0], last[col]["rect"][2]
+        assert x + 9 < last[k]["rect"][0] and last[k]["rect"][0] + w[k] + 3 < x + cw
+
+
+@pytest.mark.parametrize("kind", list(forms.KINDS))
+def test_old_sheets_still_read_without_incoming_date(tmp_path, kind):
+    """지난 버전 종이의 입고일자는 AI 에 안 보내고, 값·검토·제출용에도 없음."""
+    version = forms.versions(kind)[-2]
+    page = {kind: align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", kind, version=version))[0]}
+    cells = {**DATES, **OLD_IN}
+    v, fake = vis(tmp_path, [cells])
+    img = scan(page, kind, cells, 1.0, 0.98, version=version)
+    assert align.align(img).version == version
+    (r,) = reader.read_file(save_pdf(tmp_path / "s.pdf", [img]), v, master(*MASTER))
+    assert r.day == DAY and not any(set(OLD_IN) & set(ids) for _, ids, _ in fake.calls)
+    assert not any(k in p for p in r.pages for k in OLD_IN) and not any("입고" in t.label for t in r.tiles)
+    with pymupdf.open(output.write(r, tmp_path / "o")[0]) as d:
+        assert "입고일자" not in d[0].get_text()
 
 
 # ---------------------------------------------------------------- 칸이 인쇄된 선과 맞는지·잘못 찍힌 QR
@@ -203,7 +253,7 @@ def check_boxes(al):
         else:
             for a, b in ((x - 3, x - 0.1), (x + w + 0.1, x + w + 3)):
                 assert (g[round(t * align.PX):round((t + h) * align.PX), round(a * align.PX):round(b * align.PX)] < 170).any(), name
-        if "fixed" not in f and not (al.kind == "H" and al.version != "v2" and fid == "r6_ang"):   # H-v1 6행 각도는 QR 과 겹침
+        if "fixed" not in f and not (al.kind == "H" and al.version in ("v0", "v1") and fid == "r6_ang"):   # H-v1 6행 각도는 QR 과 겹침
             assert align.ink_mm2(al.img, (x, t, w, h - (0 if f["border"] else 0.9)), f["border"]) < INK_MIN, name
 
 
@@ -240,14 +290,14 @@ def test_draft_sheets_with_wrong_qr_are_read_as_printed(tmp_path):
     r.notes[0].encode("cp949")                                    # 파이프로 받는 콘솔에서도 찍힘
 
 
-def test_a_qr_on_unknown_print_goes_to_human(blanks):
-    a = blanks["A"].copy()
+def test_a_qr_on_unknown_print_goes_to_human(tmp_path):
+    a = align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", "A", version="v1"))[0]
     a[int(100 * align.PX):int(266 * align.PX), int(14 * align.PX):int(196 * align.PX)] = 255     # 표·그림이 없는 종이
     with pytest.raises(CertError, match="QR 다름"):
         align.align(a)
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("version", ["v1", "v2", "v3"])
 def test_haegil_both_versions_are_read(tmp_path, version):
     """이미 인쇄한 v1 종이도 QR 버전대로 읽고, 제출용은 새 양식으로."""
     page = {"H": align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", "H", version=version))[0]}
@@ -384,7 +434,7 @@ def test_align_qr_and_crops(blanks, kind, angle, scale, turn):
     ids = [k for k, f in lay["fields"].items() if "fixed" not in f]
     cells = {k: "0.57" for k in ids[::2]}            # 한 칸 걸러 씀 → 이웃 칸과 안 섞이는지
     al = align.align(scan(blanks, kind, cells, angle, scale, turn))
-    assert (al.kind, al.version) == (kind, "v2" if kind in "HT" else "v1")
+    assert (al.kind, al.version) == (kind, forms.versions(kind)[-1])
     ink = {k: align.ink_mm2(al.img, lay["fields"][k]["rect"], lay["fields"][k]["border"], lay["qr"]) for k in ids}
     assert {k for k, v in ink.items() if v >= INK_MIN} == set(cells)
     g = cv2.cvtColor(al.img, cv2.COLOR_BGR2GRAY)     # 코너마크가 제자리 (0.3mm 안)
@@ -531,7 +581,7 @@ def test_taeseung_split_by_tolerance_numbers_and_base_once(tmp_path, blanks):
     assert two.pages[0]["r1_X_A"] == "Ø25.4 -0.01" and two.pages[0]["tol_lo"] == "-0.025"
 
 
-@pytest.mark.parametrize("version", ["v1", "v2"])
+@pytest.mark.parametrize("version", ["v1", "v2", "v3"])
 def test_taeseung_versions_and_signed_range(tmp_path, version):
     """T-v2 는 + 가 안 인쇄됨. 이미 인쇄한 v1 도 QR 버전대로 읽고, 음수·혼합 범위는 부호 그대로."""
     page = {"T": align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", "T", version=version))[0]}
@@ -960,9 +1010,9 @@ def test_debug_saves_aligned_page_with_boxes(tmp_path, blanks, capsys):
     src = save_pdf(tmp_path / "스캔.pdf", [scan(blanks, "T", {}, 1.0), bad])
     cli.save_aligned(src, tmp_path / "o")
     assert [p.name for p in (tmp_path / "o").iterdir()] == ["스캔_정렬.jpg"]
-    assert "T-v2" in (out := capsys.readouterr().out) and "2쪽 정렬 그림 없음: [정렬 실패]" in out
+    assert "T-v3" in (out := capsys.readouterr().out) and "2쪽 정렬 그림 없음: [정렬 실패]" in out
     im = np.asarray(Image.open(tmp_path / "o" / "스캔_정렬.jpg").convert("RGB")).astype(int)
-    for fid in ("in_y", "tol_hi", "r1_X_A", "r10_ra"):
+    for fid in ("insp_y", "tol_hi", "r1_X_A", "r10_ra"):
         x, t, w, h = forms.load_layout("T")["fields"][fid]["rect"]
         edge = im[round((t + h) * align.PX) - 1:round((t + h) * align.PX) + 2, round((x + 1) * align.PX):round((x + w - 1) * align.PX)]
         assert ((edge[..., 0] > 180) & (edge[..., 1] < 110)).any(axis=0).mean() > 0.9, fid
