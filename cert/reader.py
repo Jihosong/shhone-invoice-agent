@@ -30,6 +30,7 @@ class Page:
     conf: dict[str, float] = field(default_factory=dict)
     ink: dict[str, float] = field(default_factory=dict)
     crop: dict[str, np.ndarray] = field(default_factory=dict)
+    pick: str = ""                                     # AI 가 후보 목록에서 고른 수신
     inherited: set[str] = field(default_factory=set)   # 앞 장 값을 물려받은 칸
     note: str = ""                                     # QR 과 종이가 달랐던 사정
     filled: set[str] = field(default_factory=set)      # 빈 칸을 규칙으로 채운 칸 (나까조·해길)
@@ -59,6 +60,7 @@ class Tile:
     crop: np.ndarray | None
     value: str
     reason: str = ""          # 있으면 [확인] (빨간 테두리)
+    note: str = ""            # 회색 작은 글씨 한 줄 (수신을 어느 단계·점수로 골랐는지)
 
 
 @dataclass
@@ -97,7 +99,7 @@ def tol_text(cells: dict) -> str:
 
 
 # ---------------------------------------------------------------- 쪽 읽기
-def read_page(img, no: int, vision, tag: str = "") -> Page:
+def read_page(img, no: int, vision, tag: str = "", candidates=()) -> Page:
     try:
         al = align.align(img)
         lay = forms.load_layout(al.kind, al.version)
@@ -115,13 +117,15 @@ def read_page(img, no: int, vision, tag: str = "") -> Page:
         pg.crop[fid], pg.ink[fid] = c.img, c.ink
         groups.setdefault("table" if f["group"] == "table" else "head", []).append(c)
     for name in ("head", "table"):
-        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip())
+        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip(), candidates)
         for fid, a in got.items():
             pg.text[fid], pg.conf[fid] = a["text"], a["conf"]
+            if fid == "client":
+                pg.pick = a.get("pick", "")
     return pg
 
 
-def read_pages(path, vision, progress=None) -> list[Page]:
+def read_pages(path, vision, progress=None, candidates=()) -> list[Page]:
     path = Path(path)
     imgs = [(i, im) for i, im in enumerate(align.load_pages(path), 1) if not align.is_blank(im)]
     if not imgs:
@@ -130,7 +134,7 @@ def read_pages(path, vision, progress=None) -> list[Page]:
     for i, im in imgs:
         if progress:
             progress(f"성적서 {path.name} {i}쪽")
-        out.append(read_page(im, i, vision, path.name))
+        out.append(read_page(im, i, vision, path.name, candidates))
     return out
 
 
@@ -148,6 +152,8 @@ def inherit(pages: list[Page]) -> None:
                     for k in ids:
                         p.text[k], p.conf[k] = prev.text[k], prev.conf[k]
                         p.inherited.add(k)
+                    if ids == ["client"]:
+                        p.pick = prev.pick
         last[p.kind] = p
 
 
@@ -193,7 +199,7 @@ def group_key(p: Page) -> tuple:
     lim = limits(p)
     tol = lim["tol"]
     key = (p.kind, tol.base, tol.lo, tol.hi, lim["ra"], lim["ang"])
-    if p.kind == "T":
+    if p.kind in forms.TAG_FORMS:
         return key
     who = re.sub(r"\s", "", p.text.get("client", ""))
     return (*key, who, sheetrows.numbers(p.text.get("spec")))
@@ -210,21 +216,24 @@ def group(pages: list[Page]) -> list[list[Page]]:
 class Builder:
     """한 묶음(같은 양식·같은 기준의 쪽들) → Report."""
 
-    def __init__(self, pages: list[Page], scan_day: date, master=None, sheet_items=(), angle_spread=5, taken=None):
+    def __init__(self, pages: list[Page], scan_day: date, master=None, sheet_items=(), angle_spread=5, taken=None,
+                 picker: clients.Picker | None = None):
         self.pages, self.first = pages, pages[0]
         self.kind = self.first.kind
         self.scan_day, self.master, self.items = scan_day, master, list(sheet_items or ())
         self.spread = angle_spread
+        self.picker = picker or clients.Picker(master)
         self.taken = taken or (lambda no: False)
         self.tiles: list[Tile] = []
         self.notes: list[str] = [p.note for p in pages if p.note]
         self.head: dict[str, str] = {}
 
-    def add(self, p: Page, fid: str, label: str, value: str, reason: str = "", force: bool = False) -> None:
+    def add(self, p: Page, fid: str, label: str, value: str, reason: str = "", force: bool = False,
+            note: str = "") -> None:
         """검토 칸 하나. 아무것도 안 쓰인 칸은 이유가 있을 때만."""
         reason = p.low(fid) or reason
         if value or reason or force or p.ink.get(fid, 0) >= INK_MIN:
-            self.tiles.append(Tile(label, p.crop.get(fid), value, reason))
+            self.tiles.append(Tile(label, p.crop.get(fid), value, reason, note))
 
     def build(self) -> Report:
         day = self.header()
@@ -267,11 +276,13 @@ class Builder:
             self.client = fixed["client"]
             official = clients.official(self.master, self.client)
         else:
-            hit = clients.match(self.master, t.get("client", ""))
+            hit = self.picker.match(t.get("client", ""), p.pick)
             self.client = official = hit.name
-            if hit.sure:                          # 거래처 목록과 정확히 맞으면 확신 낮아도 통과
+            if hit.sure:                          # 후보와 기준 넘게 닮으면 판독 확신이 낮아도 채택
                 p.conf["client"] = 1.0
-            self.add(p, "client", "수신", hit.name, "" if hit.sure else hit.how, True)
+            self.add(p, "client", "수신", hit.name, "" if hit.sure else hit.how, True, hit.line)
+            if hit.line:
+                self.notes.append(f"수신 '{t['client']}': {hit.line}")
         self.head["client"] = self.client
         day = self.scan_day
         ids = [f"insp_{k}" for k in "ymd"]
@@ -346,7 +357,7 @@ class Builder:
                 if f["type"] == "signed" and raw:
                     d = sign_of(raw)
                     shown = values.signed(d) if d is not None else raw
-                    printed_plus = p.layout["version"] in forms.PLUS_PRINTED       # v2 부터는 부호를 작업자가 씀
+                    printed_plus = forms.plus_printed(p.kind, p.layout["version"])       # v2 부터는 부호를 작업자가 씀
                     if d == 0:
                         shown = "+" + raw if printed_plus and raw[0] not in "+-" else raw
                     elif d is not None and raw[0] not in "+-" and not printed_plus:
@@ -365,7 +376,7 @@ class Builder:
                         why = f"괄호가 비어 기본값 — 규격 Ø{values.plain(own)} 와 다름"
                 label = f["label"] if n == 1 else f"{n}장째 {f['label']}"
                 self.add(p, fid, label, shown, why)
-        if self.kind == "T" and lim["tol"].base is None:
+        if self.kind in forms.TAG_FORMS and lim["tol"].base is None:
             p = self.first
             if not any(t.label == "공차 기준값" and t.reason for t in self.tiles):
                 self.tiles.append(Tile("공차 기준값", p.crop.get("tol_base"), p.text.get("tol_base", ""), "기준값 없음"))
@@ -421,7 +432,7 @@ class Builder:
         if self.kind in products.NAMES:
             for part in ("tol", "ang"):
                 self.fill_down(rows, part)
-        tags = self.tags(rows) if self.kind == "T" else []
+        tags = self.tags(rows) if self.kind in forms.TAG_FORMS else []
         per, out = forms.ROWS[self.kind], []
         for n, (p, i, ids) in enumerate(rows, 1):
             slot = (n - 1) % per + 1
@@ -436,7 +447,7 @@ class Builder:
                     continue
                 label = {"tol": f"공차 {n}행", "ang": f"각도 {n}행"}.get(part)
                 if label is None:
-                    if self.kind == "T":
+                    if self.kind in forms.TAG_FORMS:
                         label = f"Ra #{n}" if part == "ra" else f"#{n} {part[2]}-{part[0]}"
                     else:
                         label = f"조도 {n}행" if part == "ra" else f"조도 {n}-{part[2:]}"
@@ -485,17 +496,19 @@ def scan_day(path) -> date:
     return date.fromtimestamp(Path(path).stat().st_mtime)
 
 
-def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=None, progress=None) -> list[Report]:
-    """파일 하나(여러 쪽 = 한 작업) → 보고서들. 사람이 봐야 하면 CertError, AI 가 안 되면 VisionError."""
+def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=None, progress=None,
+              month=()) -> list[Report]:
+    """파일 하나(여러 쪽 = 한 작업) → 보고서들. month = 당월 탭 거래처 정식명들. 사람이 봐야 하면 CertError, AI 가 안 되면 VisionError."""
     day = scan_day(path)
-    pages = read_pages(path, vision, progress)
+    picker = clients.Picker(master, month)
+    pages = read_pages(path, vision, progress, picker.names)
     inherit(pages)
     default_tol(pages)
     used: set[str] = set()
     out = []
     for g in group(pages):
         r = Builder(g, day, master, sheet_items, angle_spread,
-                    lambda no: no in used or bool(taken and taken(no))).build()
+                    lambda no: no in used or bool(taken and taken(no)), picker).build()
         used.add(r.report_no)
         out.append(r)
         for n in r.notes:

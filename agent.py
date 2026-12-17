@@ -1015,7 +1015,7 @@ def main() -> None:
     p_stu.add_argument("row_id")
     p_stu.set_defaults(func=cmd_stock)
     p_ce = sub.add_parser("cert", help="성적서(호닝 검사 보고서)").add_subparsers(dest="cert_cmd", required=True)
-    p_ceb = p_ce.add_parser("blank", help="현장용 빈 양식 PDF: blank [A|AC|P|H|T|M|C|all]")
+    p_ceb = p_ce.add_parser("blank", help="현장용 빈 양식 PDF: blank [A|AC|P|H|T|M|C|S|all]")
     p_ceb.add_argument("kind", nargs="?", default="all")
     p_ceb.add_argument("--copies", type=int, default=1, help="한 파일에 몇 장 (기본 1)")
     p_ceb.add_argument("--out", help="저장 폴더 (기본 config cert.blank_dir = 빈성적서 폴더)")

@@ -1,4 +1,4 @@
-"""성적서 양식 7종 그리기 (A4, mm 좌표 — 왼쪽 위 기준). 확정 시안(2026-12-16) 좌표 그대로, 글꼴만 맑은 고딕.
+"""성적서 양식 8종 그리기 (A4, mm 좌표 — 왼쪽 위 기준). 확정 시안(2026-12-16) 좌표 그대로, 글꼴만 맑은 고딕.
 
 현장용(빈칸·코너마크·QR=SHHONE-CERT|form=<종류>-<버전>)과 제출용(값 채움·QR=Report No. 메타)을 같은 코드로 그린다.
 입력 칸은 그리면서 Form.field() 로 위치를 적어 두고, 그것이 layouts/<종류>.json (읽기가 씀).
@@ -26,17 +26,19 @@ LAYOUTS = Path(__file__).resolve().parent / "layouts"
 FONT_FILES = {"KR": r"C:\Windows\Fonts\malgun.ttf", "KRB": r"C:\Windows\Fonts\malgunbd.ttf"}
 # 없는 종류는 v1 하나. H-v2: 그림 50→46mm, 표 4mm 위로 (6행 각도 칸이 QR 과 안 겹치게).
 # T-v2: Tolerance 줄의 인쇄된 + 를 없애 작업자가 +/- 를 직접 씀.
-# 7종 마지막 버전(ONE_DATE): 입고일자 줄을 없애고 그 아래를 모두 ROW_UP 만큼 위로 (태승은 그림 띠의 QR 도). 나까조·해길은 괄호도 넓힘.
+# 마지막 버전(ONE_DATE): 입고일자 줄을 없애고 그 아래를 모두 ROW_UP 만큼 위로 (태승은 그림 띠의 QR 도). 나까조·해길은 괄호도 넓힘.
 VERSIONS = {"A": ("v1", "v2"), "AC": ("v1", "v2"), "P": ("v1", "v2"), "H": ("v1", "v2", "v3"), "T": ("v1", "v2", "v3"),
-            "M": ("v1", "v2"), "C": ("v1", "v2")}
-ONE_DATE = {"A": 2, "AC": 2, "P": 2, "H": 3, "T": 3, "M": 2, "C": 2}      # 이 버전부터 날짜는 검사일자 하나
+            "M": ("v1", "v2"), "C": ("v1", "v2"), "S": ("v1",)}
+ONE_DATE = {"A": 2, "AC": 2, "P": 2, "H": 3, "T": 3, "M": 2, "C": 2, "S": 1}      # 이 버전부터 날짜는 검사일자 하나
 ROW_UP = 6.5                           # 날짜 줄 간격 (mm)
 # v0 = 이미 인쇄해 쓴 확정 시안 PDF. 선·표는 v1 과 같고 글꼴 폭만 달라 괄호·Tolerance 줄(hint) 칸 자리가 다름. 읽기 전용, 새로 안 그림.
 DRAFT = "v0"
 DRAFT_KINDS = ("P", "H", "T")          # 나머지는 hint 칸이 없어 v1 그대로
 DRAFT_EM = {"_": .5, " ": .3, "+": .6, "~": .6, "Ø": .66, "(": .3, ")": .3, "R": .618, "a": .539, "/": .52, "°": .4}  # 시안 글꼴 폭
+DRAFT_PDF = ("A", "AC", "P", "H", "T", "M", "C")   # 시안 PDF 에 있는 7종 (쪽 차례)
 W, H = A4
-PLUS_PRINTED = (DRAFT, "v1")           # 태승 Tolerance 줄에 + 가 인쇄된 버전
+TAG_FORMS = ("T", "S")                 # 태승 모양: 품목 표 없이 Tolerance 줄 + TAG 표, QR 은 그림 띠
+SAME_LAYOUT = {("S", "v1"): ("T", "v3")}   # 칸 위치가 똑같아 JSON 을 같이 쓰는 양식 (수신 이름만 다름)
 GRAY, WHITE = HexColor("#777777"), HexColor("#ffffff")
 QR_PREFIX = "SHHONE-CERT|form="
 MARKS = ((8, 8), (197, 8), (8, 284), (197, 284))   # 코너마크 왼쪽 위 (5×5mm)
@@ -50,8 +52,9 @@ KINDS = {
     "T": dict(title="태승기계", client="태승기계", item="", image="drawing_taeseung.png"),
     "M": dict(title="모베이스다이캐스팅", client="모베이스다이캐스팅", item="구스넥 호닝", image="drawing_mobase.png"),
     "C": dict(title="씨에스엠", client="씨에스엠", item="중통 임호닝", image="drawing_csm.png"),
+    "S": dict(title="신명하이텍", client="신명하이텍", item="", image="drawing_taeseung.png"),
 }
-ROWS = {"P": 3, "H": 6, "T": 10}      # 한 장의 측정 줄 수 (번호 이어가는 양식)
+ROWS = {"P": 3, "H": 6, "T": 10, "S": 10}      # 한 장의 측정 줄 수 (번호 이어가는 양식)
 
 
 def versions(kind: str) -> tuple[str, ...]:
@@ -61,6 +64,11 @@ def versions(kind: str) -> tuple[str, ...]:
 def readable(kind: str) -> tuple[str, ...]:
     """칸 위치 JSON 이 있는 버전 — 그릴 수 있는 버전 + 시안 인쇄본."""
     return ((DRAFT,) if kind in DRAFT_KINDS else ()) + versions(kind)
+
+
+def plus_printed(kind: str, version: str) -> bool:
+    """Tolerance 줄에 + 가 인쇄된 양식인가 (태승 v0·v1 만)."""
+    return kind == "T" and version in (DRAFT, "v1")
 
 
 def _fonts() -> None:
@@ -419,7 +427,7 @@ class Form:
     def tolerance_T(self, base):
         self.text(15, base, "Tolerance :", 10, True)
         b6 = "_" * 6
-        if self.version in PLUS_PRINTED:
+        if plus_printed(self.kind, self.version):
             lo_hi = [("+", None), (b6, ("tol_lo", "공차 하한", "signed")), (" ~ ", None),
                      ("+", None), (b6, ("tol_hi", "공차 상한", "signed"))]
         else:                                # 부호까지 손으로 — 그만큼 넓게
@@ -458,7 +466,7 @@ class Form:
     def footer(self):
         import qrcode
 
-        fid, left = f"{self.kind}-{self.version}", self.kind == "T"
+        fid, left = f"{self.kind}-{self.version}", self.kind in TAG_FORMS
         q = qrcode.QRCode(box_size=4, border=0)
         q.add_data(self.meta if self.filled else QR_PREFIX + fid)
         q.make()
@@ -484,7 +492,7 @@ class Form:
     def draw(self) -> "Form":
         kind, image, up = self.kind, KINDS[self.kind].get("image"), self.up
         self.header()
-        if kind == "T":
+        if kind in TAG_FORMS:
             x0, t0, w, h = self.image(95 - up, image, 140, 40, 42)
             # 도면 픽셀 측정값(647px 높이 기준): 외경 134~445, 내경 146~432, 중심선 289
             r_out, r_in = h * (445 - 134) / 647 / 2, h * (432 - 146) / 647 / 2
@@ -570,13 +578,18 @@ def load_layout(kind: str, version: str | None = None) -> dict:
     version = version or versions(kind)[-1]
     if version not in readable(kind):
         raise KeyError(f"양식 {kind}-{version} 칸 위치 없음 (아는 버전 {', '.join(versions(kind))})")
-    return json.loads((LAYOUTS / layout_name(kind, version)).read_text(encoding="utf-8"))
+    src = SAME_LAYOUT.get((kind, version), (kind, version))
+    lay = json.loads((LAYOUTS / layout_name(*src)).read_text(encoding="utf-8"))
+    if src != (kind, version):
+        lay.update(kind=kind, version=version, title=KINDS[kind]["title"])
+        lay["fields"]["client"]["fixed"] = KINDS[kind]["client"]
+    return lay
 
 
 def write_layouts(folder: Path = LAYOUTS) -> dict[str, int]:
     folder.mkdir(parents=True, exist_ok=True)
     out = {}
-    for kind, version in ((k, v) for k in KINDS for v in readable(k)):
+    for kind, version in ((k, v) for k in KINDS for v in readable(k) if (k, v) not in SAME_LAYOUT):
         lay = build_layout(kind, version)
         body = ",\n".join(f"  {json.dumps(k)}: {json.dumps(v, ensure_ascii=False)}" for k, v in lay["fields"].items())
         head = {k: v for k, v in lay.items() if k != "fields"}

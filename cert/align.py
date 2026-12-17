@@ -159,8 +159,8 @@ def _dark(page: np.ndarray, thr: int) -> np.ndarray:
 def _own_lines() -> dict[tuple[str, str], np.ndarray]:
     """(가, 나) → v1 빈 양식 '가' 에는 있고 '나' 에는 없는 인쇄 자리."""
     with tempfile.TemporaryDirectory() as d:
-        pages = load_pages(forms.blank_pdf(Path(d) / "v1.pdf", list(forms.KINDS), version="v1"))
-    ink = {k: _dark(p, 170) for k, p in zip(forms.KINDS, pages)}
+        pages = load_pages(forms.blank_pdf(Path(d) / "v1.pdf", list(forms.DRAFT_PDF), version="v1"))
+    ink = {k: _dark(p, 170) for k, p in zip(forms.DRAFT_PDF, pages)}
     wide = {k: cv2.dilate(v, np.ones((7, 7), np.uint8)) for k, v in ink.items()}
     return {(a, b): (ink[a] > 0) & (wide[b] == 0) for a in ink for b in ink if a != b}
 
@@ -170,7 +170,7 @@ def printed_kind(page: np.ndarray) -> str:
     ink = cv2.dilate(_dark(page, 190), np.ones((5, 5), np.uint8))
     own = _own_lines()
     seen = {ab: float(ink[m].mean()) for ab, m in own.items()}
-    margin = {a: min(seen[a, b] - seen[b, a] for b in forms.KINDS if b != a) for a in forms.KINDS}
+    margin = {a: min(seen[a, b] - seen[b, a] for b in forms.DRAFT_PDF if b != a) for a in forms.DRAFT_PDF}
     best = max(margin, key=margin.get)
     return best if margin[best] >= FORM_MARGIN else ""
 

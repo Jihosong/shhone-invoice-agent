@@ -33,10 +33,12 @@ def _tile(t: Tile) -> Image.Image:
     x, room = CROP_W + 8, TILE_W - CROP_W - 18
     d.text((x, 8), t.label, font=_fit(d, t.label, 18, room), fill=(110, 110, 110))
     value = " ".join(t.value.split()) or "(빈칸)"
-    d.text((x, 36), value, font=_fit(d, value, 34, room), fill="black" if t.value else GRAY)
+    d.text((x, 30 if t.note else 36), value, font=_fit(d, value, 34, room), fill="black" if t.value else GRAY)
+    if t.note:
+        d.text((x, 74), t.note, font=_fit(d, t.note, 15, room), fill=(90, 90, 90))
     if t.reason:
         why = "[확인] " + t.reason
-        d.text((x, 88), why, font=_fit(d, why, 18, room), fill=RED)
+        d.text((x, 93 if t.note else 88), why, font=_fit(d, why, 18, room), fill=RED)
     d.rectangle((1, 1, TILE_W - 2, TILE_H - 2), outline=RED if t.reason else GRAY, width=5 if t.reason else 1)
     return im
 

@@ -61,20 +61,23 @@ def row_items(scfg: dict, row: list, client: str) -> list[SheetItem]:
     return out
 
 
-def from_snapshots(cfg: dict, snapshots: dict) -> list[SheetItem]:
-    """에이전트 바퀴의 스냅샷에서 (시트 다시 안 읽음)."""
+def from_snapshots(cfg: dict, snapshots: dict, names: list | None = None) -> list[SheetItem]:
+    """에이전트 바퀴의 스냅샷에서 (시트 다시 안 읽음). names 를 주면 탭에 있는 거래처 정식명을 모두 담음 (출고완료 행도)."""
     out = []
     for key, snap in (snapshots or {}).items():
         scfg = (cfg.get("sheets") or {}).get(key)
         if not scfg or snap.get("quote"):
             continue
         for r in snap.get("rows") or []:
-            out += row_items(scfg, r["row"], r.get("client_resolved") or "")
+            client = r.get("client_resolved") or ""
+            if names is not None and client and client not in names:
+                names.append(client)
+            out += row_items(scfg, r["row"], client)
     return out
 
 
-def from_sheets(cfg: dict, master, open_book=None) -> list[SheetItem]:
-    """CLI(cert read)용: 당월 탭을 한 번 읽음 (읽기 전용)."""
+def from_sheets(cfg: dict, master, open_book=None, names: list | None = None) -> list[SheetItem]:
+    """CLI(cert read)용: 당월 탭을 한 번 읽음 (읽기 전용). names 는 from_snapshots 와 같음."""
     import watcher
 
     if open_book is None:
@@ -93,6 +96,8 @@ def from_sheets(cfg: dict, master, open_book=None) -> list[SheetItem]:
             if row[cols["date"] - 1].strip():      # 묶음 첫 행 — 이어지는 줄은 위 거래처
                 res = master.resolve_full(row[cols["client"] - 1])
                 client = res.name or ""
+                if names is not None and client and client not in names:
+                    names.append(client)
             out += row_items(scfg, row, client)
     return out
 

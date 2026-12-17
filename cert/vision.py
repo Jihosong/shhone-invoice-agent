@@ -60,6 +60,13 @@ SCHEMA = {
         "required": ["id", "text", "conf"], "additionalProperties": False}}},
     "required": ["cells"], "additionalProperties": False,
 }
+PICK_SCHEMA = {**SCHEMA, "properties": {**SCHEMA["properties"], "client_pick": {"type": "string"}},
+               "required": ["cells", "client_pick"]}
+CANDIDATES = """client 칸(수신)은 아래 거래처 중 하나일 가능성이 크지만 아닐 수도 있다. 앞에 있을수록 자주 오는 곳이다.
+- client 의 text 에는 보이는 글자를 그대로 옮긴다 (후보에 맞춰 고치지 않는다).
+- client_pick 에는 그 글씨에 가장 맞는 후보 하나를 목록에 적힌 그대로 쓴다. 맞는 것이 없으면 "".
+후보:
+"""
 
 
 class VisionError(Exception):
@@ -124,8 +131,8 @@ class CertVision:
             self.client = make_client(timeout=API_TIMEOUT, max_retries=API_RETRIES)
         return self.client
 
-    def call(self, model: str, cells: list[Cell], tag: str = "") -> dict[str, dict]:
-        """한 번 호출 → {칸ID: {"text", "conf"}}. 답에 없는 칸은 conf 0. 실패하면 VisionError."""
+    def call(self, model: str, cells: list[Cell], tag: str = "", candidates=()) -> dict[str, dict]:
+        """한 번 호출 → {칸ID: {"text", "conf"}}. 수신 칸이 있고 candidates 를 주면 그 칸에 "pick"(고른 후보)도. 답에 없는 칸은 conf 0. 실패하면 VisionError."""
         from pricer_ai import calls_today, log_call
 
         if self.progress:
@@ -135,6 +142,8 @@ class CertVision:
         ok, jpg = cv2.imencode(".jpg", montage(cells), [cv2.IMWRITE_JPEG_QUALITY, 92])
         if not ok:
             raise VisionError("조각 그림 만들기 실패")
+        ask = bool(candidates) and any(c.id == "client" for c in cells)
+        extra = [{"type": "text", "text": CANDIDATES + "\n".join(f"- {' '.join(n.split())}" for n in candidates)}] if ask else []
         listing = "\n".join(f"{c.id}: {HINTS.get(c.typ, '글')}" for c in cells)
         rec = {"ts": datetime.now().isoformat(timespec="seconds"), "source": SOURCE, "model": model, "tag": tag,
                "cells": len(cells)}
@@ -143,12 +152,12 @@ class CertVision:
                 model=model, max_tokens=MAX_TOKENS,
                 thinking={"type": "disabled" if "haiku" in model else "between_tools"},
                 output_config={"effort": "low" if "haiku" in model else "medium",
-                               "format": {"type": "json_schema", "schema": SCHEMA}},
+                               "format": {"type": "json_schema", "schema": PICK_SCHEMA if ask else SCHEMA}},
                 system=SYSTEM,
                 messages=[{"role": "user", "content": [
                     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                  "data": base64.standard_b64encode(jpg.tobytes()).decode("ascii")}},
-                    {"type": "text", "text": f"칸 {len(cells)}개를 모두 옮겨 적어라. 칸ID와 들어갈 내용:\n{listing}"}]}])
+                    {"type": "text", "text": f"칸 {len(cells)}개를 모두 옮겨 적어라. 칸ID와 들어갈 내용:\n{listing}"}, *extra]}])
         except Exception as e:  # noqa: BLE001 — 종류를 남기고 부른 쪽이 다시 시도·확인필요 결정
             rec.update(error=f"{type(e).__name__}: {e}"[:200], cost_usd=0.0)
             self._log(log_call, rec)
@@ -165,8 +174,11 @@ class CertVision:
             if getattr(resp, "stop_reason", "") in ("refusal", "max_tokens"):
                 raise ValueError(resp.stop_reason)
             text = next((b.text for b in resp.content if getattr(b, "type", "") == "text"), "")
+            ans = json.loads(text)
             got = {str(c["id"]): {"text": values.clean(c["text"]), "conf": min(1.0, max(0.0, float(c["conf"])))}
-                   for c in json.loads(text)["cells"]}
+                   for c in ans["cells"]}
+            if ask and "client" in got:
+                got["client"]["pick"] = str(ans.get("client_pick") or "").strip()
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             rec["error"] = f"답 이상: {e}"[:200]
             self._log(log_call, rec)
@@ -179,20 +191,20 @@ class CertVision:
         return (ans["conf"] < CONF_OK or not values.shape_ok(cell.typ, ans["text"])
                 or bool(ans["text"]) != (cell.ink >= INK_MIN))
 
-    def read(self, cells: list[Cell], tag: str = "") -> dict[str, dict]:
+    def read(self, cells: list[Cell], tag: str = "", candidates=()) -> dict[str, dict]:
         """칸들 읽기 → {칸ID: {"text", "conf", "model"}}. 미심쩍은 칸만 한 번 더 (상위 모델)."""
         if not cells:
             return {}
         out: dict[str, dict] = {}
         try:
-            out = {k: {**v, "model": self.model} for k, v in self.call(self.model, cells, tag).items()}
+            out = {k: {**v, "model": self.model} for k, v in self.call(self.model, cells, tag, candidates).items()}
         except VisionError:
             again = cells
         else:
             again = [c for c in cells if self.doubtful(c, out[c.id])]
         if again:
             try:
-                for k, v in self.call(self.fallback, again, f"{tag} 재판독".strip()).items():
+                for k, v in self.call(self.fallback, again, f"{tag} 재판독".strip(), candidates).items():
                     out[k] = {**v, "model": self.fallback}
             except VisionError:
                 if not out:

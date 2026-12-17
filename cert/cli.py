@@ -17,7 +17,7 @@ def _cfg() -> dict:
 
 
 def cmd_blank(kind: str = "all", copies: int = 1, out: str | None = None, cfg: dict | None = None) -> int:
-    """빈성적서 폴더(cert.blank_dir)의 7종 + 합본을 최신으로. --out 이면 그 폴더에 고른 종류만, --copies 면 N장 파일을 더 만듦."""
+    """빈성적서 폴더(cert.blank_dir)의 8종 + 합본을 최신으로. --out 이면 그 폴더에 고른 종류만, --copies 면 N장 파일을 더 만듦."""
     from cert import blanks, forms
     kinds = list(forms.KINDS) if kind.lower() == "all" else [kind.upper()]
     if kinds[0] not in forms.KINDS:
@@ -92,14 +92,15 @@ def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items
         master = clients.load_master(con)
     finally:
         con.close()
+    month: list[str] = []
     if items is None:
         try:
-            items = sheetrows.from_sheets(cfg, master)
+            items = sheetrows.from_sheets(cfg, master, names=month)
         except Exception as e:  # noqa: BLE001 — 시트를 못 읽어도 판독 시험은 계속
             print(f"현황표 읽기 실패 ({type(e).__name__}) — 대조 없이 읽음")
             items = []
     try:
-        reports = reader.read_file(src, vision, master, items, float(opts["angle_tol_deg"]))
+        reports = reader.read_file(src, vision, master, items, float(opts["angle_tol_deg"]), month=month)
     except (CertError, VisionError) as e:
         print(f"실패: {e}")
         return 1

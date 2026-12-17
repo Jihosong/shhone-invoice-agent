@@ -569,21 +569,23 @@ python agent.py gyeongri status                          # 크롬 살아 있음�
 현장에서 손으로 채운 양식 스캔 → 읽기 → 제출용 PDF(디지털 사본). 인쇄는 명령으로만.
 
 ```
-python agent.py cert blank [A|AC|P|H|T|M|C|all] [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 cert.blank_dir)
+python agent.py cert blank [A|AC|P|H|T|M|C|S|all] [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 cert.blank_dir)
 python agent.py cert read <스캔파일> [--debug]   # --debug: 칸 자리를 그린 _정렬.jpg 도.
                                           # 판독 시험: 값·검토 JPG·PDF 미리보기(data/cert/read). 원본·완료 폴더·certs·문자 안 건드림
 python agent.py cert find <ReportNo|거래처> / cert status / cert print <ReportNo>
 ```
-- 양식: A 기본 뚫린 · AC 기본 막힌 · P 코리아나까조 · H 해길상사 · T 태승기계 · M 모베이스 · C 씨에스엠. 현장용과 제출용은 `cert/forms.py` 가
+- 양식: A 기본 뚫린 · AC 기본 막힌 · P 코리아나까조 · H 해길상사 · T 태승기계 · M 모베이스 · C 씨에스엠 · S 신명하이텍. 현장용과 제출용은 `cert/forms.py` 가
   같은 좌표로 그림. 칸 위치(mm)는 `cert/layouts/<종류>.json` — 양식 코드를 고치면 `python -m cert.forms` 로 다시 만들기. 이미 나눠 준 종이와
   좌표가 달라지면 `forms.VERSIONS` 로 그 종류의 버전을 올릴 것. v1 은 `<종류>.json`, 그다음은 `<종류>-v2.json` — 옛 파일을 남겨 두면 QR 버전을
   보고 맞는 칸 위치로 읽음 (없는 버전은 `[양식 버전 모름]` 으로 확인필요). H-v2 (그림 50→46mm, 표 4mm 위로 — QR 과 안 겹침),
   T-v2 (Tolerance 줄의 인쇄된 + 를 없앰 — 부호를 작업자가 직접 씀, 안 쓰면 `[확인] 부호 없음`).
   지금(2026-12-17) A·AC·P·M·C-v2, H·T-v3: 입고일자 줄을 없애고 아래를 6.5mm 위로 (해길 6행 각도와 QR 사이 6.5mm, 태승은 QR 도 같이),
   P·H 는 머리글 괄호를 넓힘. 옛 종이에 쓴 입고일자는 읽지 않고 제출용·DB 에도 안 남김.
+- S-v1 (신명하이텍, 2026-12-17)은 태승 T-v3 와 수신 이름만 다름: 칸 위치는 `T-v3.json` 을 같이 쓰고(`forms.SAME_LAYOUT`) QR `form=S-v1` 로 구분.
+  읽기·이어 번호·부호 처리도 태승과 같은 코드(`forms.TAG_FORMS`).
 - 빈 양식 폴더(`cert.blank_dir`, 기본 `00_AGENT\성적서\빈성적서`): 에이전트가 시작할 때(`cert.enabled` 와 상관없음, dry-run 제외)와 `cert blank` 때
-  7종 `빈양식_<종류>_<버전>.pdf` 와 합본 `빈양식_전체.pdf` 를 최신으로 (`cert/blanks.py`). 내용이 같으면 안 쓰고, 옛 버전은 `이전버전\` 으로.
-  종류를 골라도 이 폴더에는 늘 7종 다. `--copies N` 은 고른 종류의 `…_N장.pdf` 를 더 만들고, `--out` 은 그 폴더에 고른 종류만.
+  8종 `빈양식_<종류>_<버전>.pdf` 와 합본 `빈양식_전체.pdf` 를 최신으로 (`cert/blanks.py`). 내용이 같으면 안 쓰고, 옛 버전은 `이전버전\` 으로.
+  종류를 골라도 이 폴더에는 늘 8종 다. `--copies N` 은 고른 종류의 `…_N장.pdf` 를 더 만들고, `--out` 은 그 폴더에 고른 종류만.
 - 빈 양식은 빈성적서 폴더의 것(`cert blank`)으로만 인쇄할 것. 시안 PDF(`reference_blank_v1.pdf` = 참고_현장용_빈양식_7종.pdf)는 7쪽 QR 이 모두 A-v1 로 잘못 찍혀
   있음. 이미 인쇄한 종이를 위해 A-v1 QR 은 인쇄된 그림·표와 대조해 종이대로 읽음 (`align.printed_kind`).
   그 종이는 괄호·Tolerance 줄 글꼴 폭도 달라 P·H·T 는 칸 위치 `<종류>-v0.json` 을 씀 (읽기 전용).
@@ -591,6 +593,10 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
   사람이 봐야 하면 `확인필요`. 결과는 완료성적서에 `<거래처>_<검사일>_<ReportNo>[_확인필요].pdf` 와 `…_검토.jpg`, 문자 1통.
 - 읽기: 코너마크 4개로 정렬 → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
   기록 `logs/ai_calls.jsonl` source=cert_read, 하루 500회까지. 스캔할 때 네 귀퉁이 검은 표시가 잘리면 `[정렬 실패]`.
+- 수신(기본 양식 A·AC 손글씨, `cert/clients.py`): AI 에 후보(단골 목록 `config/cert_clients.yaml` → 임가공·호닝파이프 당월 탭 거래처)를 같이 보내
+  읽은 글자와 고른 후보를 둘 다 받고, 읽은 글자를 ① 단골 0.70 ② 당월 탭 0.80 ③ 전체 clients 0.90(2등과 0.10 차이) 차례로 대조 —
+  맞으면 멈춤, 다 안 되면 가장 가까운 이름 + `[확인]`. 닮음은 자모 편집 거리(공백·㈜·영문 괄호 무시). 고른 단계·점수는 검토 JPG·`cert read`·로그에 한 줄.
+  채택했어도 읽은 글자와 똑같은 이름의 다른 거래처가 있거나(한화에어로스페이스 → 정진에어로스페이스 0.70) AI 가 다른 후보를 골랐으면 `[확인]`.
 - `[확인]` 은 검토 JPG·파일 이름·문자에만 나오고 제출용 PDF 에는 안 들어감. 범위 밖 값도 쓴 그대로 둠.
 - 나까조·해길(제빙기 파이프, `cert/products.py`): 공차 괄호가 비면 45.43 +0~+0.05, 조도·각도 괄호는 비운 채. 공차·각도를 첫 줄에만 썼으면
   쓴 줄 모두 같은 값, 조도는 안 채움. 읽은 뒤 품목표 `config/cert_types.yaml` 과 대조해 맞는 줄이 없으면 문자 1통 더 (막지 않음).

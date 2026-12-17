@@ -139,13 +139,14 @@ class CertWatch:
         if self.vision is None:
             self.vision = make_vision(self.opts, self.progress)
         master = self.master or clients.load_master(self.con)
+        month: list[str] = []
         try:
-            items = sheetrows.from_snapshots(self.cfg, snapshots or {})
+            items = sheetrows.from_snapshots(self.cfg, snapshots or {}, month)
         except Exception:  # noqa: BLE001 — 대조는 있으면 좋은 것
             logger.exception("성적서 현황표 대조 준비 실패 — 손글씨대로")
             items = []
         reports = reader.read_file(path, self.vision, master, items, float(self.opts["angle_tol_deg"]),
-                                   lambda no: store.exists(self.con, no), self.progress)
+                                   lambda no: store.exists(self.con, no), self.progress, month)
         done = Path(self.opts["done"])
         done.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="cert_") as tmp:

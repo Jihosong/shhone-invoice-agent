@@ -60,7 +60,8 @@ def save_pdf(path, imgs):
 class FakeClaude:
     """쪽마다 정해 둔 글자를 답함. low = {칸ID: 1차 conf}, fixed = {칸ID: 2차(Sonnet) 답}, wrong = {칸ID: 1차 글자}."""
 
-    def __init__(self, pages, low=None, fixed=None, wrong=None, fail=()):
+    def __init__(self, pages, low=None, fixed=None, wrong=None, fail=(), pick=""):
+        self.pick = pick
         self.pages, self.low, self.fixed, self.wrong = pages, low or {}, fixed or {}, wrong or {}
         self.fail = set(fail)
         self.page, self.calls = -1, []
@@ -84,7 +85,7 @@ class FakeClaude:
                 s, conf = self.wrong.get(i, s), self.low.get(i, conf)
             cells.append({"id": i, "text": s, "conf": conf})
         return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1000, output_tokens=200),
-                               content=[SimpleNamespace(type="text", text=json.dumps({"cells": cells}))])
+                               content=[SimpleNamespace(type="text", text=json.dumps({"cells": cells, "client_pick": self.pick}))])
 
 
 def vis(tmp_path, pages, **kw):
@@ -139,10 +140,10 @@ def _geometry(page):
 
 def test_blank_forms_same_geometry_as_reference(tmp_path):
     """v1 은 참고 PDF(확정 시안)와 선·표·그림·도장·QR·코너마크 자리가 같음 (글꼴만 다름)."""
-    with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", list(forms.KINDS), version="v1")) as mine, \
+    with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", list(forms.DRAFT_PDF), version="v1")) as mine, \
             pymupdf.open(forms.ASSETS / "reference_blank_v1.pdf") as ref:
         assert len(mine) == len(ref) == 7
-        for kind, a, b in zip(forms.KINDS, mine, ref):
+        for kind, a, b in zip(forms.DRAFT_PDF, mine, ref):
             assert _geometry(a) == _geometry(b), kind
             assert "".join(a.get_text().split()) and "Malgun" in str(a.get_fonts())
 
@@ -158,7 +159,7 @@ def test_layout_json_matches_code():
         for fid, f in lay["fields"].items():
             x, t, w, h = f["rect"]
             assert w > 3 and h > 3 and 0 < x and x + w <= 196 and t + h < 290, fid
-    assert counts == {"A": 16, "AC": 16, "P": 21, "H": 42, "T": 90, "M": 16, "C": 16}
+    assert counts == {"A": 16, "AC": 16, "P": 21, "H": 42, "T": 90, "M": 16, "C": 16, "S": 90}
 
 
 def test_haegil_v2_moves_table_off_the_qr():
@@ -184,8 +185,8 @@ def test_haegil_v2_moves_table_off_the_qr():
 def test_newest_forms_have_one_date_and_move_up(tmp_path):
     """7종 마지막 버전: 입고일자 없음, 검사일자가 그 자리로, 아래는 모두 6.5mm 위로. 해길 6행 각도와 QR 사이 6mm 이상."""
     assert {k: forms.versions(k)[-1] for k in forms.KINDS} == {
-        "A": "v2", "AC": "v2", "P": "v2", "H": "v3", "T": "v3", "M": "v2", "C": "v2"}
-    for kind in forms.KINDS:
+        "A": "v2", "AC": "v2", "P": "v2", "H": "v3", "T": "v3", "M": "v2", "C": "v2", "S": "v1"}
+    for kind in forms.DRAFT_PDF:
         prev, last = forms.versions(kind)[-2:]
         a, lay = forms.load_layout(kind, prev), forms.load_layout(kind)
         assert a["fields"].keys() - lay["fields"].keys() == set(OLD_IN)
@@ -215,7 +216,7 @@ def test_hint_brackets_are_wider(kind):
         assert x + 9 < last[k]["rect"][0] and last[k]["rect"][0] + w[k] + 3 < x + cw
 
 
-@pytest.mark.parametrize("kind", list(forms.KINDS))
+@pytest.mark.parametrize("kind", list(forms.DRAFT_PDF))
 def test_old_sheets_still_read_without_incoming_date(tmp_path, kind):
     """지난 버전 종이의 입고일자는 AI 에 안 보내고, 값·검토·제출용에도 없음."""
     version = forms.versions(kind)[-2]
@@ -248,7 +249,7 @@ def check_boxes(al):
             for side in ((x + 1, t - d, x + w - 1, t + d), (x + 1, t + h - d, x + w - 1, t + h + d),
                          (x - d, t + 1, x + d, t + h - 1), (x + w - d, t + 1, x + w + d, t + h - 1)):
                 assert _dark_near(g, *side) > 0.9, name          # H 6행 각도 아래 선은 QR 흰 바탕이 조금 덮음
-        elif f["group"] == "head" or al.kind == "T":
+        elif f["group"] == "head" or al.kind in forms.TAG_FORMS:
             assert _dark_near(g, x + 1, t + h - 1.2, x + w - 1, t + h + 1) > 0.8, name
         else:
             for a, b in ((x - 3, x - 0.1), (x + w + 0.1, x + w + 3)):
@@ -259,7 +260,7 @@ def check_boxes(al):
 
 @pytest.mark.parametrize("kind,version", [(k, v) for k in forms.KINDS for v in forms.versions(k)])
 def test_boxes_sit_on_printed_lines(tmp_path, kind, version):
-    """빈 양식을 그려 래스터·정렬 → JSON 칸 자리에 인쇄된 선이 실제로 있음 (7종, 모든 버전)."""
+    """빈 양식을 그려 래스터·정렬 → JSON 칸 자리에 인쇄된 선이 실제로 있음 (8종, 모든 버전)."""
     page = align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", kind, version=version))[0]
     al = align.align(scan({kind: page}, kind, {}, 1.0, 0.98))
     assert (al.kind, al.version, al.note) == (kind, version, "")
@@ -275,7 +276,7 @@ def test_boxes_check_catches_wrong_form(blanks):
 def test_draft_sheets_with_wrong_qr_are_read_as_printed(tmp_path):
     """시안 PDF 는 7쪽 QR 이 모두 A-v1 — 인쇄된 그림·표로 종류를 알아내고, 글꼴 폭이 다른 괄호 칸은 v0 자리로."""
     pages = align.load_pages(forms.ASSETS / "reference_blank_v1.pdf")
-    for kind, page in zip(forms.KINDS, pages):
+    for kind, page in zip(forms.DRAFT_PDF, pages):
         assert align.read_qr(align.warp(page, align.find_marks(page))) == "SHHONE-CERT|form=A-v1"
         al = align.align(scan({kind: page}, kind, {}, -1.2, 0.97, version="v1"))
         assert (al.kind, al.version) == (kind, "v0" if kind in "PHT" else "v1")
@@ -344,11 +345,11 @@ def test_cmd_blank_default_folder_gets_all_kinds(tmp_path, capsys):
     cfg = {"cert": {"blank_dir": str(tmp_path / "빈성적서")}}
     assert cli.cmd_blank(cfg=cfg) == 0
     assert {p.name for p in (tmp_path / "빈성적서").iterdir()} == BLANK_NAMES
-    assert capsys.readouterr().out.count("저장") == 8
+    assert capsys.readouterr().out.count("저장") == 9
     assert cli.cmd_blank("T", 2, cfg=cfg) == 0
     assert {p.name for p in (tmp_path / "빈성적서").iterdir()} == BLANK_NAMES | {blank_store.file_name("T", 2)}
-    assert capsys.readouterr().out.count("그대로") == 8
-    assert cli.cmd_blank(cfg={"cert": {"blank_dir": ""}}) == 0 and len(list((cli.OUT / "blank").iterdir())) == 8
+    assert capsys.readouterr().out.count("그대로") == 9
+    assert cli.cmd_blank(cfg={"cert": {"blank_dir": ""}}) == 0 and len(list((cli.OUT / "blank").iterdir())) == 9
 
 
 def test_blank_dir_config():
@@ -361,13 +362,13 @@ def test_blanks_rewrite_only_changed(tmp_path):
     s = blank_store.save(tmp_path)
     assert {p.name for p in s.written} == BLANK_NAMES and not s.errors
     with pymupdf.open(tmp_path / "빈양식_전체.pdf") as d:
-        assert len(d) == 7
+        assert len(d) == 8
     assert align.read_qr(align.load_pages(tmp_path / blank_store.file_name("T"))[0]).endswith(f"T-{forms.versions('T')[-1]}")
     for p in s.files:
         os.utime(p, (1e9, 1e9))
     (tmp_path / blank_store.file_name("A")).write_bytes(b"old")
     s = blank_store.save(tmp_path)
-    assert [p.name for p in s.written] == [blank_store.file_name("A")] and len(s.files) == 8
+    assert [p.name for p in s.written] == [blank_store.file_name("A")] and len(s.files) == 9
     assert (tmp_path / "빈양식_전체.pdf").stat().st_mtime == 1e9
 
 
@@ -393,14 +394,14 @@ def test_blanks_locked_file_does_not_stop_others(tmp_path, monkeypatch):
         return real(self, data)
     monkeypatch.setattr(type(tmp_path), "write_bytes", locked)
     s = blank_store.save(tmp_path)
-    assert len(s.written) == 7 and s.errors == [f"{blank_store.file_name('A')} 저장 실패 (PermissionError)"]
+    assert len(s.written) == 8 and s.errors == [f"{blank_store.file_name('A')} 저장 실패 (PermissionError)"]
 
 
 def test_blanks_at_start(tmp_path, monkeypatch):
     cfg = {"cert": {"enabled": False, "blank_dir": str(tmp_path / "성적서" / "빈성적서")}}
     assert blank_store.at_start(cfg) is None and not (tmp_path / "성적서").exists()      # 드롭박스 없는 PC
     (tmp_path / "성적서").mkdir()
-    assert len(blank_store.at_start(cfg).written) == 8 and blank_store.at_start(cfg).written == []
+    assert len(blank_store.at_start(cfg).written) == 9 and blank_store.at_start(cfg).written == []
     assert blank_store.at_start({"cert": {"blank_dir": ""}}) is None
     monkeypatch.setattr(blank_store, "save", lambda folder: 1 / 0)
     assert blank_store.at_start(cfg) is None                                             # 에이전트는 계속
@@ -662,17 +663,104 @@ def test_basic_form_client_matching(tmp_path, blanks):
     (r,), _ = read(tmp_path, blanks, [("A", cells)])
     assert r.client == "대한정밀" and not r.checks and r.pages[0]["X_A"] == "30.02" and r.pages[0]["ang"] == "45°"
     (r,), _ = read(tmp_path, blanks, [("AC", {**cells, "client": "대한정일", "X_A": "30.05"})])
-    assert r.client == "대한정밀" and r.checks == ["수신", "A-X"]      # 비슷하지만 확신 낮음 · 범위 밖
+    assert r.client == "대한정밀" and r.checks == ["A-X"]             # 자모 하나 차이·2등과 멂 → 채택, 범위 밖만
+    (r,), _ = read(tmp_path, blanks, [("AC", {**cells, "client": "대명정일"})])
+    assert r.client == "대한정밀" and r.checks == ["수신"]            # 어느 단계도 안 맞음 → 가장 가까운 이름 + [확인]
 
 
-def test_client_match_rules():
-    m = master(*MASTER, aliases={"한빛": "(주)한빛유압기계"})
-    assert clients.match(m, "㈜ 한빛유압기계") == clients.ClientHit("(주)한빛유압기계", True, "")
-    assert clients.match(m, "한빛").name == "(주)한빛유압기계"
-    far = clients.match(m, "쿠쿠")
-    assert far.name == "쿠쿠" and not far.sure
-    assert not clients.match(m, "").sure
-    assert clients.official(m, "해길상사") == "주식회사 해길상사"
+CERT_MASTER = (*MASTER, "(주)킨텍코리아", "신명하이텍(주)", "에스티엠(STM)", "에스티엠", "주식회사 시디피", "주식회사 정진에어로스페이스",
+               "한화에어로스페이스(주)", "경도정밀", "경두정밀")
+
+
+def test_jamo_similarity():
+    assert clients.jamo("킨텍") == "ㅋㅣㄴㅌㅔㄱ"
+    assert clients.similar("윈텍코리아", "킨텍코리아") == pytest.approx(10 / 12)
+    assert clients.similar("가", "가") == 1 and clients.similar("", "가") == 0
+
+
+def test_client_match_stages():
+    p = clients.Picker(master(*CERT_MASTER, aliases={"한빛": "(주)한빛유압기계"}), month=["대한정밀", "태승기계"])
+    hit = p.match("윈텍코리아")
+    assert (hit.name, hit.sure, hit.line) == ("(주)킨텍코리아", True, "단골 목록 0.83 → (주)킨텍코리아")
+    for text in ("CDP", "시디피 (CDP)", "㈜시디피", "시 디 피"):
+        assert p.match(text).name == "주식회사 시디피" and p.match(text).line.startswith("단골 목록 1.00")
+    hit = p.match("대안정말")                                          # 당월 탭: 자모 둘 차이
+    assert (hit.name, hit.sure) == ("대한정밀", True) and hit.line.startswith("당월 탭 0.82")
+    assert not clients.Picker(p.master).match("대안정말").sure         # 탭에 없으면 전체 0.90 에 못 미침
+    hit = p.match("한빛")
+    assert (hit.name, hit.sure, hit.line) == ("(주)한빛유압기계", True, "전체 거래처 1.00 → (주)한빛유압기계")
+    hit = p.match("경도정밀")                                          # 2등과 0.10 이 안 벌어짐
+    assert (hit.name, hit.sure) == ("경도정밀", False) and "경두정밀" in hit.how
+    hit = p.match("쿠쿠", "대한정밀")
+    assert hit.name and not hit.sure and "쿠쿠" in hit.how and "가장 가까운 이름" in hit.line and "AI 후보 대한정밀" in hit.line
+    assert clients.Picker(p.master).match("").how == "수신 빈칸"
+    assert clients.Picker(None, regular=[]).match("쿠쿠") == clients.ClientHit("쿠쿠", False, "거래처 목록 없음")
+    assert clients.official(p.master, "해길상사") == "주식회사 해길상사"
+
+
+def test_client_conflicts_need_a_look():
+    """낮은 기준으로 단골이 됐지만 똑같은 이름의 다른 거래처가 있거나 AI 가 다른 후보를 고름 → 단골 이름 + [확인]."""
+    p = clients.Picker(master(*CERT_MASTER), month=["한화에어로스페이스(주)"])
+    hit = p.match("한화에어로스페이스")
+    assert hit.name == "주식회사 정진에어로스페이스" and not hit.sure and "한화에어로스페이스(주)" in hit.how
+    hit = p.match("한하에어로스페이스", "한화에어로스페이스(주)")
+    assert hit.name == "주식회사 정진에어로스페이스" and not hit.sure and "AI" in hit.how
+    assert not p.match("에스티엠").sure and p.match("에스티엠(STM)").sure
+    assert p.match("정진에어로스페이스", "정진에어로스페이스").sure
+
+
+def test_regular_clients_yaml(monkeypatch, tmp_path):
+    names = clients.regulars()
+    assert len(names) == 19 and {"신명하이텍", "시디피(CDP)", "페리만&티젠"} <= set(names)
+    warned = []
+    monkeypatch.setattr(watcher, "warn_once", warned.append)
+    p = clients.Picker(master("(주)킨텍코리아", "킨텍"), ["(주)킨텍코리아", "대한정밀"], ["킨텍코리아", "탑드릴", "킨텍서울"])
+    assert p.names == ["킨텍코리아", "탑드릴", "킨텍서울", "대한정밀"]        # 단골 먼저, 같은 거래처는 한 번
+    assert p.label["킨텍코리아"] == "(주)킨텍코리아" and p.label["킨텍서울"] == "킨텍서울"     # 앞부분만 같은 곳에 안 이음
+    assert len(warned) == 2 and "탑드릴" in warned[0]
+    assert clients.regulars(tmp_path / "none.yaml") == []
+
+
+def test_basic_form_sends_candidates_and_shows_stage(tmp_path, blanks):
+    cells = {**DATES, "client": "윈텍코리아", "spec": "Ø30 +0~+0.03", "X_A": "30.02"}
+    path = save_pdf(tmp_path / "s.pdf", [scan(blanks, "A", cells)])
+    v, fake = vis(tmp_path, [cells], low={"client": 0.5}, fixed={"client": ("윈텍코리아", 0.6)}, pick="킨텍코리아")
+    (r,) = reader.read_file(path, v, master(*CERT_MASTER), month=["대한정밀", "(주)킨텍코리아"])
+    assert r.client == "(주)킨텍코리아" and not r.checks
+    line = "단골 목록 0.83 → (주)킨텍코리아"
+    assert [t.note for t in r.tiles if t.label == "수신"] == [line] and any(line in n for n in r.notes)
+    head, again, table = fake.calls
+    for _, ids, kw in (head, again):
+        text = kw["messages"][0]["content"][2]["text"]
+        assert "아닐 수도 있다" in text and text.index("- 킨텍코리아") < text.index("- 대한정밀") and "(주)킨텍코리아" not in text
+        assert "client_pick" in kw["output_config"]["format"]["schema"]["required"] and "client" in ids
+    assert len(table[2]["messages"][0]["content"]) == 2
+    assert "client_pick" not in table[2]["output_config"]["format"]["schema"]["properties"]
+    assert output.review_image(r).size[0] > 0
+    v, _ = vis(tmp_path, [cells], pick="대한정밀")
+    (r,) = reader.read_file(path, v, master(*CERT_MASTER), month=["대한정밀"])
+    assert r.client == "(주)킨텍코리아" and r.checks == ["수신"]
+
+
+def test_sinmyeong_form_is_taeseung_with_other_name(tmp_path, blanks):
+    """S-v1: T-v3 칸 위치 JSON 을 같이 씀, 수신만 신명하이텍. 이어 번호·부호도 태승과 같음."""
+    s, t = forms.load_layout("S"), forms.load_layout("T", "v3")
+    assert (s["kind"], s["version"], s["qr"]) == ("S", "v1", t["qr"]) and not list(forms.LAYOUTS.glob("S*.json"))
+    assert s["fields"].pop("client")["fixed"] == "신명하이텍" and t["fields"].pop("client")["fixed"] == "태승기계"
+    assert s["fields"] == t["fields"]
+    assert align.read_qr(blanks["S"]) == "SHHONE-CERT|form=S-v1"
+    items = [item("ab12cd34", "신명하이텍(주)", "Ø57.15 +0~+0.03")]
+    reports, fake = read(tmp_path, blanks, [("S", t_page(n=10)), ("T", t_page(n=1)), ("S", t_page(n=2))],
+                         master(*CERT_MASTER), items)
+    one, two = reports
+    assert (one.kind, one.client, one.source_pages, two.kind) == ("S", "신명하이텍", [1, 3], "T")
+    assert one.report_no == "SH-S-20261216-AB12CD" and not one.checks and one.pages[1]["r2_tag"] == "#12"
+    assert all(len(kw["messages"][0]["content"]) == 2 for *_, kw in fake.calls)       # 수신이 인쇄된 양식은 후보를 안 보냄
+    (r,), _ = read(tmp_path, blanks, [("S", {**t_page(), "tol_hi": "0.03"})], master(*CERT_MASTER))
+    assert r.checks == ["공차 상한"] and r.pages[0]["tol_hi"] == "+0.03"
+    with pymupdf.open(output.write(one, tmp_path / "o")[0]) as d:
+        text = d[0].get_text()
+    assert "신명하이텍" in text and "태승" not in text and "SH-S-20261216-AB12CD" in text and len(one.pages) == 2
 
 
 def test_blank_back_side_skipped_and_wrong_file(tmp_path, blanks):
@@ -821,6 +909,8 @@ def test_row_items_skip_shipped():
     assert sheetrows.from_snapshots({"sheets": {"imgagong": scfg}}, snap) == [it]
     row[scfg["columns"]["shipped"] - 1] = "TRUE"
     assert sheetrows.row_items(scfg, row, "대한정밀") == []
+    names = []
+    assert sheetrows.from_snapshots({"sheets": {"imgagong": scfg}}, snap, names) == [] and names == ["대한정밀"]
 
 
 def test_from_sheets_reads_current_tab_only():
@@ -836,7 +926,8 @@ def test_from_sheets_reads_current_tab_only():
                                                                 row("", "", "50x60", "FALSE", "b" * 8),
                                                                 row("12/2", "태승기계", "30x40", "TRUE", "c" * 8)]
                             if t == "당월" else pytest.fail("다른 탭을 읽음")) for i, t in enumerate(("11월", "당월"))]
-    got = sheetrows.from_sheets(cfg, master(*MASTER), lambda _id: SimpleNamespace(worksheets=lambda: tabs))
+    got = sheetrows.from_sheets(cfg, master(*MASTER), lambda _id: SimpleNamespace(worksheets=lambda: tabs), names := [])
+    assert names == ["주식회사 해길상사", "태승기계"]                 # 출고완료 행도 수신 후보
     assert [(i.row_id, i.client, i.spec) for i in got] == [("a" * 8, "주식회사 해길상사", "45x55 / 500L"),
                                                           ("b" * 8, "주식회사 해길상사", "50x60 / 500L")]
 
