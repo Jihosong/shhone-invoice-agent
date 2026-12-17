@@ -67,6 +67,11 @@ CANDIDATES = """client 칸(수신)은 아래 거래처 중 하나일 가능성�
 - client_pick 에는 그 글씨에 가장 맞는 후보 하나를 목록에 적힌 그대로 쓴다. 맞는 것이 없으면 "".
 후보:
 """
+ITEM_HINTS = """item 칸(품명)에 자주 나오는 말이다. 힌트일 뿐이다.
+- 글씨가 또렷하면 목록에 없어도 보이는 그대로 옮긴다 (영문 품번 포함).
+- 흘려 써서 힌트를 보고 짐작한 글자면 conf 를 0.8 보다 낮춘다.
+힌트:
+"""
 
 
 class VisionError(Exception):
@@ -131,8 +136,9 @@ class CertVision:
             self.client = make_client(timeout=API_TIMEOUT, max_retries=API_RETRIES)
         return self.client
 
-    def call(self, model: str, cells: list[Cell], tag: str = "", candidates=()) -> dict[str, dict]:
-        """한 번 호출 → {칸ID: {"text", "conf"}}. 수신 칸이 있고 candidates 를 주면 그 칸에 "pick"(고른 후보)도. 답에 없는 칸은 conf 0. 실패하면 VisionError."""
+    def call(self, model: str, cells: list[Cell], tag: str = "", candidates=(), items=()) -> dict[str, dict]:
+        """한 번 호출 → {칸ID: {"text", "conf"}}. 수신 칸이 있고 candidates 를 주면 그 칸에 "pick"(고른 후보)도. items = 품명 힌트.
+        답에 없는 칸은 conf 0. 실패하면 VisionError."""
         from pricer_ai import calls_today, log_call
 
         if self.progress:
@@ -143,7 +149,9 @@ class CertVision:
         if not ok:
             raise VisionError("조각 그림 만들기 실패")
         ask = bool(candidates) and any(c.id == "client" for c in cells)
-        extra = [{"type": "text", "text": CANDIDATES + "\n".join(f"- {' '.join(n.split())}" for n in candidates)}] if ask else []
+        extra = [{"type": "text", "text": head + "\n".join(f"- {' '.join(n.split())}" for n in names)}
+                 for head, names, on in ((CANDIDATES, candidates, ask),
+                                         (ITEM_HINTS, items, bool(items) and any(c.id == "item" for c in cells))) if on]
         listing = "\n".join(f"{c.id}: {HINTS.get(c.typ, '글')}" for c in cells)
         rec = {"ts": datetime.now().isoformat(timespec="seconds"), "source": SOURCE, "model": model, "tag": tag,
                "cells": len(cells)}
@@ -191,20 +199,20 @@ class CertVision:
         return (ans["conf"] < CONF_OK or not values.shape_ok(cell.typ, ans["text"])
                 or bool(ans["text"]) != (cell.ink >= INK_MIN))
 
-    def read(self, cells: list[Cell], tag: str = "", candidates=()) -> dict[str, dict]:
+    def read(self, cells: list[Cell], tag: str = "", candidates=(), items=()) -> dict[str, dict]:
         """칸들 읽기 → {칸ID: {"text", "conf", "model"}}. 미심쩍은 칸만 한 번 더 (상위 모델)."""
         if not cells:
             return {}
         out: dict[str, dict] = {}
         try:
-            out = {k: {**v, "model": self.model} for k, v in self.call(self.model, cells, tag, candidates).items()}
+            out = {k: {**v, "model": self.model} for k, v in self.call(self.model, cells, tag, candidates, items).items()}
         except VisionError:
             again = cells
         else:
             again = [c for c in cells if self.doubtful(c, out[c.id])]
         if again:
             try:
-                for k, v in self.call(self.fallback, again, f"{tag} 재판독".strip(), candidates).items():
+                for k, v in self.call(self.fallback, again, f"{tag} 재판독".strip(), candidates, items).items():
                     out[k] = {**v, "model": self.fallback}
             except VisionError:
                 if not out:

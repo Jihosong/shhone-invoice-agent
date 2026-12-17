@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import notifier
 import watcher
-from cert import CertError, align, cli, clients, forms, output, products, reader, sheetrows, store, values, watch
+from cert import CertError, align, cli, clients, forms, itemname, output, products, reader, sheetrows, store, values, watch
 from cert import blanks as blank_store
 from cert.vision import CONF_OK, INK_MIN, CertVision, VisionError, montage
 
@@ -668,8 +668,20 @@ def test_basic_form_client_matching(tmp_path, blanks):
     assert r.client == "대한정밀" and r.checks == ["수신"]            # 어느 단계도 안 맞음 → 가장 가까운 이름 + [확인]
 
 
-CERT_MASTER = (*MASTER, "(주)킨텍코리아", "신명하이텍(주)", "에스티엠(STM)", "에스티엠", "주식회사 시디피", "주식회사 정진에어로스페이스",
-               "한화에어로스페이스(주)", "경도정밀", "경두정밀")
+CERT_MASTER = (*MASTER, "(주)킨텍코리아", "에스티엠(STM)", "에스티엠", "주식회사 시디피", "주식회사 정진에어로스페이스",
+               "한화에어로스페이스(주)", "경두정밀", "(주)도남엔지니어링", "주식회사 신원엔지니어링", "신명하이텍(주)")
+
+
+def cert_master(*extra):
+    """실제 목록처럼: 유진·경도정밀은 동명 규칙에 기본 쪽이 있고, 신명하이텍·에스티엠은 규칙 없이 둘."""
+    rows = [(n, f"100-00-{i:05d}", 5, "2026-12-01" if n != "에스티엠" else "2026-09-03", None)
+            for i, n in enumerate((*CERT_MASTER, *extra))]
+    rows += [("신명하이텍", "200-00-00001", 0, None, None), ("유진엔지니어링", "200-00-00002", 1, "2026-03-05", None),
+             ("유진엔지니어링(주)", "200-00-00003", 65, "2026-11-23", None), ("(주)경도정밀", "200-00-00004", 2, "2025-12-05", None),
+             ("경도정밀", "200-00-00005", 10, "2026-11-10", None)]
+    return watcher.ClientMaster(rows, {"한빛": "(주)한빛유압기계", "한화": "한화에어로스페이스(주)"}, DAY, homonyms={
+        "유진엔지니어링": {"법인": "200-00-00003", "개인": "200-00-00002", "기본": "법인"},
+        "경도정밀": {"법인": "200-00-00004", "개인": "200-00-00005", "기본": "개인"}})
 
 
 def test_jamo_similarity():
@@ -679,53 +691,108 @@ def test_jamo_similarity():
 
 
 def test_client_match_stages():
-    p = clients.Picker(master(*CERT_MASTER, aliases={"한빛": "(주)한빛유압기계"}), month=["대한정밀", "태승기계"])
+    p = clients.Picker(cert_master(), month=["대한정밀", "태승기계"])
     hit = p.match("윈텍코리아")
     assert (hit.name, hit.sure, hit.line) == ("(주)킨텍코리아", True, "단골 목록 0.83 → (주)킨텍코리아")
-    for text in ("CDP", "시디피 (CDP)", "㈜시디피", "시 디 피"):
-        assert p.match(text).name == "주식회사 시디피" and p.match(text).line.startswith("단골 목록 1.00")
+    assert p.match("CDP") == clients.ClientHit("주식회사 시디피", True, "", "단골 목록 1.00 → 주식회사 시디피")
+    for text in ("시디피 (CDP)", "㈜시디피", "시 디 피"):
+        assert p.match(text).name == "주식회사 시디피" and p.match(text).sure
     hit = p.match("대안정말")                                          # 당월 탭: 자모 둘 차이
     assert (hit.name, hit.sure) == ("대한정밀", True) and hit.line.startswith("당월 탭 0.82")
     assert not clients.Picker(p.master).match("대안정말").sure         # 탭에 없으면 전체 0.90 에 못 미침
-    hit = p.match("한빛")
-    assert (hit.name, hit.sure, hit.line) == ("(주)한빛유압기계", True, "전체 거래처 1.00 → (주)한빛유압기계")
-    hit = p.match("경도정밀")                                          # 2등과 0.10 이 안 벌어짐
-    assert (hit.name, hit.sure) == ("경도정밀", False) and "경두정밀" in hit.how
+    hit = p.match("대한정일")                                          # 자모 하나 (0.909): 전체 단계
+    assert clients.Picker(p.master).match("대한정일").line.startswith("전체 거래처 0.91") and hit.name == "대한정밀"
     hit = p.match("쿠쿠", "대한정밀")
-    assert hit.name and not hit.sure and "쿠쿠" in hit.how and "가장 가까운 이름" in hit.line and "AI 후보 대한정밀" in hit.line
+    assert hit.name and not hit.sure and "쿠쿠" in hit.how and "가장 가까운 이름" in hit.line
     assert clients.Picker(p.master).match("").how == "수신 빈칸"
-    assert clients.Picker(None, regular=[]).match("쿠쿠") == clients.ClientHit("쿠쿠", False, "거래처 목록 없음")
+    assert clients.Picker(None, regular=[], exclude=[]).match("쿠쿠") == clients.ClientHit("쿠쿠", False, "거래처 목록 없음")
     assert clients.official(p.master, "해길상사") == "주식회사 해길상사"
 
 
-def test_client_conflicts_need_a_look():
-    """낮은 기준으로 단골이 됐지만 똑같은 이름의 다른 거래처가 있거나 AI 가 다른 후보를 고름 → 단골 이름 + [확인]."""
-    p = clients.Picker(master(*CERT_MASTER), month=["한화에어로스페이스(주)"])
-    hit = p.match("한화에어로스페이스")
-    assert hit.name == "주식회사 정진에어로스페이스" and not hit.sure and "한화에어로스페이스(주)" in hit.how
-    hit = p.match("한하에어로스페이스", "한화에어로스페이스(주)")
-    assert hit.name == "주식회사 정진에어로스페이스" and not hit.sure and "AI" in hit.how
-    assert not p.match("에스티엠").sure and p.match("에스티엠(STM)").sure
-    assert p.match("정진에어로스페이스", "정진에어로스페이스").sure
+@pytest.mark.parametrize("text,name", [("유진엔지니어링", "유진엔지니어링(주)"), ("유진엔지니어링(주)", "유진엔지니어링(주)"),
+                                       ("도남엔지니어링", "(주)도남엔지니어링"), ("경도정밀", "경도정밀"), ("경두정밀", "경두정밀"),
+                                       ("한빛", "(주)한빛유압기계"), ("에스티엠(STM)", "에스티엠(STM)")])
+def test_client_written_exactly_beats_regulars(text, name):
+    hit = clients.Picker(cert_master(), month=["태승기계"]).match(text)
+    assert hit == clients.ClientHit(name, True, "", f"이름 일치 1.00 → {name}")
 
 
-def test_regular_clients_yaml(monkeypatch, tmp_path):
-    names = clients.regulars()
-    assert len(names) == 19 and {"신명하이텍", "시디피(CDP)", "페리만&티젠"} <= set(names)
+def test_client_same_name_takes_recent_one_and_asks():
+    p = clients.Picker(cert_master())
+    for text, name in (("신명하이텍", "신명하이텍(주)"), ("에스티엠", "에스티엠(STM)"), ("신명하이덱", "신명하이텍(주)")):
+        hit = p.match(text)
+        assert (hit.name, hit.sure) == (name, False) and "같은 이름" in hit.how, text
+    hit = p.match("윈텍코리아", "신원엔지니어링")                      # AI 가 다른 후보를 고름
+    assert (hit.name, hit.sure) == ("(주)킨텍코리아", False) and "AI" in hit.how
+
+
+def test_excluded_client_is_never_taken():
+    p = clients.Picker(cert_master(), month=["한화에어로스페이스(주)", "대한정밀"])
+    assert not any("한화" in n for n in p.names) and "대한정밀" in p.names
+    for text in ("한화에어로스페이스", "한화에어로스페이스(주)", "한하에어로스페이스", "한화"):
+        hit = p.match(text, "한화에어로스페이스(주)")
+        assert "한화" not in hit.name and "한화" not in hit.line and not hit.sure, text
+    assert p.match("정진에어로스페이스").sure
+
+
+def test_client_lists_yaml(monkeypatch, tmp_path):
+    names, out = clients.lists()
+    assert len(names) == 19 and {"신명하이텍", "시디피(CDP)", "페리만&티젠"} <= set(names) and out == ["한화에어로스페이스"]
     warned = []
     monkeypatch.setattr(watcher, "warn_once", warned.append)
     p = clients.Picker(master("(주)킨텍코리아", "킨텍"), ["(주)킨텍코리아", "대한정밀"], ["킨텍코리아", "탑드릴", "킨텍서울"])
     assert p.names == ["킨텍코리아", "탑드릴", "킨텍서울", "대한정밀"]        # 단골 먼저, 같은 거래처는 한 번
     assert p.label["킨텍코리아"] == "(주)킨텍코리아" and p.label["킨텍서울"] == "킨텍서울"     # 앞부분만 같은 곳에 안 이음
     assert len(warned) == 2 and "탑드릴" in warned[0]
-    assert clients.regulars(tmp_path / "none.yaml") == []
+    assert clients.lists(tmp_path / "none.yaml") == ([], [])
+
+
+# ---------------------------------------------------------------- 품명 (기본 양식)
+def test_item_name_rules(tmp_path, blanks):
+    """또렷하면 그대로, 흐리면 후보 낱말 → 그 거래처 당월 품명, 아니면 빈칸. 어느 경우도 [확인] 없음."""
+    items = [item("a" * 8, "대한정밀", "Ø99", "도파관 호닝"), item("b" * 8, "태승기계", "Ø98", "크랑크내경호닝")]
+    base = {**DATES, "client": "대한정밀", "spec": "Ø30 +0~+0.03", "X_A": "30.02"}
+
+    def one(text, conf, read_as=None):
+        got = text if read_as is None else read_as
+        (r,), fake = read(tmp_path, blanks, [("A", {**base, "item": text})], items=items, low={"item": conf},
+                          wrong={"item": got}, fixed={"item": (got, conf)})
+        assert not r.checks, r.checks
+        return r.pages[0]["item"], next(t.note for t in r.tiles if t.label == "품명"), fake
+    assert one("PISTON", 0.97)[:2] == ("PISTON", "")
+    assert one("STO-401", 0.97)[:2] == ("STO-401", "")
+    name, note, _ = one("실린더라이너", 0.5, "실린디라이니")
+    assert name == "실린더라이너" and note.startswith("후보 낱말 0.8")
+    assert one("도파관 호닝", 0.5, "도파판호닝")[0] == "도파관 호닝"
+    assert one("크랑크내경호닝", 0.5)[0] == ""                          # 다른 거래처 품명은 안 씀
+    assert one("STO-401", 0.5)[0] == ""
+    name, _, fake = one("실린더", 0.5, "")
+    assert name == ""
+    content = fake.calls[0][2]["messages"][0]["content"]
+    assert len(content) == 4 and "- 실린더라이너\n" in content[3]["text"] and "- 도파관 호닝" in content[3]["text"]
+    (r,), _ = read(tmp_path, blanks, [("A", base)], wrong={"item": "실린더"}, fixed={"item": ("실린더", 0.9)})
+    assert r.pages[0]["item"] == "" and not r.checks                    # 안 쓴 칸을 힌트로 지어낸 것
+
+
+def test_item_name_not_replaced_by_sheet_and_not_compared_between_sheets(tmp_path, blanks):
+    items = [item("ab12cd34", "대한정밀", "Ø30 +0~+0.03", "시린더호닝")]
+    a = {**DATES, "client": "대한정밀", "item": "PISTON", "spec": "Ø30 +0~+0.03", "X_A": "30.02"}
+    (r,), _ = read(tmp_path, blanks, [("A", a), ("A", {**a, "item": "피스톤"})], items=items)
+    assert r.row_id == "ab12cd34" and r.pages[0]["item"] == "PISTON" and not r.checks
+
+
+def test_item_hints_skip_numbers_and_long_memos():
+    rows = [sheetrows.SheetItem("a", "가", "시린더호닝", "Ø30", m) for m in ("6.5", "라이너", "라이너", "긴 작업 메모 " * 6)]
+    got = itemname.hints(rows)
+    assert got == [*itemname.WORDS, "시린더호닝"]
+    assert len(itemname.sheet_names(rows, "나")) == 0
 
 
 def test_basic_form_sends_candidates_and_shows_stage(tmp_path, blanks):
     cells = {**DATES, "client": "윈텍코리아", "spec": "Ø30 +0~+0.03", "X_A": "30.02"}
     path = save_pdf(tmp_path / "s.pdf", [scan(blanks, "A", cells)])
     v, fake = vis(tmp_path, [cells], low={"client": 0.5}, fixed={"client": ("윈텍코리아", 0.6)}, pick="킨텍코리아")
-    (r,) = reader.read_file(path, v, master(*CERT_MASTER), month=["대한정밀", "(주)킨텍코리아"])
+    (r,) = reader.read_file(path, v, cert_master(), month=["대한정밀", "(주)킨텍코리아"])
     assert r.client == "(주)킨텍코리아" and not r.checks
     line = "단골 목록 0.83 → (주)킨텍코리아"
     assert [t.note for t in r.tiles if t.label == "수신"] == [line] and any(line in n for n in r.notes)
@@ -738,7 +805,7 @@ def test_basic_form_sends_candidates_and_shows_stage(tmp_path, blanks):
     assert "client_pick" not in table[2]["output_config"]["format"]["schema"]["properties"]
     assert output.review_image(r).size[0] > 0
     v, _ = vis(tmp_path, [cells], pick="대한정밀")
-    (r,) = reader.read_file(path, v, master(*CERT_MASTER), month=["대한정밀"])
+    (r,) = reader.read_file(path, v, cert_master(), month=["대한정밀"])
     assert r.client == "(주)킨텍코리아" and r.checks == ["수신"]
 
 
@@ -751,12 +818,12 @@ def test_sinmyeong_form_is_taeseung_with_other_name(tmp_path, blanks):
     assert align.read_qr(blanks["S"]) == "SHHONE-CERT|form=S-v1"
     items = [item("ab12cd34", "신명하이텍(주)", "Ø57.15 +0~+0.03")]
     reports, fake = read(tmp_path, blanks, [("S", t_page(n=10)), ("T", t_page(n=1)), ("S", t_page(n=2))],
-                         master(*CERT_MASTER), items)
+                         cert_master(), items)
     one, two = reports
     assert (one.kind, one.client, one.source_pages, two.kind) == ("S", "신명하이텍", [1, 3], "T")
     assert one.report_no == "SH-S-20261216-AB12CD" and not one.checks and one.pages[1]["r2_tag"] == "#12"
     assert all(len(kw["messages"][0]["content"]) == 2 for *_, kw in fake.calls)       # 수신이 인쇄된 양식은 후보를 안 보냄
-    (r,), _ = read(tmp_path, blanks, [("S", {**t_page(), "tol_hi": "0.03"})], master(*CERT_MASTER))
+    (r,), _ = read(tmp_path, blanks, [("S", {**t_page(), "tol_hi": "0.03"})], cert_master())
     assert r.checks == ["공차 상한"] and r.pages[0]["tol_hi"] == "+0.03"
     with pymupdf.open(output.write(one, tmp_path / "o")[0]) as d:
         text = d[0].get_text()

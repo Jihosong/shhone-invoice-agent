@@ -16,6 +16,7 @@ class SheetItem:
     client: str
     item: str
     spec: str
+    msg: str = ""      # 임가공 D열 글 (품명이 적히기도 함)
 
 
 def _key(text) -> str:
@@ -57,7 +58,7 @@ def row_items(scfg: dict, row: list, client: str) -> list[SheetItem]:
         name = names[i] if len(names) == len(parts) else (names[0] if len(names) == 1 else "")
         spec = p.spec or p.plain
         if spec or name:
-            out.append(SheetItem(rid, client, name, spec))
+            out.append(SheetItem(rid, client, name, spec, get("main_msg")))
     return out
 
 

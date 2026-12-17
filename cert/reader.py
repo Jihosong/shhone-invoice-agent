@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from loguru import logger
 
-from cert import CertError, align, clients, forms, products, sheetrows, values
+from cert import CertError, align, clients, forms, itemname, products, sheetrows, values
 from cert.vision import CONF_OK, INK_MIN, Cell
 
 HEAD_INHERIT = ("client", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
@@ -99,7 +99,7 @@ def tol_text(cells: dict) -> str:
 
 
 # ---------------------------------------------------------------- 쪽 읽기
-def read_page(img, no: int, vision, tag: str = "", candidates=()) -> Page:
+def read_page(img, no: int, vision, tag: str = "", candidates=(), item_hints=()) -> Page:
     try:
         al = align.align(img)
         lay = forms.load_layout(al.kind, al.version)
@@ -117,7 +117,7 @@ def read_page(img, no: int, vision, tag: str = "", candidates=()) -> Page:
         pg.crop[fid], pg.ink[fid] = c.img, c.ink
         groups.setdefault("table" if f["group"] == "table" else "head", []).append(c)
     for name in ("head", "table"):
-        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip(), candidates)
+        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip(), candidates, item_hints)
         for fid, a in got.items():
             pg.text[fid], pg.conf[fid] = a["text"], a["conf"]
             if fid == "client":
@@ -125,7 +125,7 @@ def read_page(img, no: int, vision, tag: str = "", candidates=()) -> Page:
     return pg
 
 
-def read_pages(path, vision, progress=None, candidates=()) -> list[Page]:
+def read_pages(path, vision, progress=None, candidates=(), item_hints=()) -> list[Page]:
     path = Path(path)
     imgs = [(i, im) for i, im in enumerate(align.load_pages(path), 1) if not align.is_blank(im)]
     if not imgs:
@@ -134,7 +134,7 @@ def read_pages(path, vision, progress=None, candidates=()) -> list[Page]:
     for i, im in imgs:
         if progress:
             progress(f"성적서 {path.name} {i}쪽")
-        out.append(read_page(im, i, vision, path.name, candidates))
+        out.append(read_page(im, i, vision, path.name, candidates, item_hints))
     return out
 
 
@@ -305,7 +305,7 @@ class Builder:
         return day
 
     def reconcile(self, official: str) -> None:
-        """현황표 대조: 닮은 미출고 행이 있으면 품명·규격 글자를 그 값으로 (전용 양식의 인쇄된 품명은 그대로)."""
+        """현황표 대조: 닮은 미출고 행이 있으면 규격 글자를 그 값으로. 품명은 itemname 규칙 ([확인] 안 붙임)."""
         p, t = self.first, self.first.text
         self.row_id = ""
         item, spec = t.get("item", ""), t.get("spec", "")
@@ -313,8 +313,14 @@ class Builder:
             got, _ = sheetrows.best(self.items, official, "", tol_text(t))
             self.row_id = got.row_id if got else ""
             return
+        if "item" in t:
+            blank = p.ink.get("item", 0) < INK_MIN and "item" in p.crop      # 안 쓴 칸인데 읽힌 글자는 안 믿음
+            item, how = ("", "") if blank else itemname.choose(item, not p.low("item"), self.items, official)
+            self.head["item"] = item
+            if not blank:
+                self.tiles.append(Tile("품명", p.crop.get("item"), item, "", how))
         got, score = sheetrows.best(self.items, official, item, spec)
-        why_item = why_spec = ""
+        why_spec = ""
         if got:
             self.row_id = got.row_id
             same = sheetrows.numbers(spec) == sheetrows.numbers(got.spec)
@@ -324,15 +330,6 @@ class Builder:
             spec = got.spec
             if same:
                 p.conf["spec"] = 1.0              # 숫자까지 같은 행이 있음 → 읽기 확인됨
-            if "item" in t and got.item and (not item or sheetrows.similar(item, got.item) >= 0.5):
-                if item and sheetrows.similar(item, got.item) < sheetrows.MIN_SIMILAR:
-                    why_item = f"손글씨 '{item}' 와 현황표 품명이 다름"
-                item = got.item
-                if not why_item and t["item"]:
-                    p.conf["item"] = 1.0
-        if "item" in t:
-            self.head["item"] = item
-            self.add(p, "item", "품명", item, why_item)
         self.head["spec"] = spec
         self.add(p, "spec", "규격", spec, why_spec)
 
@@ -340,7 +337,7 @@ class Builder:
         """둘째 장부터 다시 쓴 머리글이 첫 장과 다르면 [확인] (제출용은 첫 장 값)."""
         for n, p in enumerate(self.pages[1:], 2):
             for fid in HEAD_INHERIT:
-                if fid not in p.text or fid in p.inherited:
+                if fid not in p.text or fid in p.inherited or fid == "item":
                     continue
                 a, b = values.tight(self.first.text[fid]), values.tight(p.text[fid])
                 if a != b and b:
@@ -501,7 +498,7 @@ def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=N
     """파일 하나(여러 쪽 = 한 작업) → 보고서들. month = 당월 탭 거래처 정식명들. 사람이 봐야 하면 CertError, AI 가 안 되면 VisionError."""
     day = scan_day(path)
     picker = clients.Picker(master, month)
-    pages = read_pages(path, vision, progress, picker.names)
+    pages = read_pages(path, vision, progress, picker.names, itemname.hints(sheet_items or ()))
     inherit(pages)
     default_tol(pages)
     used: set[str] = set()
