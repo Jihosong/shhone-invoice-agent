@@ -2,15 +2,17 @@
 
 새 PDF/JPG/PNG → 크기가 settle_sec 동안 그대로면 처리 (한 바퀴에 한 파일 — 견적 바퀴를 오래 막지 않게).
 성공: 완료성적서\\ 에 제출용 PDF·검토 JPG, DB certs, 원본은 처리됨\\YYYY-MM\\, 문자 1통.
+같은 거래처·같은 Tolerance 파일이 BUNDLE_SEC 안에 잇달아 들어오면 보고서 번호에 -1, -2 … (합치지는 않음).
 사람이 봐야 하는 파일: 확인필요\\ 로 옮기고 문자. AI 장애: 원본을 그대로 두고 RETRY_SEC 뒤 다시, MAX_TRIES 번이면 확인필요.
 """
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import tempfile
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from loguru import logger
@@ -20,6 +22,7 @@ from cert.vision import FALLBACK, MODEL, CertVision, VisionError
 
 DONE_DIR, CHECK_DIR = "처리됨", "확인필요"
 RETRY_SEC, MAX_TRIES = 120, 3
+BUNDLE_SEC = 600    # 이 안에 잇달아 들어온 같은 작업은 한 묶음
 LIST_MAX = 8        # 문자에 적을 확인 칸 수
 
 DEFAULTS = {"enabled": False, "inbox": "", "done": "", "auto_print": False, "model": MODEL, "fallback": FALLBACK,
@@ -147,6 +150,8 @@ class CertWatch:
             items = []
         reports = reader.read_file(path, self.vision, master, items, float(self.opts["angle_tol_deg"]),
                                    lambda no: store.exists(self.con, no), self.progress, month)
+        arrived = path.stat().st_mtime
+        bare = self.bundle(reports, arrived)
         done = Path(self.opts["done"])
         done.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="cert_") as tmp:
@@ -157,7 +162,7 @@ class CertWatch:
                 for r, pdf, jpg in made:
                     for f in (pdf, jpg):
                         out.append(Path(shutil.copy2(f, done / f.name)))
-                    store.add(self.con, r, kept, *out[-2:], now=self.now())
+                    store.add(self.con, r, kept, *out[-2:], now=self.now(), arrived=arrived)
                 self.con.commit()
             except Exception:
                 self.con.rollback()
@@ -165,12 +170,74 @@ class CertWatch:
                     f.unlink(missing_ok=True)
                 shutil.move(str(kept), str(path))                     # 원본을 되돌려 놓고 위에서 처리
                 raise
+        for rec in bare:
+            self.mark_first(rec)
         logger.info("성적서 {} → {}", path.name, ", ".join(r.base_name for r in reports))
         self.send(message(reports))
         odd = list(dict.fromkeys(r.mismatch for r in reports if r.mismatch))
         if odd:
             self.send(" / ".join(odd))
         return reports
+
+    def bundle(self, reports, arrived: float) -> list[dict]:
+        """앞서 들어온 같은 작업이 있으면 그 번호를 이어 -2, -3 … 을 붙임. → 아직 꼬리가 없는 첫 장 기록들."""
+        from cert import store
+        bare = []
+        for r in reports:
+            got = store.bundle(self.con, r, arrived, BUNDLE_SEC)
+            if not got:
+                continue
+            stem, n = store.split_no(got[-1]["report_no"])
+            n = max(n, 1) + 1
+            while store.exists(self.con, no := f"SH-{r.kind}-{r.day:%Y%m%d}-{stem}-{n}"):
+                n += 1
+            r.report_no = no
+            bare += [rec for rec in got if store.split_no(rec["report_no"])[1] == 0]
+        return bare
+
+    def mark_first(self, rec: dict) -> None:
+        """꼬리 없이 나간 첫 장을 -1 로: 제출용 PDF·검토 그림을 새 번호로 다시 만들고 DB 도.
+        파일이 없거나 열려 있거나 사람이 고쳤으면 그대로 둠 (다음 장이 들어올 때 다시 해 봄)."""
+        from cert import cli, output, reader, store
+        old, new = rec["report_no"], rec["report_no"] + "-1"
+        made: list[Path] = []
+        try:
+            pdf = cli.result_file(rec, self.opts["done"])
+            if pdf is None or pdf.stat().st_mtime > datetime.fromisoformat(rec["created_at"]).timestamp() + 60:
+                logger.warning("성적서 {} 첫 장 번호를 못 바꿈: PDF 가 없거나 고쳐짐", old)
+                return
+            r = reader.Report(rec["kind"], rec["client"], date.fromisoformat(rec["cert_date"]), new, rec["row_id"],
+                              json.loads(rec["values_json"])["pages"], [], [])
+            jpg = Path(rec["review_path"])
+            files = [(pdf, pdf.with_name(pdf.name.replace(old, new)))]
+            if jpg.is_file():
+                files.append((jpg, jpg.with_name(jpg.name.replace(old, new))))
+            with tempfile.TemporaryDirectory(prefix="cert_") as tmp:
+                for (src, dst), name in zip(files, ("a.pdf", "a.jpg")):
+                    if name == "a.pdf":
+                        output.forms.filled_pdf(Path(tmp) / name, r.kind, r.pages, new, r.meta)
+                    else:
+                        output.retitle(src, r, Path(tmp) / name)
+                    if dst.exists():
+                        raise FileExistsError(dst)
+                    made.append(dst)
+                    shutil.copy2(Path(tmp) / name, dst)
+            pdf.unlink()                      # 열려 있으면 여기서 실패 → 새 파일을 지우고 그대로 둠
+            store.rename(self.con, old, new, files[0][1], files[1][1] if len(files) > 1 else jpg)
+            self.con.commit()
+            if len(files) > 1:
+                try:
+                    jpg.unlink()
+                except OSError as e:
+                    logger.warning("성적서 옛 검토 그림 {} 못 지움: {}", jpg.name, e)
+            logger.info("성적서 {} → {} (묶음 첫 장)", old, new)
+        except Exception as e:  # noqa: BLE001 — 첫 장 표시는 덤, 새 성적서는 이미 나감
+            self.con.rollback()
+            if made and not pdf.exists():
+                shutil.copy2(made[0], pdf)      # DB 가 안 바뀌었으니 옛 이름으로라도 남김
+            for f in made:
+                f.unlink(missing_ok=True)
+            logger.warning("성적서 {} 첫 장 번호를 못 바꿈: {}", old, e)
 
     def fail(self, path: Path, why: str) -> None:
         logger.warning("성적서 {} 확인필요: {}", path.name, why)

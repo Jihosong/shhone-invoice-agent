@@ -1,6 +1,7 @@
 """agent.py cert blank|read|find|status|print."""
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -151,6 +152,7 @@ def result_file(rec: dict, done: str) -> Path | None:
         return p
     for folder in {p.parent, Path(done or p.parent)}:
         hit = sorted(folder.glob(f"*{rec['report_no']}*.pdf")) if folder.is_dir() else []
+        hit = [f for f in hit if re.search(re.escape(rec["report_no"]) + r"(?!-?\d)", f.name)]      # 묶음의 다른 장(-2, -10) 말고
         if hit:
             return hit[0]
     return None

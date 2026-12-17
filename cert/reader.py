@@ -8,6 +8,7 @@ import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from cert import CertError, align, clients, forms, itemname, products, sheetrows
 from cert.vision import CONF_OK, INK_MIN, Cell
 
 HEAD_INHERIT = ("client", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
+TAG_NO = re.compile(r"#?\s*(\d+)\s*번?")
 UNUSED = ("in_y", "in_m", "in_d")          # 옛 버전 종이에만 있는 입고일자 — 안 읽음 (2026-12-17)
 
 
@@ -75,6 +77,8 @@ class Report:
     source_pages: list[int]
     notes: list[str] = field(default_factory=list)
     mismatch: str = ""        # 제빙기 품목표와 안 맞을 때 보낼 문자 (나까조·해길)
+
+    key: str = ""             # 잇단 스캔을 한 묶음으로 볼 기준 (같은 양식·Tolerance, bundle_key)
 
     @property
     def checks(self) -> list[str]:
@@ -205,6 +209,19 @@ def group_key(p: Page) -> tuple:
     return (*key, who, sheetrows.numbers(p.text.get("spec")))
 
 
+def bundle_key(p: Page) -> str:
+    """따로 스캔한 장이 같은 작업인지: 한 파일이었으면 한 보고서가 됐을 기준(group_key) 그대로. '' = 묶지 않음."""
+    tol = limits(p)["tol"]
+    if p.kind not in forms.ROWS or (tol.base is None and tol.lo is None):
+        return ""
+
+    def flat(v) -> str:
+        if isinstance(v, Decimal):
+            return values.plain((v + 0).normalize())            # 0.050 = 0.05
+        return "(" + ",".join(map(flat, v)) + ")" if isinstance(v, (tuple, list)) else str(v)
+    return flat(group_key(p))
+
+
 def group(pages: list[Page]) -> list[list[Page]]:
     out: dict[tuple, list[Page]] = {}
     for p in pages:
@@ -236,6 +253,7 @@ class Builder:
             self.tiles.append(Tile(label, p.crop.get(fid), value, reason, note))
 
     def build(self) -> Report:
+        key = bundle_key(self.first)
         day = self.header()
         self.same_head()
         lim = limits(Page(0, self.kind, self.first.layout, {**self.first.text, "spec": self.head.get("spec", "")}),
@@ -244,7 +262,7 @@ class Builder:
         body = self.numbered(lim) if self.kind in forms.ROWS else self.single(lim)
         pages = [{**self.head, **b} for b in body] or [dict(self.head)]
         return Report(self.kind, self.client, day, self.number(day), self.row_id, pages, self.tiles,
-                      [p.no for p in self.pages], self.notes, self.product_check(lim, body))
+                      [p.no for p in self.pages], self.notes, self.product_check(lim, body), key)
 
     def product_check(self, lim: dict, body: list[dict]) -> str:
         """나까조·해길: 제빙기 품목표 대조. 각도 괄호가 비었으면 첫 줄 각도로. 표를 못 읽어도 성적서는 만듦."""
@@ -252,7 +270,7 @@ class Builder:
             return ""
         t = self.first.text
         ra = (values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
-        angle = t.get("ang_hint") or (body[0].get("r1_ang", "") if body else "")
+        angle = t.get("ang_hint") or next((v for b in body[:1] for k, v in b.items() if k.endswith("_ang")), "")
         try:
             return products.mismatch(self.kind, products.Written(lim["tol"], angle, ra, t.get("spec", ""),
                                                                  t.get("note", "")))
@@ -417,7 +435,7 @@ class Builder:
         return out
 
     def numbered(self, lim: dict) -> list[dict]:
-        """나까조·해길·태승: 안 쓴 줄을 빼고 번호를 이어 매겨 다시 나눔."""
+        """나까조·해길·태승: 종이 한 장 = 한 쪽, 줄 자리와 번호는 종이 그대로 (장을 넘어 이어 매기지 않음)."""
         self.find_base(self.pages)
         rows = []
         for p in self.pages:
@@ -429,26 +447,29 @@ class Builder:
         if self.kind in products.NAMES:
             for part in ("tol", "ang"):
                 self.fill_down(rows, part)
-        tags = self.tags(rows) if self.kind in forms.TAG_FORMS else []
-        per, out = forms.ROWS[self.kind], []
-        for n, (p, i, ids) in enumerate(rows, 1):
-            slot = (n - 1) % per + 1
-            if slot == 1:
-                out.append({f"no{k}": str(n + k - 1) for k in range(1, per + 1)})
-            for fid in ids:
-                part = fid.split("_", 1)[1]
-                new = f"r{slot}_{part}"
-                if part == "tag":
-                    out[-1][new], why = tags[n - 1]
-                    self.add(p, fid, f"TAG #{n}", tags[n - 1][0], why)
-                    continue
-                label = {"tol": f"공차 {n}행", "ang": f"각도 {n}행"}.get(part)
-                if label is None:
-                    if self.kind in forms.TAG_FORMS:
-                        label = f"Ra #{n}" if part == "ra" else f"#{n} {part[2]}-{part[0]}"
+        out, seen = [], set()
+        for n, p in enumerate(self.pages, 1):
+            mine = [(i, ids) for q, i, ids in rows if q is p]
+            if not mine:
+                continue
+            page, pre = {}, f"{n}장째 " if len(self.pages) > 1 else ""
+            tags = self.tags(p, [i for i, _ in mine], seen) if self.kind in forms.TAG_FORMS else {}
+            for i, ids in mine:
+                name = tags[i][0] or f"{i}째 줄" if tags else ""
+                for fid in ids:
+                    part = fid.split("_", 1)[1]
+                    if part == "tag":
+                        page[fid], why = tags[i]
+                        self.add(p, fid, f"{pre}TAG {i}째 줄", page[fid], why)
+                        continue
+                    if tags:
+                        label = f"Ra {name}" if part == "ra" else f"{name} {part[2]}-{part[0]}"
                     else:
-                        label = f"조도 {n}행" if part == "ra" else f"조도 {n}-{part[2:]}"
-                out[-1][new] = self.measure(p, fid, p.layout["fields"][fid]["type"], lim, label, new == "r1_X_A")
+                        label = {"tol": f"공차 {i}행", "ang": f"각도 {i}행", "ra": f"조도 {i}행"}.get(part) \
+                            or f"조도 {i}-{part[2:]}"
+                    first = part == "X_A" and i == mine[0][0]
+                    page[fid] = self.measure(p, fid, p.layout["fields"][fid]["type"], lim, pre + label, first)
+            out.append(page)
         return out
 
     @staticmethod
@@ -463,18 +484,38 @@ class Builder:
             p.text[fid], p.conf[fid] = value, 1.0
             p.filled.add(fid)
 
-    def tags(self, rows) -> list[tuple[str, str]]:
-        """태승 TAG: 비었거나 1,2,3… 순번이면 장을 넘어 #1…로 다시 매김. 그 밖(제품 고유 번호)은 쓴 그대로."""
-        raw = [values.clean(p.text.get(f"r{i}_tag", "")) for p, i, _ in rows]
-        nums = [re.fullmatch(r"#?\s*(\d+)\s*번?", r) for r in raw]
-        plain_no = all(not r or (m and int(m.group(1)) in (i, n))
-                       for n, (r, m, (_, i, _)) in enumerate(zip(raw, nums, rows), 1))
-        if plain_no:
-            for n, (p, i, _) in enumerate(rows, 1):   # 순번은 자리로 정해지므로 읽기 확신은 안 따짐
-                p.conf[f"r{i}_tag"] = 1.0
-                p.ink[f"r{i}_tag"] = INK_MIN if p.text.get(f"r{i}_tag") else 0.0
-            return [(f"#{n}", "") for n in range(1, len(rows) + 1)]
-        return [(r, "" if r else "TAG 빈칸") for r in raw]
+    @staticmethod
+    def tags(p: Page, used: list[int], seen: set[str]) -> dict[int, tuple[str, str]]:
+        """태승 TAG {줄: (번호, 확인 이유)}. 쓴 번호(#11, 11, 11번)는 그대로 '#11', 제품 고유 번호도 쓴 그대로.
+        빈 줄만 그 장 안에서 앞 줄 다음 번호 (장을 넘어 잇지 않음). seen = 앞 장까지 쓴 번호."""
+        raw = {i: values.clean(p.text.get(f"r{i}_tag", "")) for i in used}
+        num = {i: TAG_NO.fullmatch(r) for i, r in raw.items()}
+        out: dict[int, tuple[str, str]] = {}
+        top = next((k for k, i in enumerate(used) if raw[i]), None)      # 번호를 쓴 첫 줄
+        last = 0 if top is None else None                                 # 앞 줄 번호 (None = 이을 수 없음)
+        if top and num[used[top]]:
+            last = int(num[used[top]][1]) - top - 1
+        for k, i in enumerate(used):
+            if raw[i]:
+                last = int(num[i][1]) if num[i] else None
+                out[i] = (f"#{num[i][1]}" if num[i] else raw[i], "")
+                continue
+            if p.empty(f"r{i}_tag"):
+                p.conf[f"r{i}_tag"] = 1.0                                 # 안 쓴 칸의 읽기 확신은 안 따짐
+            last = None if last is None or last < 0 else last + 1
+            if last is None:
+                out[i] = ("", "TAG 빈칸")
+            else:
+                out[i] = (f"#{last}", "첫 줄이 빈칸 — 아래 번호에서 거꾸로 셈" if top and k < top else "")
+        mine: set[str] = set()
+        told = False
+        for i, (tag, why) in out.items():
+            if tag and not why and (tag in mine or (tag in seen and not told)):      # 앞 장과 겹침은 장마다 한 번만
+                told = told or tag not in mine
+                out[i] = (tag, "같은 번호가 또 있음")
+            mine.add(tag)
+        seen |= mine
+        return out
 
 
 def hstack(imgs: list[np.ndarray]) -> np.ndarray | None:

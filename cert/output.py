@@ -43,12 +43,26 @@ def _tile(t: Tile) -> Image.Image:
     return im
 
 
+def _title(d, r: Report) -> None:
+    d.text((14, 10), f"{r.client or '(수신 미상)'}   {r.report_no}   검사 {r.day.isoformat()}", font=_font(32, True), fill="black")
+
+
+def retitle(jpg, r: Report, to) -> None:
+    """이미 만든 검토 그림의 첫 줄(보고서 번호)만 새로."""
+    with Image.open(jpg) as src:
+        im = src.convert("RGB")
+    d = ImageDraw.Draw(im)
+    d.rectangle((0, 0, im.width, 54), fill="white")
+    _title(d, r)
+    im.save(to, quality=88)
+
+
 def review_image(r: Report) -> Image.Image:
     n = (len(r.tiles) + COLS - 1) // COLS
     top = 96
     im = Image.new("RGB", (COLS * (TILE_W + 10) + 10, top + n * (TILE_H + 10) + 10), "white")
     d = ImageDraw.Draw(im)
-    d.text((14, 10), f"{r.client or '(수신 미상)'}   {r.report_no}   검사 {r.day.isoformat()}", font=_font(32, True), fill="black")
+    _title(d, r)
     k = len(r.checks)
     d.text((14, 56), "왼쪽 손글씨 · 오른쪽 읽은 값 — " + (f"확인 {k}칸 (빨간 테두리)" if k else "확인할 칸 없음"),
            font=_font(22), fill=RED if k else (90, 90, 90))

@@ -549,12 +549,12 @@ def test_haegil_range_checks_and_message(tmp_path, blanks):
     assert watch.message([r]) == "성적서 해길상사 완료" and not r.base_name.endswith("_확인필요")
 
 
-def test_haegil_two_sheets_continue_numbers_and_inherit_header(tmp_path, blanks):
+def test_haegil_two_sheets_keep_paper_rows_and_inherit_header(tmp_path, blanks):
     (r,), _ = read(tmp_path, blanks, [("H", {**HH, **h_rows(5)}), ("H", h_rows(3))])
     assert len(r.pages) == 2 and not r.checks and r.source_pages == [1, 2]
-    assert [r.pages[0][f"no{i}"] for i in (1, 6)] == ["1", "6"] and r.pages[1]["no1"] == "7"
-    assert r.pages[0]["r6_tol"] == "+0.01" and r.pages[1]["r2_tol"] == "+0.03" and "r3_tol" not in r.pages[1]
-    assert r.pages[1]["tol_hint"] == r.pages[0]["tol_hint"] == "45.43 +0~+0.05"      # 8행 = 6 + 2
+    assert not any(k.startswith("no") and k[2:].isdigit() for p in r.pages for k in p)      # 줄 번호는 인쇄된 1~6 그대로
+    assert "r6_tol" not in r.pages[0] and r.pages[1]["r3_tol"] == "+0.03" and "r4_tol" not in r.pages[1]
+    assert r.pages[1]["tol_hint"] == r.pages[0]["tol_hint"] == "45.43 +0~+0.05"
     assert r.pages[1]["spec"] == HH["spec"]
 
 
@@ -563,13 +563,13 @@ def test_nakajo_different_hint_makes_two_reports(tmp_path, blanks):
          "r1_tol": "+0.03", "r1_ra": "0.9", "r1_ang": "30"}
     q = {**p, "tol_hint": "45.5 +0~+0.05"}
     reports, _ = read(tmp_path, blanks, [("P", p), ("P", p), ("P", q)])
-    assert [len(r.pages) for r in reports] == [1, 1] and [r.source_pages for r in reports] == [[1, 2], [3]]
-    assert reports[0].pages[0]["r2_tol"] == "+0.03" and len({r.report_no for r in reports}) == 2
+    assert [len(r.pages) for r in reports] == [2, 1] and [r.source_pages for r in reports] == [[1, 2], [3]]
+    assert reports[0].pages[1]["r1_tol"] == "+0.03" and len({r.report_no for r in reports}) == 2
 
 
 def test_taeseung_split_by_tolerance_numbers_and_base_once(tmp_path, blanks):
     a = t_page(n=10, r1_X_A="57.17", r1_tag="#1", r2_tag="2")
-    b = t_page(n=2, r1_X_A="Ø57.15 +0.02")
+    b = t_page(n=2, r1_X_A="Ø57.15 +0.02", r1_tag="11번")
     c = t_page("25.4", "-0.025", "0", n=1, **{f"r1_{x}_{k}": "-0.01" for x in "XY" for k in "ABC"})
     reports, _ = read(tmp_path, blanks, [("T", a), ("T", c), ("T", b)])
     assert [r.source_pages for r in reports] == [[1, 3], [2]]
@@ -649,6 +649,37 @@ def test_crossed_out_number_with_new_one_beside(tmp_path, blanks):
 def test_taeseung_serial_tags_are_kept(tmp_path, blanks):
     (r,), _ = read(tmp_path, blanks, [("T", t_page(n=2, r1_tag="K-17", r2_tag="K-21"))])
     assert (r.pages[0]["r1_tag"], r.pages[0]["r2_tag"]) == ("K-17", "K-21") and not r.checks
+
+
+def tags_of(page):
+    return [page.get(f"r{i}_tag") for i in range(1, 11) if f"r{i}_X_A" in page]
+
+
+@pytest.mark.parametrize("kind", ["T", "S"])
+def test_tag_numbers_as_written_blank_continues_on_the_sheet(tmp_path, blanks, kind):
+    (r,), _ = read(tmp_path, blanks, [(kind, t_page(n=6, r1_tag="#11", r2_tag="12", r3_tag="13번", r5_tag="#20"))])
+    assert tags_of(r.pages[0]) == ["#11", "#12", "#13", "#14", "#20", "#21"] and not r.checks
+    (r,), _ = read(tmp_path, blanks, [(kind, t_page(n=3))])
+    assert tags_of(r.pages[0]) == ["#1", "#2", "#3"] and not r.checks
+
+
+def test_tag_doubtful_cases_are_checked(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(n=3, r3_tag="#13"))])
+    assert tags_of(r.pages[0]) == ["#11", "#12", "#13"] and r.checks == ["TAG 1째 줄", "TAG 2째 줄"]
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(n=2, r1_tag="K-17"))])
+    assert tags_of(r.pages[0]) == ["K-17", ""] and r.checks == ["TAG 2째 줄"]            # 고유 번호 다음은 짐작 안 함
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(n=3, r1_tag="#5", r3_tag="#6"))])
+    assert tags_of(r.pages[0]) == ["#5", "#6", "#6"] and r.checks == ["TAG 3째 줄"]
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(n=2, r1_tag="11"))], low={"r1_tag": 0.5}, fixed={"r1_tag": ("11", 0.5)})
+    assert tags_of(r.pages[0]) == ["#11", "#12"] and r.checks == ["TAG 1째 줄"]          # 쓴 번호는 흐리면 사람이 봄
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(n=2)), ("T", t_page(n=2))])
+    assert [tags_of(p) for p in r.pages] == [["#1", "#2"]] * 2 and r.checks == ["2장째 TAG 1째 줄"]
+
+
+def test_skipped_row_stays_in_place(tmp_path, blanks):
+    cells = {k: v for k, v in t_page(n=3, r1_tag="#7").items() if not k.startswith("r2_")}
+    (r,), _ = read(tmp_path, blanks, [("T", cells)])
+    assert (r.pages[0]["r1_tag"], r.pages[0]["r3_tag"]) == ("#7", "#8") and "r2_X_A" not in r.pages[0]
 
 
 def test_blank_inspection_date_uses_scan_file_date(tmp_path, blanks):
@@ -817,7 +848,7 @@ def test_sinmyeong_form_is_taeseung_with_other_name(tmp_path, blanks):
     assert s["fields"] == t["fields"]
     assert align.read_qr(blanks["S"]) == "SHHONE-CERT|form=S-v1"
     items = [item("ab12cd34", "신명하이텍(주)", "Ø57.15 +0~+0.03")]
-    reports, fake = read(tmp_path, blanks, [("S", t_page(n=10)), ("T", t_page(n=1)), ("S", t_page(n=2))],
+    reports, fake = read(tmp_path, blanks, [("S", t_page(n=10)), ("T", t_page(n=1)), ("S", t_page(n=2, r1_tag="11"))],
                          cert_master(), items)
     one, two = reports
     assert (one.kind, one.client, one.source_pages, two.kind) == ("S", "신명하이텍", [1, 3], "T")
@@ -893,7 +924,7 @@ def test_first_row_angle_and_tolerance_fill_down(tmp_path, blanks, kind):
     assert set(cells.values()) == {"30°", "+0~+0.05"} and not r.checks and not r.mismatch
     n = sum(1 for p in r.pages for k in p if k.endswith("_ang"))
     assert n == 4                                                     # 쓴 줄만 — 빈 줄을 만들지 않음
-    assert "각도 4행 (첫 줄과 같음)" in [t.label for t in r.tiles]
+    assert "2장째 각도 1행 (첫 줄과 같음)" in [t.label for t in r.tiles]
 
 
 def test_fill_down_only_when_rest_is_blank_and_never_roughness(tmp_path, blanks):
@@ -1035,6 +1066,74 @@ def test_watch_waits_for_stable_size_then_processes(env, blanks):
     assert sorted(p.name for p in env.done.iterdir()) == [f"해길상사_20261216_{no}.pdf", f"해길상사_20261216_{no}_검토.jpg"]
     assert n == 0 and env.sms == ["성적서 해길상사 완료"] and os.path.exists(pdf)
     assert w.tick() is None and len(env.sms) == 1
+
+
+def feed(env, w, blanks, name, kind, cells, minute):
+    """현장성적서에 minute 분에 들어온 파일 하나를 처리 → 새 보고서 번호."""
+    had = {n for n, in env.con.execute("SELECT report_no FROM certs")}
+    path = save_pdf(env.inbox / name, [scan(blanks, kind, cells)])
+    at = datetime(2026, 12, 16, 15, 0).timestamp() + minute * 60
+    os.utime(path, (at, at))
+    w.tick()
+    env.t[0] += 20
+    assert w.tick() == path
+    new = {n for n, in env.con.execute("SELECT report_no FROM certs")} - had
+    return max(new, key=lambda n: store.split_no(n)[1])
+
+
+def pdf_text(path):
+    with pymupdf.open(path) as d:
+        return "".join(p.get_text() for p in d)
+
+
+def test_watch_bundles_scans_in_ten_minutes(env, blanks):
+    pages = [t_page(n=1, r1_tag="#1"), t_page(n=1, r1_tag="11", hi="0.030"), t_page(n=1, r1_tag="21번"),
+             t_page("25.4", n=1), t_page(n=1), t_page(n=1)]
+    w = env.watch(pages)
+    w.now = datetime.now
+    first = feed(env, w, blanks, "a.pdf", "T", pages[0], 0)
+    stem = store.split_no(first)[0]
+    assert store.split_no(first)[1] == 0
+    assert feed(env, w, blanks, "b.pdf", "T", pages[1], 9) == first + "-2"
+    assert feed(env, w, blanks, "c.pdf", "T", pages[2], 18) == first + "-3"          # 앞 장에서 9분 — 잇달아
+    assert stem not in feed(env, w, blanks, "d.pdf", "T", pages[3], 19)              # 다른 Tolerance
+    assert stem not in feed(env, w, blanks, "e.pdf", "S", pages[4], 19)              # 다른 거래처
+    assert stem not in feed(env, w, blanks, "f.pdf", "T", pages[5], 29)              # 11분 뒤
+    got = {n: p for n, p in env.con.execute("SELECT report_no, result_path FROM certs") if stem in n}
+    assert set(got) == {first + t for t in ("-1", "-2", "-3")}
+    for (no, p), tag in zip(sorted(got.items()), ("#1", "#11", "#21")):               # 합치지 않고 장마다 한 파일
+        text = pdf_text(p)
+        assert no in text and tag in text.split() and no in os.path.basename(p)
+    assert len(list(env.done.glob("*.pdf"))) == len(list(env.done.glob("*_검토.jpg"))) == 6
+    assert store.get(env.con, first)["report_no"] == first + "-1" and store.exists(env.con, first)      # 옛 번호로도 찾음
+
+
+def test_watch_bundle_leaves_first_when_file_is_gone_or_edited(env, blanks):
+    cells = {**HH, **h_rows(1)}
+    w = env.watch([cells] * 3)
+    w.now = datetime.now
+    first = feed(env, w, blanks, "a.pdf", "H", cells, 0)
+    (pdf,) = env.done.glob("*.pdf")
+    later = datetime.now().timestamp() + 3600
+    os.utime(pdf, (later, later))                                                    # 사람이 고쳐 저장함
+    assert feed(env, w, blanks, "b.pdf", "H", cells, 1) == first + "-2"
+    assert pdf.exists() and store.get(env.con, first)["report_no"] == first
+    pdf.unlink()
+    from cert import cli
+    assert cli.result_file(store.get(env.con, first), str(env.done)) is None         # -2 파일을 첫 장으로 착각하지 않음
+    assert feed(env, w, blanks, "c.pdf", "H", cells, 2) == first + "-3"
+
+
+def test_watch_bundle_first_restored_when_rename_fails(env, blanks, monkeypatch):
+    cells = {**HH, **h_rows(1)}
+    w = env.watch([cells] * 2)
+    w.now = datetime.now
+    first = feed(env, w, blanks, "a.pdf", "H", cells, 0)
+    before = sorted(p.name for p in env.done.iterdir())
+    monkeypatch.setattr(store, "rename", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    assert feed(env, w, blanks, "b.pdf", "H", cells, 1) == first + "-2"
+    assert set(before) < {p.name for p in env.done.iterdir()} and len(list(env.done.iterdir())) == 4
+    assert first in pdf_text(store.get(env.con, first)["result_path"])
 
 
 def test_watch_check_file_name_and_no_mark_in_pdf(env, blanks):

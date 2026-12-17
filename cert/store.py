@@ -21,17 +21,49 @@ def ensure_tables(con: sqlite3.Connection) -> None:
 
 
 def exists(con: sqlite3.Connection, report_no: str) -> bool:
-    return con.execute("SELECT 1 FROM certs WHERE report_no=?", (report_no,)).fetchone() is not None
+    """그 번호나 그 번호의 묶음(-1, -2 …)이 이미 있음."""
+    return con.execute("SELECT 1 FROM certs WHERE report_no=? OR substr(report_no, 1, ?)=?",
+                       (report_no, len(report_no) + 1, report_no + "-")).fetchone() is not None
 
 
-def add(con: sqlite3.Connection, r, source, pdf, jpg, now: datetime | None = None) -> None:
+def add(con: sqlite3.Connection, r, source, pdf, jpg, now: datetime | None = None, arrived: float = 0) -> None:
     """r = reader.Report. commit 은 부른 쪽이."""
     body = {"pages": r.pages, "checks": [{"칸": t.label, "값": t.value, "이유": t.reason} for t in r.tiles if t.reason],
-            "mismatch": r.mismatch}
+            "mismatch": r.mismatch, "bundle": r.key, "arrived": arrived}
     con.execute(f"INSERT INTO certs({', '.join(COLS)}) VALUES({', '.join('?' * len(COLS))})",
                 (r.report_no, r.kind, r.client, r.day.isoformat(), str(source), str(pdf), str(jpg),
                  json.dumps(body, ensure_ascii=False), len(r.checks), ", ".join(r.checks), r.row_id, len(r.pages),
                  (now or datetime.now()).isoformat(timespec="seconds")))
+
+
+def split_no(report_no: str) -> tuple[str, int]:
+    """'SH-T-20261217-AB12CD-2' → ('AB12CD', 2). 꼬리가 없으면 0."""
+    p = report_no.split("-")
+    return (p[3] if len(p) > 3 else report_no), int(p[4]) if len(p) > 4 and p[4].isdigit() else 0
+
+
+def bundle(con: sqlite3.Connection, r, arrived: float, within: float) -> list[dict]:
+    """r 과 한 묶음인 기록들 (같은 거래처·Tolerance, 들어온 간격이 within 초 안인 것의 묶음). 번호 순."""
+    if not r.key:
+        return []
+    rows = con.execute(f"SELECT {', '.join(COLS)} FROM certs WHERE kind=? AND client=? ORDER BY rowid DESC LIMIT 200",
+                       (r.kind, r.client)).fetchall()
+    same = []
+    for rec in (dict(zip(COLS, x)) for x in rows):
+        body = json.loads(rec["values_json"] or "{}")
+        if body.get("bundle") == r.key and body.get("arrived"):
+            same.append((rec, body["arrived"]))
+    near = next((rec for rec, t in same if abs(t - arrived) <= within), None)
+    if near is None:
+        return []
+    stem = split_no(near["report_no"])[0]
+    return sorted((rec for rec, _ in same if split_no(rec["report_no"])[0] == stem),
+                  key=lambda rec: split_no(rec["report_no"])[1])
+
+
+def rename(con: sqlite3.Connection, old: str, new: str, pdf, jpg) -> None:
+    con.execute("UPDATE certs SET report_no=?, result_path=?, review_path=? WHERE report_no=?",
+                (new, str(pdf), str(jpg), old))
 
 
 def find(con: sqlite3.Connection, query: str, limit: int = 30) -> list[dict]:
@@ -44,8 +76,10 @@ def find(con: sqlite3.Connection, query: str, limit: int = 30) -> list[dict]:
 
 
 def get(con: sqlite3.Connection, report_no: str) -> dict | None:
-    r = con.execute(f"SELECT {', '.join(COLS)} FROM certs WHERE upper(report_no)=upper(?)",
-                    (report_no.strip(),)).fetchone()
+    """없으면 묶음 첫 장(-1) — 처음에는 꼬리 없이 나갔다가 둘째 장이 들어와 바뀐 번호."""
+    no = report_no.strip().upper()
+    r = con.execute(f"SELECT {', '.join(COLS)} FROM certs WHERE upper(report_no) IN (?, ?) ORDER BY length(report_no)",
+                    (no, no + "-1")).fetchone()
     return dict(zip(COLS, r)) if r else None
 
 
