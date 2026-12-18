@@ -16,10 +16,19 @@ Y 내용 = 품목명만. 다품목은 E의 품목 순서대로 SEP(' + ')로 잇
 - Ø·공차·기장은 규격 칸에 들어가므로 품목명에 반복하지 않음 (strip_dims). 예외: 그 거래처 이력 품목명이 치수를
   품목명 안에 쓰는 양식일 때 (모베이스 'NO44 Ø74(Ø74.5+0.0~Ø75+0.0)').
 
-작성 (compose):
+작성 (compose, 규칙 판 RULES_VERSION v4):
   1) 품목마다 같은 거래처 완전 동일품(Ø·공차·기장 일치) 이력이 있으면 그 품목명 (시트 품번·키워드로 고침) — AI 없음.
-  2) 그 밖이면 AI 1회 (claude-haiku-5-5, 짧은 출력): 같은 거래처 과거 품목명 중 비슷한 것 최근순 최대 5줄의 양식을 따름.
-  3) AI 없음·실패·시간초과·빈 출력·품목 수 다름 → 지금 방식(공정명 + 재질·형태 키워드). 발행을 막지 않는다.
+     거래처 표준 품목명(같은 글 STANDARD_MIN번 이상)은 특이사항·조도 빼기 없이 양식째 (숫자만 이번 행 값으로).
+  1b) 동일품이 아니어도 비슷한 품목(규격 숫자만 다르고 품명·메모 낱말이 같음)이면 그 과거 품목명 뼈대 + 이번 행 숫자
+     (품번·조도·각도·메시) — AI 없음 (similar_history·reshape_history).
+  2) 그 밖이면 AI 1회 (claude-haiku-5-5, 짧은 출력): 같은 거래처 최근 품목명 예시 최대 20개(중복 제거) + 비슷한 것 5줄을
+     주고 그 형식·용어를 따르게 함. AI 글의 지어낸 낱말(시트·과거 품목명에 없는 한국어)·이번 행에 없는 조건 낱말은 뺌.
+  3) AI 없음·실패·시간초과·빈 출력·품목 수 다름 → 기본 방식: '품목 성격 + 공정명 (조건)'. 발행을 막지 않는다.
+기본 공정명: 과거 예시가 없고 시트에서도 알 수 없으면 '호닝 임가공'. '실린더 호닝'·'라이너 호닝'은 시트·과거 품목명에
+  실린더/시린더/CYLINDER·라이너/LINER가 있을 때만. 옛 규칙 기본 품목명('시린더호닝' 등, 에이전트 발행분이 이력으로 돌아온
+  것)은 동일품·예시·근거로 안 씀 (old_default).
+사람 메모 괄호 병기: D·E·Q의 품목 성격(수리품·신품·재생)과 조건(재질·막힘·관통·긴급·샘플·1차/2차·메시·조도·해칭각도)은
+  '수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)'. 거래처 예시가 괄호 없이 나열하는 양식이면 공백으로 (list_style).
 길이: 품목명 NAME_MAX(80)자, 규격 SPEC_MAX(58)자 (과거 실사용 최대). 넘치면 괄호 특이사항부터 빼서 적요로.
 """
 from __future__ import annotations
@@ -38,7 +47,7 @@ ROOT = Path(__file__).parent
 GLOSSARY_PATH = ROOT / "config" / "id_glossary.yaml"
 CALL_LOG = ROOT / "logs" / "ai_calls.jsonl"
 
-RULES_VERSION = "v3"                        # 품목명 규칙 판 — item_text_src 앞머리. 다르면 에이전트 글 Y를 새 규칙으로 다시 씀
+RULES_VERSION = "v4"                        # 품목명 규칙 판 — item_text_src 앞머리. 다르면 에이전트 글 Y를 새 규칙으로 다시 씀
 SEP = " + "
 NAME_MAX = 80
 SPEC_MAX = 58
@@ -54,6 +63,7 @@ API_RETRIES = 1
 DAILY_LIMIT = 500                          # 하루 호출 상한 (source=item_text — 견적 상한과 따로)
 PRICE = {"input": 0.10, "output": 0.50}    # USD / 1M tokens (claude-haiku-5-5, 프롬프트 100K 이하)
 HISTORY_REFS = 5
+RECENT_EXAMPLES = 20                       # AI 프롬프트 — 같은 거래처 최근 명세표 품목명 (중복 제거)
 
 
 # ---------------------------------------------------------------- 명세표에 안 나가는 글
@@ -357,7 +367,7 @@ _DIA = r"[ØΦφ⌀]\s*" + _N + r"(?:\s*\(?\s*(?:" + _TOL + r"|[ØΦφ⌀]\s*" +
 _LEN = r"(?:기장\s*)?(?<![A-Za-z0-9])L\s*" + _N + r"(?![\d.])|(?:기장\s*)" + _N + r"\s*(?:mm|L)?|(?<![A-Za-z0-9.])" + _N + r"\s*L(?![A-Za-z])"
 _DIM_RE = re.compile(
     r"(?:" + _DIA + r")(?:\s*[/x×*]\s*(?:L\s*)?" + _N + r"\s*(?:mm|L)?(?![\d.]))*(?:\s*기준)?"
-    r"|(?<![A-Za-z0-9])" + _TOL + r"(?:\s*기준)?"
+    r"|(?<![A-Za-z0-9.])" + _TOL + r"(?:\s*기준)?"
     r"|(?:" + _LEN + r")(?:\s*기준)?")
 _DIM_HINT_RE = re.compile(r"[ØΦφ⌀]\s*\d")
 
@@ -367,9 +377,12 @@ def strip_difficulty(name: str) -> str:
     return _tidy(_DIFF_RE.sub(" ", name or ""))
 
 
+_DIM_PAREN_RE = re.compile(r"\(\s*[+-]?[\d.]*\s*/\s*[\d.\sLl]*\)|\(\s*[+-][\d.\s~+-]*\)")
+
+
 def strip_dims(name: str) -> str:
-    """품목명에서 Ø·공차·기장과 그 '기준' 꼬리를 뺌 (규격 칸에 따로 나감)."""
-    return _tidy(_DIM_RE.sub(" ", name or ""))
+    """품목명에서 Ø·공차·기장과 그 '기준' 꼬리를 뺌 (규격 칸에 따로 나감). 숫자·부호·/만 든 괄호 '(+0. / 380)'도."""
+    return _tidy(_DIM_PAREN_RE.sub(" ", _DIM_RE.sub(" ", name or "")))
 
 
 def uses_dims(items) -> bool:
@@ -460,7 +473,9 @@ def enforce(name: str, tokens: list[str], keywords: list[str]) -> str:
 _MATERIAL_WORDS = [r"SUS\s*\d*L?|STS\s*\d*|스텐|스테인(?:리스)?", r"(?<![A-Za-z])AL(?![A-Za-z])|알루미늄|알미늄|알루미",
                    r"S[0-9]{2}C", r"SCM\s*\d+", r"주물|FC\s*\d+", r"황동|신주", r"티타늄"]
 _RA_RE = re.compile(r"(?:조도\s*)?Ra\s*\d+(?:\.\d+)?(?:\s*~\s*\d+(?:\.\d+)?)?", re.I)
-_ANGLE_RE = re.compile(r"(?:호닝)?각도\s*\d+(?:\s*\(\d+\))?\s*도?|(?<![\d.])\d{1,2}\s*도(?![가-힣])")
+_ANGLE_RE = re.compile(r"(?:호닝|해칭)?각도\s*\d+(?:\s*\(\d+\))?\s*도?|해칭각\s*\d+(?:\s*\(\d+\))?\s*도?"
+                       r"|(?<![\d.])\d{1,2}\s*도(?![가-힣])")
+_MESH_RE = re.compile(r"(?:메시|메쉬|mesh)?\s*#\s*\d+", re.I)
 
 
 def ground(name: str, sheet: str) -> str:
@@ -469,7 +484,7 @@ def ground(name: str, sheet: str) -> str:
     for pat in _MATERIAL_WORDS:
         if re.search(pat, name, re.I) and not re.search(pat, sheet, re.I):
             name = re.sub(pat, "", name, flags=re.I)
-    for rx in (_RA_RE, _ANGLE_RE):
+    for rx in (_RA_RE, _ANGLE_RE, _MESH_RE):
         have = [m.group(0) for m in rx.finditer(name)]
         if not have:
             continue
@@ -485,6 +500,314 @@ def ground(name: str, sheet: str) -> str:
     return re.sub(r"\s{2,}", " ", name).strip(" ,/")
 
 
+# ---------------------------------------------------------------- 기본 공정명 (v4)
+# 과거 예시·시트 어디에도 실린더/라이너가 없으면 '호닝 임가공'. 실린더 계열 이름은 근거가 있을 때만.
+BASE_NEUTRAL = "호닝 임가공"
+_LINER_RE = re.compile(r"라이너|LINER", re.I)
+_CYL_RE = re.compile(r"실린더|시린더|CYLINDER", re.I)
+_CYL_NAME_RE = re.compile(r"(?:실린더|시린더)\s*호닝|(?:실린더|시린더)")
+
+
+def base_name(texts) -> str:
+    """공정명: 라이너/LINER → '라이너 호닝', 실린더/시린더/CYLINDER → '실린더 호닝', 그 밖 '호닝 임가공'."""
+    s = " ".join(str(t or "") for t in texts)
+    if _LINER_RE.search(s):
+        return "라이너 호닝"
+    if _CYL_RE.search(s):
+        return "실린더 호닝"
+    return BASE_NEUTRAL
+
+
+def ground_cylinder(name: str, evidence: str) -> str:
+    """근거(시트 D·E·Q·과거 품목명)에 실린더/라이너가 없는데 이름에 '시린더호닝'·'실린더' → '호닝 임가공'."""
+    if _CYL_RE.search(evidence) or _LINER_RE.search(evidence) or not _CYL_RE.search(name or ""):
+        return name
+    out = _CYL_NAME_RE.sub(lambda m: BASE_NEUTRAL if "호닝" in m.group(0) else "", name)
+    if "호닝" not in out:
+        out = f"{out} {BASE_NEUTRAL}"
+    return _tidy(re.sub(r"\s{2,}", " ", out))
+
+
+_ROW_ONLY_RE = re.compile(r"막힘|막힌|관통|긴급|급함|샘플|수리품|신품|재생|불량|양품|재작업|열처리")
+
+
+def ground_words(name: str, evidence: str, sheet: str = "") -> str:
+    """AI 품목명의 한국어 낱말 중 근거(시트 D·E·Q·과거 품목명·공정 이름)에 없는 것이 든 조각(공백·쉼표·괄호로 나뉜)을 뺌.
+    ('막힘형'·'주요 메시지'·'잡기' 같은 지어낸 말). 막힘·긴급·샘플·수리품 같은 행 조건 낱말은 이번 행 시트에 있어야 함
+    (과거 품목명에만 있으면 그때 행 조건). 뺀 뒤 남은 숫자만·한 글자만의 조각도 뺌."""
+    ev = _compact(evidence)
+    sh = _compact(sheet)
+
+    def ok_word(w):
+        m = _ROW_ONLY_RE.search(w)
+        if m and m.group(0) not in sh and not any(_has_keyword(sheet, k) and _has_keyword(w, k) for k, _ in ROW_KEYWORDS):
+            return False
+        if w in ev:
+            return True
+        for g in _GENERIC_WORDS:
+            w = w.replace(g, "")
+        return not w or w in ev
+
+    sheet_toks = set(re.findall(r"[가-힣]+", sheet or ""))
+    out = []
+    prev = ""
+    for tok in re.split(r"(\s+|,\s*|[()])", name or ""):
+        bad = False
+        if re.fullmatch(r"\d+\s*(?:개|개씩|EA|PCS|본|SET)", tok or "", re.I):
+            bad = True                                                      # 수량은 규격·수량 칸
+        elif tok and re.search(r"[가-힣]", tok):
+            words = re.findall(r"[가-힣]+", tok)
+            bad = (not all(ok_word(w) for w in _HANGUL_RE.findall(tok))
+                   or any(len(w) == 1 and w not in sheet_toks for w in words) and len("".join(words)) == 1)
+        elif tok == "/" or re.fullmatch(r"[+-]\d*\.?\d*|\d+(?:\.\d*)?", tok or "x"):
+            bad = not (re.fullmatch(r"\d+", tok) and re.search(r"각도?$", prev))   # '해칭각도 60'의 60만 남김
+        if tok and tok.strip() and tok not in "(),":
+            prev = tok
+        out.append(" " if bad else tok)
+    s = "".join(out)
+    s = _tidy(re.sub(r"\s*,\s*\)", ")", re.sub(r"\(\s*,\s*", "(", s)))
+    s = re.sub(r"\(\s*[가-힣]?\s*\)", " ", s)                         # 한 글자만 남은 괄호
+    return _tidy(s)
+
+
+def dedupe_parens(name: str) -> str:
+    """괄호 속 조각 중 괄호 밖에 이미 있는 것을 뺌 ('수리품 막힘 면작업 (수리품, 막힘)' → '수리품 막힘 면작업')."""
+    def fix(m):
+        outside = _compact(name[:m.start()] + name[m.end():])
+        keep = [x for x in (y.strip() for y in m.group(1).split(",")) if x and _compact(x) not in outside]
+        return f"({', '.join(keep)})" if keep else ""
+    return _tidy(re.sub(r"\(([^()]*)\)", fix, name or ""))
+
+
+def drop_extra_base(name: str, base: str = BASE_NEUTRAL) -> str:
+    """'2차호닝 TG800C (호닝 임가공)'처럼 이미 호닝·면작업이 있는데 붙은 '호닝 임가공' 조각을 뺌.
+    면작업 행이면 AI가 붙인 '실린더 호닝'·'호닝'도 뺌 (면작업은 호닝이 아님)."""
+    if base == "면작업" and "면작업" in (name or ""):
+        name = _tidy(re.sub(r"(?:(?:실린더|시린더)\s*)?호닝(?:\s*임가공)?(?![가-힣])|(?:실린더|시린더)(?![가-힣])", " ", name))
+    if BASE_NEUTRAL not in (name or ""):
+        return name
+    rest = name.replace(BASE_NEUTRAL, " ")
+    if re.search(r"호닝|면작업", rest):
+        return _tidy(re.sub(r"\(\s*\)", "", rest))
+    return name
+
+
+# ---------------------------------------------------------------- 사람 메모 괄호 병기 (v4)
+# D·E·Q의 품목 성격(수리품·신품·재생 — 이름 앞)과 조건(재질·막힘·관통·긴급·샘플·1차/2차·메시·조도·해칭각도 — 괄호)
+# 예) '수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)'. 제외 규칙(// 뒤·명세표에 쓰지 말 것·인도네시아어·난이도·단가 사유)
+# 적용 뒤 글에서만 찾음. 치수·수량은 규격 칸이라 안 씀.
+NATURE_TERMS = [("수리품", r"수리품"), ("신품", r"신품"), ("재생", r"재생")]
+_COND_TERMS = [
+    (r"(?<![A-Za-z])(SUS|STS)\s*(\d{3}L?)?(?![A-Za-z])", lambda m: m.group(1).upper() + (m.group(2) or "")),
+    (r"인코넬|INCONEL", "인코넬"), (r"하스텔로이|HASTELLOY", "하스텔로이"), (r"티타늄", "티타늄"),
+    (r"알루미늄|알미늄", "알미늄"), (r"주물", "주물"), (r"황동|신주", "황동"),
+    (r"막힘|막힌", "막힘"), (r"관통", "관통"), (r"긴급|급함|급건", lambda m: m.group(0)), (r"샘플", "샘플"),
+    (r"사각", "사각"), (r"용접", "용접"), (r"도금", "도금"), (r"딥홀", "딥홀"),
+    (r"열처리\s*후\s*2\s*차", "열처리후 2차"), (r"열처리", "열처리"), (r"(?<![\d.])([1-9])\s*차(?![가-힣])", lambda m: f"{m.group(1)}차"),
+    (r"불량품", "불량품"), (r"(?<![불])양품", "양품"), (r"재작업", "재작업"),
+    (r"(?:메시|메쉬|mesh)?\s*#\s*(\d+)", lambda m: f"#{m.group(1)}"),
+    (r"(?:조도\s*)?Ra\s*(\d+(?:\.\d+)?(?:\s*~\s*\d+(?:\.\d+)?)?)", lambda m: "Ra" + re.sub(r"\s", "", m.group(1))),
+    (r"(해칭\s*각도?|호닝\s*각도|각도)\s*(\d+(?:\s*\(\d+\))?)\s*도?",
+     lambda m: ("호닝각도" if "호닝" in m.group(1) else "해칭각도") + " " + re.sub(r"\s", "", m.group(2))),
+]
+
+
+def term_text(text, path: Path | None = None, ok: frozenset = frozenset()) -> str:
+    """괄호 병기 낱말을 찾을 글 — 제외 규칙(사적 글·단가 사유·외국어·인도네시아어·난이도) 적용 뒤."""
+    return strip_difficulty(strip_foreign(strip_reasons(strip_private(text)), path, ok))
+
+
+def memo_terms(text, path: Path | None = None, ok: frozenset = frozenset()) -> tuple[list[str], list[str]]:
+    """→ (품목 성격 [수리품·신품·재생], 조건 [SUS304·막힘·긴급·#120·Ra1.3~1.4·해칭각도 60 …]) 순서 유지·중복 없음."""
+    s = term_text(text, path, ok)
+    nature = [w for w, pat in NATURE_TERMS if re.search(pat, s)]
+    found: list[tuple[int, int, str]] = []
+    for pat, out in _COND_TERMS:
+        for m in re.finditer(pat, s, re.I):
+            if any(a <= m.start() < b or m.start() <= a < m.end() for a, b, _ in found):
+                continue   # 겹치면 먼저(긴) 규칙이 이김 — '열처리후 2차' > '2차'
+            found.append((m.start(), m.end(), out(m) if callable(out) else out))
+    cond: list[str] = []
+    for _, _, t in sorted(found):
+        if t not in cond:
+            cond.append(t)
+    return nature, cond
+
+
+def _nums(t: str) -> str:
+    return re.sub(r"[^\d.~]", "", t)
+
+
+def term_present(term: str, name: str) -> bool:
+    """품목명에 그 조건이 이미 있음 (조도·각도·메시는 숫자로, 그 밖은 공백 무시 글자로)."""
+    if term.startswith("#"):
+        return bool(re.search(r"#\s*" + re.escape(term[1:]) + r"(?!\d)", name))
+    if term.startswith("Ra"):
+        return any(_nums(m.group(0)) == _nums(term) for m in _RA_RE.finditer(name))
+    if "각도" in term:
+        n = re.match(r"\d+", _nums(term.split()[-1]))
+        return bool(n) and any(re.match(n.group(0) + r"(?!\d)", _nums(m.group(0)))
+                               for m in _ANGLE_RE.finditer(name))
+    for kw, pat in ROW_KEYWORDS:
+        if kw == term:
+            return _has_keyword(name, kw)
+    if re.match(r"(?:SUS|STS)\d", term):   # 'SUS304' ↔ 이름의 'SUS' (재질 표기는 거래처·AI 양식대로)
+        return bool(re.search(term[:3], name, re.I))
+    return _compact(term) in _compact(name)
+
+
+def list_style(examples) -> bool:
+    """거래처 과거 품목명이 조건을 괄호 없이 나열하는 양식 ('수리품호닝#120 조도Ra1.3~1.4 해칭각도60')."""
+    hits = [t for t in examples if _RA_RE.search(t or "") or _MESH_RE.search(t or "") or _ANGLE_RE.search(t or "")]
+    return bool(hits) and not any("(" in t for t in hits)
+
+
+def add_terms(name: str, terms: list[str], listing: bool = False) -> str:
+    """빠진 조건을 붙임: 괄호 양식이면 끝 괄호 안에 ', '로 (없으면 ' (…)'), 나열 양식이면 공백으로."""
+    missing = [t for t in terms if not term_present(t, name)]
+    if not missing:
+        return name
+    if listing:
+        return f"{name} {' '.join(missing)}".strip()
+    m = re.search(r"\(([^()]*)\)\s*$", name)
+    if m:
+        inner = ", ".join([m.group(1).strip()] + missing) if m.group(1).strip() else ", ".join(missing)
+        return f"{name[:m.start()].rstrip()} ({inner})"
+    return f"{name} ({', '.join(missing)})".strip()
+
+
+def default_name(part, base: str, nature: list[str], cond: list[str]) -> str:
+    """과거 예시 없을 때 기본 품목명 (v4): 구경 있는 품목 '수리품 호닝 임가공 (SUS, 막힘)'.
+    구경 없는 품목(품번·모델명만 적는 거래처)은 지금처럼 수량 뺀 글."""
+    from job_parse import parse_specials
+
+    if part.dia is None and not part.merged:
+        return part.default_name
+    if "면작업" in parse_specials(part.name_text):
+        base = "면작업"
+    lead = [w for w in nature if w not in base]
+    if lead and base == BASE_NEUTRAL:
+        base = "호닝"   # '수리품 호닝 (…)' — 성격 낱말이 앞에 있으면 '임가공'은 생략
+    return add_terms(" ".join([*lead, base]), cond)
+
+
+# ---------------------------------------------------------------- 과거 예시 / 비슷한 품목 (v4)
+# 옛 규칙(v3 이전) 기본 품목명 — '시린더호닝'·'막힘 시린더호닝'·'2HOLE SUS 시린더호닝'·'면작업'. 에이전트가 발행한 명세표가
+# 이력으로 다시 들어온 것이라 거래처 양식이 아님 → 동일품·예시·실린더 근거로 안 씀.
+OLD_DEFAULT_RE = re.compile(r"^(?:(?:수리품|SUS|알미늄|막힘|사각|용접|열처리|도금|딥홀|다공|\d+HOLE)\s*)*(?:시린더호닝|면작업)$")
+STANDARD_MIN = 3   # 같은 거래처가 같은 품목명을 이만큼 이상 썼으면 그 거래처 표준 품목명 (조도·각도·메시도 양식째)
+
+
+def old_default(item: str) -> bool:
+    return bool(OLD_DEFAULT_RE.match(re.sub(r"\s+", " ", (item or "").strip())))
+
+
+def client_history(index, client: str, reg_no: str, cutoff: date) -> list:
+    """같은 거래처 cutoff 이전 줄 중 품목명 있고 옛 기본 품목명이 아닌 것."""
+    if index is None or not (client or reg_no):
+        return []
+    return [ln for ln in index.client_lines(reg_no, client)
+            if ln.date < cutoff and (ln.item or "").strip() and not old_default(ln.item)]
+
+
+def standard_items(lines) -> set:
+    """거래처 표준 품목명 (공백 무시 같은 글이 STANDARD_MIN번 이상)."""
+    from collections import Counter
+    c = Counter(_compact(ln.item) for ln in lines)
+    return {k for k, v in c.items() if v >= STANDARD_MIN}
+
+
+def recent_items(index, client: str, reg_no: str, cutoff: date, n: int = RECENT_EXAMPLES) -> list:
+    """같은 거래처 최근 명세표 줄 (품목명 중복 제거, 옛 기본 품목명 제외, 최근순 최대 n)."""
+    lines = client_history(index, client, reg_no, cutoff)
+    seen, out = set(), []
+    for ln in sorted(lines, key=lambda x: (x.date, x.id), reverse=True):
+        key = _compact(ln.item)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(ln)
+        if len(out) >= n:
+            break
+    return out
+
+
+# 품명·메모 낱말 비교에서 빼는 공정·조건 이름 (숫자와 함께 바뀌는 자리)
+_GENERIC_WORDS = sorted(["호닝", "임가공", "가공", "연마", "작업", "조도", "해칭각도", "해칭각", "해칭", "호닝각도", "각도",
+                         "메시", "메쉬", "실린더", "시린더"], key=len, reverse=True)
+_ALPHA_IGNORE = frozenset({"RA", "RZ", "RMAX", "MM", "EA", "PCS", "L", "ID", "OD", "NO", "DIA", "SET", "MESH"})
+
+
+def _core_text(text: str) -> str:
+    """품명·메모 낱말만 (공백 없이): 치수·품번·숫자·기호·공정/조건 이름 뺌."""
+    s = strip_dims(text or "")
+    for t in model_tokens(s):
+        s = re.sub(r"(?<![A-Za-z0-9])" + re.escape(t) + r"(?![A-Za-z0-9])", " ", s)
+    s = _RA_RE.sub(" ", s)
+    s = _MESH_RE.sub(" ", s)
+    s = re.sub(r"\d+\s*개", " ", s)
+    s = re.sub(r"[A-Za-z]+", lambda m: "" if m.group(0).upper() in _ALPHA_IGNORE else f" {m.group(0).upper()} ", s)
+    s = re.sub(r"[^가-힣A-Z ]", " ", s)
+    for w in _GENERIC_WORDS:
+        s = s.replace(w, " ")
+    return s
+
+
+def _core_words(text: str) -> list[str]:
+    out = []
+    for w in _core_text(text).split():
+        base = _JOSA_RE.sub("", w) if len(w) > 2 else w
+        if len(base) >= 2 and base not in _STOP_WORDS and base not in out:
+            out.append(base)
+    return out
+
+
+def similar_history(index, client: str, reg_no: str, sheet_text: str, cutoff: date):
+    """동일품은 아니지만 비슷한 품목 (규격 숫자만 다르고 품명·메모 낱말이 같음)의 가장 최근 줄.
+    거래처 표준 품목명(STANDARD_MIN번 이상)은 이번 행 낱말이 모두 그 안에 있으면 (행에 낱말이 없어도) 비슷한 것으로 봄.
+    품목명 안에 치수를 쓰는 줄은 숫자를 바꿀 수 없으니 제외. 없으면 None."""
+    hist = client_history(index, client, reg_no, cutoff)
+    if not hist:
+        return None
+    want = _core_words(sheet_text)
+    std = standard_items(hist)
+    lines = [ln for ln in hist if not _DIM_HINT_RE.search(ln.item)]
+    for ln in sorted(lines, key=lambda x: (x.date, x.id), reverse=True):
+        if _compact(ln.item) in std and all(w in _compact(_core_text(ln.item)) for w in want):
+            return ln
+        rest = _compact(_core_text(ln.item))
+        if not rest and not want:
+            continue   # 둘 다 낱말이 없으면 비교 근거 없음
+        for w in sorted(want, key=len, reverse=True):
+            if w not in rest:
+                break
+            rest = rest.replace(w, "", 1)
+        else:
+            if not re.search(r"[가-힣A-Z]{2,}", rest):
+                return ln
+    return None
+
+
+def reshape_history(name: str, tokens: list[str], sheet: str, keep_missing: bool = False) -> str:
+    """비슷한 과거 품목명의 뼈대에 이번 행 숫자를 넣음: 품번은 시트 품번으로 자리째, 조도·각도·메시는 숫자만 시트 값으로
+    (시트에 없으면 뺌 — 지어내지 않음. 단 keep_missing(거래처 표준 품목명)이면 과거 값 그대로)."""
+    olds = model_tokens(name)
+    for i, t in enumerate(olds):
+        new = tokens[i] if i < len(tokens) else ""
+        name = re.sub(r"(?<![A-Za-z0-9])" + re.escape(t) + r"(?![A-Za-z0-9])", new, name, count=1)
+    for rx, num in ((_RA_RE, r"\d+(?:\.\d+)?(?:\s*~\s*\d+(?:\.\d+)?)?"), (_ANGLE_RE, r"\d+(?:\s*\(\d+\))?"),
+                    (_MESH_RE, r"\d+")):
+        want = [m.group(0) for m in rx.finditer(sheet)]
+        for m in list(rx.finditer(name))[::-1]:
+            src = m.group(0)
+            if want:
+                val = re.search(num, want[0]).group(0)
+                name = name[:m.start()] + re.sub(num, lambda _m, v=val: v, src, count=1) + name[m.end():]
+            elif not keep_missing:
+                name = name[:m.start()] + name[m.end():]
+    return _tidy(re.sub(r"\s{2,}", " ", name))
+
+
 # ---------------------------------------------------------------- 이력 품목명의 행별 특이사항
 # 이력 품목명 = 거래처 양식의 골격(품명·공정·품번·모델명) + 그때 행의 특이사항(상태·통보·수정 메모). 완전 동일품 이력을
 # 그대로 쓸 때도 특이사항 중 이번 행 시트(D·E·Q)에 근거가 없는 것은 뺀다.
@@ -498,9 +821,14 @@ _HANGUL_RE = re.compile(r"[가-힣]{2,}")
 
 
 def _grounded(seg: str, sheet_compact: str) -> bool:
-    """조각의 한국어 낱말이 모두 이번 행 시트에 있음."""
+    """조각의 한국어 낱말이 모두 이번 행 시트에 있음 (공정·조건 이름 '호닝·조도·해칭각도'는 빼고 비교 — '수리품호닝' ↔ '수리품')."""
     words = _HANGUL_RE.findall(seg)
-    return bool(words) and all(w in sheet_compact for w in words)
+
+    def bare(w):
+        for g in _GENERIC_WORDS:
+            w = w.replace(g, "")
+        return w
+    return bool(words) and all(w in sheet_compact or not bare(w) or bare(w) in sheet_compact for w in words)
 
 
 def _history_segments(name: str) -> list[tuple[str, str]]:
@@ -566,7 +894,8 @@ _STOP_WORDS = frozenset({
     "개", "개씩", "수량", "기장", "구경", "내경", "외경", "공차", "규격", "치수", "길이", "총", "각", "및", "등", "약",
     "있음", "없음", "있습니다", "없습니다", "주세요", "바랍니다", "부탁", "부탁드립니다", "해주세요", "합니다", "입니다",
     "드립니다", "같이", "그대로", "참고", "이상", "이하", "정도", "기준", "에서", "으로", "까지", "부터",
-    "난이도", "초급", "중급", "상급", "하급", "고급"})   # 난이도는 F열(작업자 배정용) — 품목명에 안 씀
+    "난이도", "초급", "중급", "상급", "하급", "고급",
+    "메시", "메쉬", "조도"})   # 메시·조도는 '#120'·'Ra…' 값으로 들어감 (괄호 병기)   # 난이도는 F열(작업자 배정용) — 품목명에 안 씀
 
 
 def sheet_words(text: str, path: Path | None = None, ok: frozenset = frozenset()) -> list[str]:
@@ -574,7 +903,7 @@ def sheet_words(text: str, path: Path | None = None, ok: frozenset = frozenset()
     s = strip_foreign(strip_reasons(strip_private(text)), path, ok)
     s = re.sub(r"\d+\s*개", " ", s)
     out: list[str] = []
-    for w in re.findall(r"[가-힣]+", s):
+    for w in re.findall(r"(?<![\d.])[1-9]차[가-힣]*|[가-힣]+", s):   # '2차호닝'은 숫자째 ('차호닝' 조각 안 남김)
         base = _JOSA_RE.sub("", w) if len(w) > 2 else w
         if len(base) < 2 or base in _STOP_WORDS or w in _STOP_WORDS:
             continue
@@ -679,9 +1008,9 @@ def _compact(text: str) -> str:
 def exact_history(index, client: str, reg_no: str, part, cutoff: date):
     """같은 거래처 + Ø·공차·기장이 완전히 같은 과거 줄 (가장 최근, 품목명 있는 것). 구경 없는 품목은 품목명 글이 같을 때.
     part: ItemPart (dia·tol·length·text). 없으면 None."""
-    if index is None or not (client or reg_no):
+    lines = client_history(index, client, reg_no, cutoff)
+    if not lines:
         return None
-    lines = [ln for ln in index.client_lines(reg_no, client) if ln.date < cutoff and (ln.item or "").strip()]
     if part.dia is None:
         key = _compact(part.plain)
         hits = [ln for ln in lines if len(key) >= 4 and _compact(ln.item) == key]
@@ -693,9 +1022,9 @@ def exact_history(index, client: str, reg_no: str, part, cutoff: date):
 
 def history_refs(index, client: str, reg_no: str, parts: list, cutoff: date, n: int = HISTORY_REFS) -> list:
     """같은 거래처 과거 품목명 중 가장 비슷한 것 → 최근순 최대 n줄 (구경 가까운 것, 구경 없으면 글자 겹침)."""
-    if index is None or not (client or reg_no):
+    lines = client_history(index, client, reg_no, cutoff)
+    if not lines:
         return []
-    lines = [ln for ln in index.client_lines(reg_no, client) if ln.date < cutoff and (ln.item or "").strip()]
     dias = [p.dia for p in parts if p.dia is not None]
     words = set(re.findall(r"[A-Za-z0-9가-힣]{2,}", " ".join(p.plain for p in parts)))
 
@@ -762,27 +1091,33 @@ def src_fingerprint(row: RowText, ref_ids) -> str:
 
 
 # ---------------------------------------------------------------- AI
-SYSTEM = """너는 호닝(실린더 내경 연마) 임가공 업체 거래명세표의 '품목명' 칸을 쓰는 사람이다.
+SYSTEM = """너는 호닝(내경 연마) 임가공 업체 거래명세표의 '품목명' 칸을 쓰는 사람이다.
 규칙:
 1. 답은 품목명 한 줄만. 품목이 N개면 품목 순서대로 ' + '(앞뒤 공백)로 이어 정확히 N개. 설명·이유·따옴표·번호 금지.
 2. 규격(Ø구경·공차·기장)·수량·단가는 쓰지 않는다. 규격 칸이 따로 있다. '기준' 같은 치수 꼬리도 쓰지 않는다.
    예외: 같은 거래처 과거 품목명이 품목명 안에 치수를 쓰는 양식이면 그 양식대로 (예: 'NO44 Ø74(Ø74.5+0.0~Ø75+0.0)').
    난이도(초급·중급·상급·하급)는 사내용이므로 쓰지 않는다.
-3. 같은 거래처 과거 품목명이 있으면 그 거래처 표기 양식(낱말 순서·띄어쓰기·괄호·품번 위치)을 따른다.
-   예) '케이스 TG125 QL125', '구스넥(…)NO44', 'A84400044-003 (칼라토크)', 'RETAINER(8832126)', '시린더호닝(막힘)호닝전-0.3'.
-4. 과거 품목명이 없으면 '재질·형태 키워드 + 공정명' (예: 시트에 SUS·막힘이 있으면 'SUS 막힘 시린더호닝').
-   재질·조도·각도는 시트에 적힌 것만. 과거 품목명에 있어도 시트에 없으면 쓰지 않는다.
+3. 같은 거래처 과거 품목명(예시)이 있으면 가능하면 그 예시와 같은 형식·용어(낱말 순서·띄어쓰기·괄호·품번 위치)로 쓴다.
+   예시에 조도·각도·메시(#120) 같은 항목이 있으면 이번 행의 D·E·Q에서 같은 항목을 찾아 같은 자리에 넣는다.
+   예) '케이스 TG125 QL125', '구스넥(…)NO44', 'A84400044-003 (칼라토크)', 'RETAINER(8832126)', '수리품호닝#120 조도Ra1.3~1.4 해칭각도60'.
+4. 과거 예시가 없으면 '품목 성격 + 공정명 (조건)' — 공정명은 [기본 공정명]을 쓴다 (예: '호닝 임가공', '수리품 호닝 임가공 (SUS, 막힘)').
+   '실린더 호닝'·'라이너 호닝'은 시트나 과거 품목명에 실린더/라이너/CYLINDER/LINER가 있을 때만.
+   재질·조도·각도·메시는 시트에 적힌 것만. 과거 품목명에 있어도 시트에 없으면 쓰지 않는다.
 5. [반드시 포함] 품번·모델명·키워드는 글자 그대로 넣는다. 과거 품목명의 품번이 시트와 다르면 시트 것을 쓴다.
    시트·과거 품목명 어디에도 없는 품번·치수를 지어내지 않는다.
 6. [고정] 품목은 주어진 품목명을 그대로 쓴다.
-7. D·Q의 한국어 특이사항(상태·조건·요청)은 짧게 괄호로 품목명에 넣는다. 작업자 지시·주의와 인도네시아어는 넣지 않는다.
-   [추가 공정]이 주어지면 한국어로 짧게 괄호로 넣는다.
+7. [괄호 병기]로 주어진 품목 성격·조건(수리품·신품·재생·재질·막힘·관통·긴급·샘플·1차/2차·메시·조도·해칭각도)은
+   품목명 뒤 괄호에 쉼표로 넣는다: '수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)'. 품목 성격(수리품·신품·재생)은 이름 앞에 써도 된다.
+   단 과거 예시가 괄호 없이 나열하는 양식이면 그 양식대로: '수리품호닝#120 조도Ra1.3~1.4 해칭각도60'.
+   괄호에는 [괄호 병기]·[추가 공정] 낱말만 넣는다. 시트·과거 품목명에 없는 낱말을 지어내거나 풀어 쓰지 않는다.
+   작업자 지시·주의와 인도네시아어는 넣지 않는다. 칸 이름(주요 메시지·물품 세부 정보 등)은 쓰지 않는다.
 8. 단가 산정 이유(동결·할인·인상·유사품·견적·금액)는 절대 쓰지 않는다.
 9. 품목 하나는 80자 이내."""
 
 
 def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path | None = None,
-                  dims_ok: bool = False, ok: frozenset = frozenset()) -> str:
+                  dims_ok: bool = False, ok: frozenset = frozenset(), examples: list | None = None,
+                  base: str = BASE_NEUTRAL, terms: list | None = None) -> str:
     def clean(t):
         return strip_foreign(strip_private(t), path, ok)
 
@@ -804,8 +1139,16 @@ def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path
             line += f"  [고정: {fixed[i]}]"
         if must:
             line += f"  [반드시 포함: {', '.join(must)}]"
+        if terms and i < len(terms) and (terms[i][0] or terms[i][1]):
+            line += f"  [괄호 병기: {', '.join(terms[i][0] + terms[i][1])}]"
         lines.append(line)
-    lines.append("같은 거래처 과거 품목명 (최근순):" if refs else "같은 거래처 과거 품목명: 없음")
+    if not examples:
+        lines.append(f"[기본 공정명] {base}")
+    else:
+        lines.append("이 거래처가 예전에 쓴 품목명 예시 (최근순, 가능하면 이 예시와 같은 형식·용어로. 예시에 조도·각도·메시(#120) 같은 "
+                     "항목이 있으면 이번 행의 D·E·Q에서 같은 항목을 찾아 같은 자리에):")
+        lines += [f"- {ln.item}" for ln in examples]
+    lines.append("같은 거래처 비슷한 과거 품목명 (규격 포함, 최근순):" if refs else "같은 거래처 과거 품목명: 없음")
     lines += [f"- {ln.date.isoformat()} | {ln.item} | {ln.spec}".rstrip(" |") for ln in refs]
     lines.append("치수: 이 거래처는 품목명 안에 치수를 쓰는 양식 — 과거 품목명대로" if dims_ok
                  else "치수: 품목명에 Ø·공차·기장을 쓰지 않음 (규격 칸에 따로)")
@@ -967,22 +1310,55 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
         for p in parts:
             p.tokens = [t for t in p.tokens if t in kept or not any(t in seg for seg in removed)]
     sheet = strip_private(" ".join((row.d, row.e, row.q)))
+
+    def part_text(i: int) -> str:   # 품목 하나의 메모 글 (한 품목이면 D·E·Q 전체, 여럿이면 그 품목 글 + D·Q)
+        return "\n".join((row.d, row.e, row.q)) if len(parts) == 1 else "\n".join((parts[i].plain, row.d, row.q))
+
+    terms = [memo_terms(part_text(i), path, ok) for i in range(len(parts))]
+    examples = recent_items(index, row.client, row.reg_no, cutoff)
+    std = standard_items(client_history(index, row.client, row.reg_no, cutoff))
     fixed: dict[int, str] = {}
+    similar: set[int] = set()
+    standard: set[int] = set()
     exact_items: list[str] = []
     for i, p in enumerate(parts):
+        memo = term_text(part_text(i), path, ok)
         ln = exact_history(index, row.client, row.reg_no, p, cutoff)
+        if ln is not None and _compact(ln.item) in std:   # 거래처 표준 품목명 — 양식째, 숫자만 이번 행 값으로
+            exact_items.append(ln.item)
+            fixed[i] = reshape_history(ln.item, p.tokens, memo, keep_missing=True) or ln.item
+            standard.add(i)
+            continue
         if ln is not None:   # 이력 품목명 그대로 — 단, 이번 행에 근거 없는 행별 특이사항은 뺌
             exact_items.append(ln.item)
             fixed[i] = clean_history(ln.item, sheet, ai, tag=row.client) or ln.item
+            continue
+        ln = similar_history(index, row.client, row.reg_no, memo, cutoff)
+        if ln is not None:   # 비슷한 품목 — 과거 품목명 뼈대 + 이번 행 숫자 (품번·조도·각도·메시)
+            is_std = _compact(ln.item) in std
+            got = reshape_history(ln.item if is_std else clean_history(ln.item, sheet, ai, tag=row.client),
+                                  p.tokens, memo, keep_missing=is_std)
+            if got:
+                fixed[i] = got
+                similar.add(i)
+                if is_std:
+                    standard.add(i)
+                logger.info("품목명 비슷한 이력 거래처={} {!r} → {!r}", row.client or "-", ln.item, got)
     refs = history_refs(index, row.client, row.reg_no, parts, cutoff)
+    past = [ln.item for ln in examples] + [ln.item for ln in refs] + exact_items
     dims_ok = uses_dims(exact_items + [ln.item for ln in refs])   # 거래처 양식이 품목명에 치수를 씀
-    src = src_fingerprint(row, [ln.id for ln in refs])
+    evidence = " ".join([sheet, *past])
+    base = base_name([term_text(t, path, ok) for t in (row.d, row.e, row.q)] + past)
+    if "면작업" in term_text(sheet, path, ok):
+        base = "면작업"
+    listing = list_style([ln.item for ln in examples])
+    src = src_fingerprint(row, [ln.id for ln in refs] + [ln.id for ln in examples])
     names: list[str] | None = None
     method, error = "기본", ""
     if len(fixed) == len(parts):
-        names, method = [fixed[i] for i in range(len(parts))], "이력"
+        names, method = [fixed[i] for i in range(len(parts))], "유사이력" if similar else "이력"
     elif ai is not None:
-        msg = build_message(row, parts, fixed, refs, path, dims_ok, ok)
+        msg = build_message(row, parts, fixed, refs, path, dims_ok, ok, examples, base, terms)
         got, error = ai.write(msg, len(parts), tag=row.client, client_name=row.client)
         if got:
             names, method = got, "AI"
@@ -991,19 +1367,25 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
         else:
             logger.info("품목명 AI 폴백 거래처={} ({}) → 기본 방식", row.client or "-", error)
     if names is None:
-        names = [fixed.get(i) or p.default_name for i, p in enumerate(parts)]
+        names = [fixed.get(i) or default_name(p, base, *terms[i]) for i, p in enumerate(parts)]
     out = []
     for i, (p, nm) in enumerate(zip(parts, names)):
-        if method != "기본" or i in fixed:
+        if (method != "기본" or i in fixed) and i not in standard:
             nm = ground(nm, sheet)
+        if i not in fixed:
+            nm = ground_cylinder(nm, evidence)
         nm = strip_difficulty(nm)
         if not dims_ok:
             nm = strip_dims(nm)
+        if method == "AI" and i not in fixed:   # 지어낸 낱말 빼기 — 근거: 시트·과거 품목명·공정 이름
+            nm = drop_extra_base(ground_words(nm, f"{evidence} {base} {BASE_NEUTRAL}", term_text(sheet, path, ok)), base)
+            nm = dedupe_parens(strip_dims(nm) if not dims_ok else nm)
+        nm = add_terms(nm, terms[i][0] + terms[i][1] + [k for k in p.keywords if k not in terms[i][1]], listing)
         nm = enforce(clean_name(nm, ok), p.tokens, p.keywords)
-        if getattr(p, "holes", 1) > 1 and i not in fixed:   # 다홀품 + 이력 양식 없음 → '2HOLE 시린더호닝'
+        if getattr(p, "holes", 1) > 1 and i not in fixed:   # 다홀품 + 이력 양식 없음 → '2HOLE 호닝 임가공'
             from issuer.excel_upload import hole_name
             nm = hole_name(nm, p.holes)
-        out.append(clean_name(nm, ok) or clean_name(p.default_name, ok) or "시린더호닝")
+        out.append(clean_name(nm, ok) or clean_name(default_name(p, base, *terms[i]), ok) or base)
     # 검사: 시트 D·E·Q의 한국어 낱말이 (제외 규칙에 안 걸리면) 품목명에서 빠지지 않게 — 빠졌으면 끝에 다시 붙임
     own = [sheet_words(p.plain, path, ok) for p in parts]
     common = [w for w in sheet_words(" ".join((row.d, row.e, row.q)), path, ok) if not any(w in o for o in own)]
@@ -1012,7 +1394,7 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
         logger.info("품목명 시트 낱말 보충 거래처={} {!r} → {!r}", row.client or "-", SEP.join(out), SEP.join(fixed_out))
     out = [clean_name(n, ok) for n in fixed_out]
     if ai is not None:
-        out = lang_recheck(out, ai, ok, [t for p in parts for t in p.tokens], row.client)
+        out = lang_recheck(out, ai, ok, [t for p in parts for t in p.tokens], row.client, base)
     return Composed(SEP.join(out), out, method, src, refs, error)
 
 
@@ -1041,7 +1423,8 @@ def drop_words(name: str, words) -> str:
     return _tidy(re.sub(r"[(\[]\s*[)\]]", "", s))
 
 
-def lang_recheck(names: list[str], ai: "NameWriter", ok: frozenset, tokens, client: str = "") -> list[str]:
+def lang_recheck(names: list[str], ai: "NameWriter", ok: frozenset, tokens, client: str = "",
+                 base: str = BASE_NEUTRAL) -> list[str]:
     """완성된 품목명에 한국어·숫자·기술 기호 외 낱말이 있는지 Haiku 판정 (행당 1회, source=item_text_lang).
     화이트리스트 밖 알파벳 낱말이 없으면 묻지 않음. AI 가 짚은 낱말 중 화이트리스트 밖인 것만 그 구간째 빼고 다시 정리."""
     sus = suspect_words(names, ok, tokens)
@@ -1050,7 +1433,7 @@ def lang_recheck(names: list[str], ai: "NameWriter", ok: frozenset, tokens, clie
     bad = [w for w in (ai.lang_check(SEP.join(names), tag=client) or []) if any(w.lower() == x.lower() for x in sus)]
     if not bad:
         return names
-    new = [clean_name(drop_words(nm, bad), ok) or "시린더호닝" for nm in names]
+    new = [clean_name(drop_words(nm, bad), ok) or base for nm in names]
     for w in bad:
         logger.info('[품목 제외: ID "{}"] 거래처={} (언어 판정 AI)', w, client or "-")
     return new

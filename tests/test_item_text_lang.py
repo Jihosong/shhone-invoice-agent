@@ -107,7 +107,7 @@ def test_compose_ai_never_sees_indonesian(tmp_path):
 def test_lang_check_removes_flagged_word(tmp_path):
     fake = SeqAI("SUS 시린더호닝 (tipis)", "tipis")
     got = it.compose(row(e="SUS304 Ø45 / 1개"), LineIndex.build([]), CUT, writer(tmp_path, fake))
-    assert got.text == "SUS 시린더호닝"
+    assert got.text == "SUS 호닝 임가공"   # 시트·과거에 실린더 없음 → '호닝 임가공'
     assert len(fake.calls) == 2 and fake.calls[1]["max_tokens"] <= 200
     recs = [json.loads(x) for x in (tmp_path / "ai.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["source"] for r in recs] == ["item_text", "item_text_lang"]
@@ -126,4 +126,4 @@ def test_lang_check_cannot_remove_part_number(tmp_path):
 
 
 def test_rules_version_bumped_for_rewrite():
-    assert it.RULES_VERSION == "v3"    # 에이전트가 쓴 옛 Y(사람이 안 고친 것)만 첫 바퀴에 새 규칙으로 다시 씀
+    assert it.RULES_VERSION == "v4"    # 에이전트가 쓴 옛 Y(사람이 안 고친 것)만 첫 바퀴에 새 규칙으로 다시 씀

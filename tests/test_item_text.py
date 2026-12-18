@@ -18,6 +18,7 @@ REG = "111-11-11111"
 DAY = date(2026, 12, 4)
 CUT = date(2026, 12, 5)
 MEMO = "(주)삼화호닝 기업 451-079229-04-018, 감사합니다. (AI)"
+NEW_Y = "호닝 임가공 (막힘)"   # v4 기본 품목명 (과거 예시 없음, 시트 '막힘 Ø50 / 300 / 2개')
 
 
 def ln(i, d, item, spec="", dia=None, length=None, lo=0.0, hi=0.05, reg=REG, client="가사"):
@@ -71,7 +72,7 @@ def test_follows_client_history_style(tmp_path):
 
 def test_no_history_default_style_without_ai():
     got = it.compose(row(e="SUS 막힘 Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None)
-    assert (got.text, got.method) == ("SUS 막힘 시린더호닝", "기본")
+    assert (got.text, got.method) == ("호닝 임가공 (SUS, 막힘)", "기본")
 
 
 def test_exact_history_no_ai_and_sheet_part_number_wins(tmp_path):
@@ -89,7 +90,7 @@ def test_history_part_number_only_on_exact_dims():
     # 기장이 다르면(290 vs 300) 완전 동일품 아님 → 이력 품번 QL999를 가져오지 않음 (AI 없으면 기본 방식)
     hist = idx(ln(1, "2026-09-01", "케이스 QL999", "Ø50 / 290", 50.0, 290))
     got = it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), hist, CUT, None)
-    assert "QL999" not in got.text and got.text == "시린더호닝"
+    assert "QL999" not in got.text and got.text == "호닝 임가공"
     exact = idx(ln(1, "2026-09-01", "케이스 QL999", "Ø50 / 300", 50.0, 300, lo=0.0, hi=0.05))
     assert it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), exact, CUT, None).text == "케이스 QL999"
 
@@ -205,7 +206,7 @@ def test_four_inferred_items_hits_three_item_limit():
                                   FakeAI("x", stop="max_tokens")])
 def test_ai_failure_falls_back(tmp_path, fake):
     got = it.compose(row(d="막힘", e="Ø80 / 400 / 1개"), idx(), CUT, writer(tmp_path, fake))
-    assert (got.text, got.method) == ("막힘 시린더호닝", "기본") and got.error
+    assert (got.text, got.method) == (NEW_Y, "기본") and got.error
     logged = [json.loads(x) for x in (tmp_path / "ai.jsonl").read_text(encoding="utf-8").splitlines()]
     assert logged[-1]["source"] == "item_text" and logged[-1].get("error")
 
@@ -263,7 +264,7 @@ def y_row(y="", e="막힘 Ø50 / 300 / 2개"):
 
 @pytest.mark.parametrize("y,agent,writes,kept", [
     ("", None, True, False),                       # 빔 → 씀
-    ("막힘 시린더호닝", "막힘 시린더호닝", True, False),   # 에이전트 글 그대로 → 새로 씀
+    ("막힘 시린더호닝", "막힘 시린더호닝", True, False),   # 에이전트 글(옛 규칙) 그대로 → 새로 씀
     ("케이스 (사람)", "막힘 시린더호닝", False, True),     # 한 글자라도 다름 → 사람 글, 안 건드림 + 표시
     ("", "옛 에이전트 글", True, False),               # 사람이 지움 → 새로 만들어 다시 씀
 ])
@@ -277,9 +278,9 @@ def test_y_overwrite_rules(y, agent, writes, kept):
     r = {"row_id": "R1", "rownum": 3, "client_resolved": "가사", "client_reg_no": REG}
     got = p.item_text_step(r, y_row(y), COLS, {"item_col": True}, lambda *a: sets.append(a), "45000", idx(), CUT)
     assert got is kept
-    assert (sets == [(3, "item_text", "막힘 시린더호닝")]) if writes and y != "막힘 시린더호닝" else sets == []
+    assert sets == ([(3, "item_text", NEW_Y)] if writes else [])
     db = con.execute("SELECT item_text_agent, item_text_kept FROM rows WHERE row_id='R1'").fetchone()
-    assert db == (("막힘 시린더호닝", 0) if writes else (agent, 1))
+    assert db == ((NEW_Y, 0) if writes else (agent, 1))
 
 
 def test_y_step_skipped_on_tab_without_y():
@@ -372,10 +373,10 @@ def test_k_with_empty_y_generates_writes_and_records(tmp_path):
         cands = iss.candidates({"imgagong": s})
     finally:
         ob.SheetWriter = orig
-    assert writes == [(3, "item_text", "막힘 시린더호닝")]
+    assert writes == [(3, "item_text", NEW_Y)]
     st = cands[0].statement
-    assert st.lines[0].name == "막힘 시린더호닝" and st.item_texts == {"R0": "막힘 시린더호닝"}
-    assert con.execute("SELECT item_text_agent FROM rows WHERE row_id='R0'").fetchone() == ("막힘 시린더호닝",)
+    assert st.lines[0].name == NEW_Y and st.item_texts == {"R0": NEW_Y}
+    assert con.execute("SELECT item_text_agent FROM rows WHERE row_id='R0'").fetchone() == (NEW_Y,)
 
 
 def test_k_mismatch_blocks_pending():
@@ -438,9 +439,9 @@ def test_mismatch_note_sends_check_sms():
 # ---------------------------------------------------------------- 시트에 없는 사실 빼기 (재질·조도·각도)
 def test_ai_material_not_on_sheet_dropped(tmp_path):
     got = it.compose(row(d="막힘 형상", e="Ø52 / 1020L / 4개"), idx(), CUT, writer(tmp_path, FakeAI("SUS 막힘 시린더호닝")))
-    assert got.text == "막힘 시린더호닝 형상"   # SUS는 빼고, 시트 D 낱말 '형상'은 남김 (시트 낱말 보존)
+    assert got.text == "막힘 호닝 임가공 형상"   # AI의 '시린더'는 시트·과거에 근거 없음 → '호닝 임가공'   # SUS는 빼고, 시트 D 낱말 '형상'은 남김 (시트 낱말 보존)
     got = it.compose(row(e="SUS316 Ø52 / 1020L / 4개"), idx(), CUT, writer(tmp_path, FakeAI("SUS 시린더호닝")))
-    assert got.text == "SUS 시린더호닝"
+    assert got.text == "SUS 호닝 임가공"
 
 
 def test_history_ra_angle_follow_sheet():
@@ -495,7 +496,7 @@ def test_korea_nakajo_sample_not_dropped(tmp_path):
     fake = FakeAI("재생호닝 STO-401")
     got = it.compose(row(e="재생호닝 샘플 STO-401 Ø30 +0~0.02 / 150 / 1개", client="코리아 나까조"), idx(), CUT,
                      writer(tmp_path, fake))
-    assert got.text == "재생호닝 STO-401 샘플"
+    assert got.text == "재생호닝 STO-401 (샘플)"   # v4: 사람 메모는 괄호 병기
 
 
 @pytest.mark.parametrize("word", ["샘플", "재생", "수리품", "막힘", "양품", "불량품"])
@@ -514,7 +515,7 @@ def test_sheet_korean_words_kept_after_ai(tmp_path, word, where):
 ])
 def test_excluded_words_not_restored(tmp_path, e, gone):
     got = it.compose(row(e=e), idx(), CUT, writer(tmp_path, FakeAI("시린더호닝")))
-    assert got.text == "시린더호닝" and not any(g in got.text for g in gone)
+    assert got.text == "호닝 임가공" and not any(g in got.text for g in gone)
 
 
 def test_sheet_words_multi_item_goes_to_own_item(tmp_path):
@@ -561,16 +562,16 @@ def test_first_pass_backfills_empty_y_once():
 
     s = {"rows": rows, "item_col": True, "label": "임가공"}
     assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 4
-    assert writes == [(n, "item_text", "막힘 시린더호닝") for n in (3, 4, 5, 6)]
-    assert con.execute("SELECT item_text_agent FROM rows WHERE row_id='A'").fetchone() == ("막힘 시린더호닝",)
+    assert writes == [(n, "item_text", NEW_Y) for n in (3, 4, 5, 6)]
+    assert con.execute("SELECT item_text_agent FROM rows WHERE row_id='A'").fetchone() == (NEW_Y,)
     assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 0   # 같은 바퀴에 Y를 다룬 행은 다시 안 함
     assert len(writes) == 4
     # 다음 바퀴: Y가 채워졌으면 그대로, 아직(또는 다시) 비었으면 매 바퀴 새로 만듦
     p._y_touched = set()
     for r in rows[:3]:
-        r["row"][COLS["item_text"] - 1] = "막힘 시린더호닝"
+        r["row"][COLS["item_text"] - 1] = NEW_Y
     writes.clear()
-    assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 1 and writes == [(6, "item_text", "막힘 시린더호닝")]
+    assert p.y_backfill("imgagong", s, COLS, W(), cell, None, CUT) == 1 and writes == [(6, "item_text", NEW_Y)]
     # Y열 없는 탭은 아무것도 안 함
     p2 = pricer.Pricer({}, con)
     assert p2.y_backfill("imgagong", dict(s, item_col=False), COLS, W(), cell, None, CUT) == 0
@@ -614,7 +615,7 @@ def test_case_dims_and_difficulty_removed(tmp_path):
                                     "시린더호닝 L300", "시린더호닝 +0~+0.05"])
 def test_dims_removed_without_client_style(tmp_path, answer):
     got = it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, writer(tmp_path, FakeAI(answer)))
-    assert got.text == "시린더호닝"
+    assert got.text == "호닝 임가공"
 
 
 def test_dims_kept_when_client_history_uses_them(tmp_path):
@@ -638,11 +639,11 @@ def test_first_pass_rewrites_old_rule_agent_y_only():
     import pricer
     con = con_db()
     rows = [bf_row("A", 3, "견적완료", y=CASE_AI), bf_row("B", 4, "견적완료", y="사람이 고친 글"),
-            bf_row("C", 5, "견적완료", y="막힘 시린더호닝"), bf_row("D", 6, "견적완료", y=CASE_AI, stmt="20261201-1")]
+            bf_row("C", 5, "견적완료", y=NEW_Y), bf_row("D", 6, "견적완료", y=CASE_AI, stmt="20261201-1")]
     con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('A', ?, 'abcdef0123456789')", (CASE_AI,))
     con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('B', ?, 'abcdef0123456789')", (CASE_AI,))
-    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('C', '막힘 시린더호닝', ?)",
-                (f"{it.RULES_VERSION}:0123456789abcdef",))
+    con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('C', ?, ?)",
+                (NEW_Y, f"{it.RULES_VERSION}:0123456789abcdef"))
     con.execute("INSERT INTO rows(row_id, item_text_agent, item_text_src) VALUES('D', ?, 'abcdef0123456789')", (CASE_AI,))
     p = pricer.Pricer({}, con)
     p._name_writer = False
@@ -658,9 +659,9 @@ def test_first_pass_rewrites_old_rule_agent_y_only():
         return r[i - 1].strip() if i and i - 1 < len(r) else ""
 
     assert p.y_backfill("imgagong", {"rows": rows, "item_col": True, "label": "임가공"}, COLS, W(), cell, None, CUT) == 1
-    assert writes == [(3, "item_text", "막힘 시린더호닝")]
+    assert writes == [(3, "item_text", NEW_Y)]
     agent, src = con.execute("SELECT item_text_agent, item_text_src FROM rows WHERE row_id='A'").fetchone()
-    assert agent == "막힘 시린더호닝" and src.startswith(f"{it.RULES_VERSION}:")
+    assert agent == NEW_Y and src.startswith(f"{it.RULES_VERSION}:")
 
 
 def test_old_rule_agent_y_rewritten_on_first_pass_only():
@@ -686,7 +687,6 @@ def test_old_rule_agent_y_rewritten_on_first_pass_only():
 
 # ---------------------------------------------------------------- Y 비면 지금 규칙으로 재생성 (process_job 경로)
 OLD_Y = "옛 규칙 품목명 (Ø50 / 300 기준, 작업 난이도 중급)"
-NEW_Y = "막힘 시린더호닝"
 
 
 @pytest.fixture
@@ -745,3 +745,185 @@ def test_human_y_kept(yjob, status):
     assert (3, "item_text") not in w
     if status == "확정":
         assert w[(3, "status")] == "견적완료"   # 단가·상태 복원은 그대로
+
+
+# ---------------------------------------------------------------- v4: 과거 품목명 우선 · 기본 '호닝 임가공' · 메모 괄호 병기
+AIRVAC = "수리품호닝#120 조도Ra1.3~1.4 해칭각도60"
+
+
+def airvac_hist():
+    return idx(ln(1, "2026-10-22", AIRVAC, "Ø180", 180.0, client="에어베큠서비스"),
+               ln(2, "2026-10-13", AIRVAC, "Ø120", 120.0, client="에어베큠서비스"))
+
+
+@pytest.mark.parametrize("d,want", [
+    ("수리품 #120 Ra1.3~1.4 해칭각도60", AIRVAC),                                    # 같은 값 → 같은 글
+    ("수리품 메시#120 조도 Ra1.5~1.6 각도 45", "수리품호닝#120 조도Ra1.5~1.6 해칭각도45"),  # 숫자만 바뀜
+])
+def test_airvac_similar_history_same_format(tmp_path, d, want):
+    # Ø150은 동일품 아님(이력 Ø180·Ø120) — 품명·메모 낱말이 같아 비슷한 품목 → 과거 뼈대 + 이번 숫자, AI 안 부름
+    fake = FakeAI("틀린 답")
+    got = it.compose(row(d=d, e="Ø150 +0~0.05 / 1개", client="에어베큠서비스"), airvac_hist(), CUT, writer(tmp_path, fake))
+    assert (got.text, got.method) == (want, "유사이력") and fake.calls == []
+
+
+def test_airvac_ai_gets_recent_examples(tmp_path):
+    hist = idx(*[ln(i, f"2026-{m:02d}-01", AIRVAC if i % 2 else "큰 진공펌프 하우징호닝(수리품)", f"Ø{100 + i}",
+                    100.0 + i, client="에어베큠서비스") for i, m in enumerate(range(1, 12), 1)])
+    fake = FakeAI("수리품호닝#120 조도Ra1.3~1.4 해칭각도60")
+    got = it.compose(row(d="수리품 급함", e="Ø150 +0~0.05 / 1개", client="에어베큠서비스"), hist, CUT, writer(tmp_path, fake))
+    msg = user_msg(fake)
+    assert "이 거래처가 예전에 쓴 품목명 예시" in msg and "같은 자리에" in msg
+    ex = msg.split("이 거래처가 예전에 쓴 품목명 예시")[1].split("같은 거래처 비슷한")[0]
+    assert ex.count(AIRVAC) == 1 and ex.count("큰 진공펌프 하우징호닝(수리품)") == 1   # 중복 제거
+    # 시트에 조도·각도·메시가 없으면 AI가 예시대로 써도 빼고, 나열 양식이라 메모(급함)는 괄호 없이
+    assert got.text == "수리품호닝 급함" and got.method == "AI"
+
+
+def test_recent_items_limit_and_dedupe():
+    hist = idx(*[ln(i, "2026-11-01", f"케이스 QL{i % 25}", "", 50.0) for i in range(60)])
+    got = it.recent_items(hist, "가사", REG, CUT)
+    assert len(got) == 20 and len({g.item for g in got}) == 20
+
+
+def test_no_examples_no_cylinder_word_neutral_default(tmp_path):
+    assert it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None).text == "호닝 임가공"
+    fake = FakeAI("시린더호닝")
+    got = it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, writer(tmp_path, fake))
+    assert got.text == "호닝 임가공"                                        # AI가 '시린더'를 써도 근거 없으면 바꿈
+    assert "[기본 공정명] 호닝 임가공" in user_msg(fake)
+    assert "시린더" not in fake.calls[-1]["system"] and "실린더 내경" not in fake.calls[-1]["system"]
+
+
+@pytest.mark.parametrize("d,want", [("라이너", "라이너 호닝"), ("LINER", "라이너 호닝"),
+                                    ("실린더", "실린더 호닝"), ("CYLINDER", "실린더 호닝")])
+def test_liner_or_cylinder_word_on_sheet(d, want):
+    got = it.compose(row(d=d, e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None)
+    assert got.text.startswith(want)
+
+
+def test_cylinder_kept_when_client_history_has_it(tmp_path):
+    hist = idx(ln(1, "2026-10-01", "시린더호닝(막힘)", "Ø80 / 400", 80.0, 400))
+    got = it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), hist, CUT, writer(tmp_path, FakeAI("시린더호닝")))
+    assert got.text == "시린더호닝"
+
+
+def test_memo_terms_in_parens():
+    got = it.compose(row(d="SUS 막힘 긴급", e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None)
+    assert got.text == "호닝 임가공 (SUS, 막힘, 긴급)"
+    got = it.compose(row(d="수리품 #120 Ra1.3~1.4 해칭각도 60", e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None)
+    assert got.text == "수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)"
+    got = it.compose(row(d="인코넬 관통 샘플 2차", e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None)
+    assert got.text == "호닝 임가공 (인코넬, 관통, 샘플, 2차)"
+
+
+def test_memo_terms_added_to_ai_answer(tmp_path):
+    fake = FakeAI("케이스 호닝")
+    got = it.compose(row(d="케이스 SUS304 막힘", q="긴급", e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT,
+                     writer(tmp_path, fake))
+    assert got.text == "케이스 호닝 (SUS304, 막힘, 긴급)"
+    assert "[괄호 병기: SUS304, 막힘, 긴급]" in user_msg(fake)
+
+
+@pytest.mark.parametrize("d,gone", [
+    ("SUS 막힘 // 긴급", "긴급"),                          # // 뒤
+    ("SUS 막힘 명세표에 쓰지 말 것 샘플", "샘플"),
+    ("SUS 막힘\ntolong segera dicoba", "segera"),           # 인도네시아어 구간
+])
+def test_memo_terms_exclusions_kept(d, gone):
+    got = it.compose(row(d=d, e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, None)
+    assert got.text == "호닝 임가공 (SUS, 막힘)" and gone not in got.text
+
+
+def test_memo_terms_skip_difficulty_dims_qty():
+    nature, cond = it.memo_terms("SUS 난이도 상급 Ø50 +0~0.05 / 300 / 2개 Ra0.4")
+    assert (nature, cond) == ([], ["SUS", "Ra0.4"])
+
+
+def test_ra_range_not_stripped_as_tolerance():
+    # v3 버그: 'Ra1.3~1.4' 의 '3~1.4' 를 공차로 보고 지워 'Ra1.' 이 됨
+    assert it.strip_dims("케이스호닝 조도Ra1.3~1.4 해칭각도60") == "케이스호닝 조도Ra1.3~1.4 해칭각도60"
+    assert it.strip_dims("시린더호닝 +0~+0.05") == "시린더호닝"
+
+
+def test_similar_requires_same_words():
+    hist = airvac_hist()
+    assert it.similar_history(hist, "에어베큠서비스", REG, "수리품 Ra1.3", CUT) is not None
+    assert it.similar_history(hist, "에어베큠서비스", REG, "신품 Ra1.3", CUT) is None          # 낱말 다름
+    assert it.similar_history(hist, "에어베큠서비스", REG, "Ø150 / 1개", CUT) is None          # 과거엔 수리품
+
+
+def test_client_standard_name_kept_whole():
+    # 같은 품목명 3번 이상 = 거래처 표준 품목명 → 시트에 '#120'만 있어도 양식째 (조도·각도는 과거 값, 시트에 있으면 그 값)
+    hist = idx(*[ln(i, f"2026-{m:02d}-01", AIRVAC, "Ø180", 180.0, client="에어베큠서비스", lo=None, hi=None)
+                 for i, m in ((1, 7), (2, 8), (3, 9))])
+    got = it.compose(row(e="#120  Ø180 / 4개", client="에어베큠서비스"), hist, CUT, None)
+    assert (got.text, got.method) == (AIRVAC, "이력")
+    got = it.compose(row(e="#120 Ra1.5~1.6 Ø150 / 4개", client="에어베큠서비스"), hist, CUT, None)   # 새 구경 → 비슷한 품목
+    assert (got.text, got.method) == ("수리품호닝#120 조도Ra1.5~1.6 해칭각도60", "유사이력")
+    got = it.compose(row(d="신품", e="Ø150 / 1개", client="에어베큠서비스"), hist, CUT, None)      # 낱말이 다르면 아님
+    assert got.method == "기본" and "신품" in got.text
+
+
+@pytest.mark.parametrize("item", ["시린더호닝", "막힘 시린더호닝", "수리품 시린더호닝", "2HOLE SUS 시린더호닝"])
+def test_old_default_history_not_used(item, tmp_path):
+    # 옛 기본 품목명(에이전트가 발행해 이력으로 돌아온 글)은 동일품·예시·실린더 근거로 안 씀
+    hist = idx(ln(1, "2026-12-17", item, "Ø145 +0~+0.03", 145.0, None, lo=0.0, hi=0.03),
+               ln(2, "2026-10-01", "케이스 호닝 TG100 QL100", "Ø100", 100.0))
+    fake = FakeAI("케이스 호닝")
+    got = it.compose(row(e="Ø145 +0~+0.03 / 2개"), hist, CUT, writer(tmp_path, fake))
+    assert got.method == "AI" and got.text == "케이스 호닝"
+    assert f"- {item}\n" not in user_msg(fake) and f"| {item} |" not in user_msg(fake)
+
+
+def test_ordinal_word_not_split():
+    assert it.sheet_words("2차호닝 TG800C Ø546") == ["2차호닝"]
+
+
+def test_dims_only_parens_removed():
+    assert it.strip_dims("수리품 면작업 (+0. / 380) 작업") == "수리품 면작업 작업"
+    assert it.strip_dims("진공펌프케이스 호닝 해칭각도60(120)") == "진공펌프케이스 호닝 해칭각도60(120)"
+
+
+@pytest.mark.parametrize("answer,want", [
+    ("수리품 실린더 호닝 (막힘형) 면작업", "수리품 면작업"),                   # 지어낸 '막힘형' + 면작업 행의 '실린더 호닝'
+    ("수리품 면작업 호닝 (면 0.1 잡기)", "수리품 면작업"),
+])
+def test_ai_invented_words_dropped(tmp_path, answer, want):
+    hist = idx(ln(1, "2026-07-03", "시린더호닝 (막힘)", "Ø50", 50.0), ln(2, "2026-12-01", "수리품 막힘 면작업", "Ø60", 60.0))
+    got = it.compose(row(d="", e="수리품 면작업 Ø200+0.12 / 830 / 2개"), hist, CUT, writer(tmp_path, FakeAI(answer)))
+    assert got.text == want
+
+
+def test_ai_field_label_and_extra_base_dropped(tmp_path):
+    got = it.compose(row(d="6.8", e="Ø25.2 +0~+0.05 / 1000 / 6개"), idx(), CUT,
+                     writer(tmp_path, FakeAI("호닝 임가공 (이하 내경, 6.8 주요 메시지)")))
+    assert got.text == "호닝 임가공"
+    hist = idx(ln(1, "2026-10-01", "케이싱 열처리후2차호닝 TG640", "Ø640", 640.0, client="탑드릴"))
+    fake = FakeAI("2차호닝 TG800C (호닝 임가공)")
+    got = it.compose(row(e="2차호닝 TG800C Ø546+0.05 /1개", client="탑드릴"), hist, CUT, writer(tmp_path, fake))
+    assert got.text == "2차호닝 TG800C" and "[기본 공정명]" not in user_msg(fake)   # 예시가 있으면 기본 공정명 안 줌
+
+
+def test_ai_row_condition_must_be_on_this_row(tmp_path):
+    # '막힘형'은 거래처 과거 품목명에 있어도 이번 행 시트에 막힘이 없으면 뺌 (그때 행 조건)
+    hist = idx(ln(1, "2026-03-23", "시린더호닝(막힘형)호닝전-0.03", "Ø50", 50.0))
+    got = it.compose(row(d="현재0.1 면만잡을것", e="수리품 면작업 Ø200+0.12 / 830 / 2개"), hist, CUT,
+                     writer(tmp_path, FakeAI("수리품 면작업 (면 0.1, 막힘형)")))
+    assert "막힘" not in got.text and got.text.startswith("수리품 면작업")
+    assert "(면)" not in got.text
+
+
+def test_ai_duplicate_paren_items_dropped(tmp_path):
+    got = it.compose(row(e="수리품막힘 면작업 Ø275 / 2개"), idx(), CUT,
+                     writer(tmp_path, FakeAI("수리품 막힘 면작업 (수리품, 막힘)")))
+    assert got.text == "수리품 막힘 면작업"
+
+
+def test_ai_stray_numbers_dropped_angle_kept(tmp_path):
+    got = it.compose(row(d="작업하지말것 큰칫수0.2넘어서 작업취소", e="수리품 면작업 Ø100+0.  / 380 / 2개"), idx(), CUT,
+                     writer(tmp_path, FakeAI("수리품 면작업 (+0. / 0.2 시 작업취소, 2개)")))
+    assert "+0" not in got.text and "0.2" not in got.text and " 시 " not in got.text and "2개" not in got.text
+    got = it.compose(row(d="수리품 #120 Ra1.3~1.4 해칭각도 60", e="Ø50 / 300 / 2개"), idx(), CUT,
+                     writer(tmp_path, FakeAI("수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)")))
+    assert got.text == "수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)"
