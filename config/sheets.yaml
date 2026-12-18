@@ -298,7 +298,7 @@ sheets:
 
 # 성적서(호닝 검사 보고서) — cert/ 패키지. 현장 양식 스캔 → 읽기 → 제출용 PDF. 재시작해야 반영
 cert:
-  enabled: false                  # true: 에이전트가 바퀴마다 inbox 감시. 먼저 'agent.py cert read <파일>' 로 정확도 확인
+  enabled: true                # true: 에이전트가 바퀴마다 inbox 감시. 먼저 'agent.py cert read <파일>' 로 정확도 확인
   inbox: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\현장성적서'   # 처리한 원본 → 처리됨\YYYY-MM\, 실패 → 확인필요\
   done: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\완료성적서'
   blank_dir: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\빈성적서'   # 현장용 빈 양식: 에이전트 시작·cert blank 때 최신으로, 옛 버전 → 이전버전\. enabled 와 상관없음, "" 면 끔

@@ -1305,12 +1305,13 @@ def test_watch_db_failure_restores_original(env, blanks, monkeypatch):
 
 
 def test_watch_disabled_touches_nothing(env):
-    env.cfg["cert"]["enabled"] = False
+    env.cfg["cert"]["enabled"] = False                 # 실제 설정 파일의 enabled 와 상관없이 꺼진 상태를 직접 검사
     w = env.watch([])
     (env.inbox / "x.pdf").write_bytes(b"x")
     assert w.tick() is None and not w.seen
+    assert (env.inbox / "x.pdf").exists() and not env.done.exists() and not env.sms and not env.fake.calls
     real = watcher.load_config()["cert"]
-    assert real["enabled"] is False and real["auto_print"] is False
+    assert real["auto_print"] is False
     assert real["model"] == "claude-haiku-5-5" and real["fallback"] == "claude-sonnet-5-5"
 
 
