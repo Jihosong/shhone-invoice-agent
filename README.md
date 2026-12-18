@@ -591,7 +591,8 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
   그 종이는 괄호·Tolerance 줄 글꼴 폭도 달라 P·H·T 는 칸 위치 `<종류>-v0.json` 을 씀 (읽기 전용).
 - 감시(`config/sheets.yaml` `cert.enabled: true`, 기본 꺼짐): 현장성적서 폴더의 PDF/JPG/PNG 를 한 번에 한 파일. 원본은 `처리됨\YYYY-MM`,
   사람이 봐야 하면 `확인필요`. 결과는 완료성적서에 `<거래처>_<검사일>_<ReportNo>[_확인필요].pdf` 와 `…_검토.jpg`, 문자 1통.
-- 읽기: 코너마크 4개로 정렬 → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
+- 읽기: 코너마크 4개로 정렬 → QR 찾기 무늬가 양식 정위치(일반 오른쪽 아래, 태승·신명 그림 옆 오른쪽 위)에 오도록 방향을 바로 세움
+  (거꾸로 180°·가로 90°/270° 스캔도, QR 글자를 못 읽어도 위치로) → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
   기록 `logs/ai_calls.jsonl` source=cert_read, 하루 500회까지. 스캔할 때 네 귀퉁이 검은 표시가 잘리면 `[정렬 실패]`.
 - 수신(기본 양식 A·AC 손글씨, `cert/clients.py`): AI 에 후보(단골 목록 `config/cert_clients.yaml` → 임가공·호닝파이프 당월 탭 거래처)를 같이 보내
   읽은 글자와 고른 후보를 둘 다 받고, 읽은 글자를 ⓪ 거의 그대로 쓴 이름(전체 clients·별칭·당월 탭 0.92) ① 단골 0.75 ② 당월 탭 0.80

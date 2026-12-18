@@ -446,6 +446,48 @@ def test_align_qr_and_crops(blanks, kind, angle, scale, turn):
         assert abs(xs.mean() / align.PX - 4.5) < 0.3 and abs(ys.mean() / align.PX - 4.5) < 0.3
 
 
+@pytest.mark.parametrize("kind", list(forms.KINDS))
+def test_four_orientations_give_same_page(blanks, kind):
+    """바로·90°·180°·270° 스캔 → QR 위치로 방향을 바로 세워 같은 쪽·같은 칸."""
+    lay = forms.load_layout(kind)
+    ids = [k for k, f in lay["fields"].items() if "fixed" not in f]
+    cells = {k: "0.57" for k in ids[1::3]}
+    got = []
+    for turn in range(4):
+        al = align.align(scan(blanks, kind, cells, 0.7, 1.0, turn))
+        ink = {k for k in ids if align.ink_mm2(al.img, lay["fields"][k]["rect"], lay["fields"][k]["border"], lay["qr"]) >= INK_MIN}
+        got.append(((al.kind, al.version), ink, cv2.cvtColor(al.img, cv2.COLOR_BGR2GRAY).astype(int)))
+        assert align.qr_finders(al.img) == 3
+    for g in got[1:]:
+        assert g[:2] == got[0][:2] == ((kind, forms.versions(kind)[-1]), set(cells))
+        assert np.abs(g[2] - got[0][2]).mean() < 3                       # 거의 같은 그림
+
+
+@pytest.mark.parametrize("kind,pages", [("H", [{**HH, **h_rows(3)}]), ("T", [t_page(n=3, r1_tag="#1")])])
+def test_four_orientations_read_same_values(tmp_path, blanks, kind, pages):
+    out = []
+    for turn in range(4):
+        path = save_pdf(tmp_path / f"s{turn}.pdf", [scan(blanks, kind, pages[0], -0.8, 0.99, turn)])
+        v, _ = vis(tmp_path, pages)
+        (r,) = reader.read_file(path, v, master(*MASTER), [])
+        out.append((r.kind, r.client, r.pages, r.checks))
+    assert out[1:] == out[:1] * 3
+
+
+def test_orientation_from_qr_position_even_if_unreadable(blanks):
+    """QR 글자는 못 읽어도(가운데가 지워짐) 찾기 무늬 위치로 방향은 정함 → 바로 선 쪽이 첫 후보."""
+    a = blanks["H"].copy()
+    x, t, w, h = (int(v * align.PX) for v in forms.load_layout("H")["qr"])
+    a[t + h // 2 - 25:t + h // 2 + 25, x + w // 2 - 25:x + w // 2 + 25] = 255    # 찾기 무늬(세 모서리)는 남김
+    upright = align.warp(a, align.find_marks(a))
+    for turn in (1, 2, 3):
+        b = np.rot90(a, turn).copy()
+        first = align.orient(b, align.find_marks(b))[0]
+        assert align.qr_finders(first) == 3
+        assert np.abs(cv2.cvtColor(first, cv2.COLOR_BGR2GRAY).astype(int)
+                      - cv2.cvtColor(upright, cv2.COLOR_BGR2GRAY).astype(int)).mean() < 3
+
+
 def test_perspective_is_corrected(blanks):
     a = scan(blanks, "M", {"X_A": "+0.02"})
     h, w = a.shape[:2]

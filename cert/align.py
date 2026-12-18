@@ -144,7 +144,7 @@ def _decode(img: np.ndarray) -> str:
 def read_qr(page: np.ndarray) -> str:
     """보정한 쪽의 QR 자리(아래 오른쪽, 태승 그림 띠 — v3 부터 조금 위) → 글자. 없으면 ''."""
     for x, t in QR_SPOTS:
-        a = page[int((t - 3) * PX):int((t + 17) * PX), int((x - 3) * PX):int((x + 17) * PX)]
+        a = _spot(page, x, t)
         if a.size and (text := _decode(a) or _decode(cv2.resize(a, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))):
             return text
     return ""
@@ -187,16 +187,64 @@ def _checked(page: np.ndarray, kind: str, version: str) -> Aligned:
                    f"QR 은 {kind}-{version} 인데 종이는 {real} 양식 · 종이대로 읽음 (QR 이 잘못 찍힌 시안 인쇄본)")
 
 
+def _spot(page: np.ndarray, x: float, t: float) -> np.ndarray:
+    return page[int((t - 3) * PX):int((t + 17) * PX), int((x - 3) * PX):int((x + 17) * PX)]
+
+
+def qr_finders(page: np.ndarray) -> int:
+    """보정한 쪽의 QR 정위치(일반 양식 오른쪽 아래, 태승·신명 그림 띠 오른쪽 위)에 보이는 QR 찾기 무늬(겹친 정사각형
+    3겹) 수 — 자리마다 센 것 중 큰 값 (0~3). 글자를 읽지 않으므로 흐려도 위치는 앎."""
+    best = 0
+    for x, t in QR_SPOTS:
+        a = _spot(page, x, t)
+        if not a.size:
+            continue
+        g = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+        _, bw = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        cs, hier = cv2.findContours(bw, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            continue
+        hier = hier[0]
+        found = []
+        for i, c in enumerate(cs):
+            kid = hier[i][2]
+            grand = hier[kid][2] if kid >= 0 else -1
+            if grand < 0:
+                continue
+            x0, y0, w, h = cv2.boundingRect(c)
+            outer, inner = cv2.contourArea(c), cv2.contourArea(cs[grand])
+            if not (1.5 * PX < w < 8 * PX and 0.8 < w / h < 1.25 and inner > 0 and 3 < outer / inner < 12):
+                continue
+            cx, cy = x0 + w / 2, y0 + h / 2
+            if all(abs(cx - fx) > w / 2 or abs(cy - fy) > h / 2 for fx, fy in found):
+                found.append((cx, cy))
+        best = max(best, min(3, len(found)))
+    return best
+
+
+def orient(img: np.ndarray, quad: np.ndarray) -> list[np.ndarray]:
+    """코너마크로 보정한 쪽들을 방향 후보 순으로. 코너마크는 네 모서리가 똑같아 방향을 모르므로, 0·90·180·270° 중
+    QR 이 양식의 정위치에 오는 쪽이 앞 (반대편에 있으면 180°, 가로 스캔이면 90°/270° 돌린 것). 세로·가로는 마크
+    사각형 모양으로 먼저 고르고, 그 둘에 QR 이 안 보이면 나머지 둘도 봄."""
+    sides = [np.linalg.norm(quad[(i + 1) % 4] - quad[i]) for i in range(4)]
+    turns = (0, 2, 1, 3) if sides[1] > sides[0] else (1, 3, 0, 2)      # 세로로 섰으면 0·180° 먼저, 누웠으면 90·270°
+    seen: list[tuple[int, int, np.ndarray]] = []
+    for i, k in enumerate(turns):
+        page = warp(img, np.roll(quad, -k, axis=0))
+        seen.append((qr_finders(page), -i, page))
+        if i == 1 and max(n for n, _, _ in seen) >= 2:
+            break
+    seen.sort(key=lambda s: (s[0], s[1]), reverse=True)
+    return [page for _, _, page in seen]
+
+
 def align(img: np.ndarray) -> Aligned:
-    """한 쪽 정렬 + 양식 판별. 코너마크는 네 모서리가 똑같아 방향(0·90·180·270°)은 QR 이 읽히는 쪽으로 정함."""
+    """한 쪽 정렬 + 방향 바로 세우기 + 양식 판별 (QR 위치로 방향 → QR 글자로 종류)."""
     quad = find_marks(img)
     if quad is None:
         raise CertError("[정렬 실패] 코너마크 4개를 못 찾음")
-    sides = [np.linalg.norm(quad[(i + 1) % 4] - quad[i]) for i in range(4)]
-    turns = (0, 2) if sides[1] > sides[0] else (1, 3)      # 세로로 섰으면 0·180°, 누웠으면 90·270°
     other = ""
-    for k in turns:
-        page = warp(img, np.roll(quad, -k, axis=0))
+    for page in orient(img, quad):
         text = read_qr(page)
         m = QR_RE.search(text)
         if m and m.group(1) in forms.KINDS:
