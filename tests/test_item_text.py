@@ -482,7 +482,7 @@ def test_history_unsure_tail_goes_to_haiku(tmp_path):
     assert it.history_notes("케이스 호닝치수43.2", "")[1] == ["호닝치수43.2"]
     fake = FakeAI("케이스")
     got = it.compose(row(e="Ø43 +0~0.05 / 100 / 2개"), hist, CUT, writer(tmp_path, fake))
-    assert got.text == "케이스" and got.method == "이력" and len(fake.calls) == 1
+    assert got.text == "케이스 호닝" and got.method == "이력" and len(fake.calls) == 1   # 품명만 → ' 호닝'(v4)
     assert "호닝치수43.2" in user_msg(fake)
     # AI가 글을 더하거나 바꾸면 안 씀 → 규칙 결과(그대로)
     got = it.compose(row(e="Ø43 +0~0.05 / 100 / 2개"), hist, CUT, writer(tmp_path, FakeAI("케이스 새로운글")))
@@ -927,3 +927,71 @@ def test_ai_stray_numbers_dropped_angle_kept(tmp_path):
     got = it.compose(row(d="수리품 #120 Ra1.3~1.4 해칭각도 60", e="Ø50 / 300 / 2개"), idx(), CUT,
                      writer(tmp_path, FakeAI("수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)")))
     assert got.text == "수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)"
+
+
+
+# ---------------------------------------------------------------- v4 보완: 작업 지시 구간 제외 · 품명만이면 ' 호닝'
+@pytest.mark.parametrize("text,want", [
+    ("현재0.1 면만잡을것", ""),
+    ("작업하지말것 큰칫수0.2넘어서 작업취소", ""),
+    ("호닝전 칫수공차확인 부탁함짱구0.1 작은부위-0,1~-0.14", ""),
+    ("면작업 단차까지275파이부분", ""),
+    ("천천히 해 주세요, 막힘 형상", "막힘 형상"),
+    ("SUS 주의 / 샘플", "샘플"),
+    ("막힘 형상", "막힘 형상"),
+])
+def test_strip_instructions(text, want):
+    assert it.strip_instructions(text) == want
+
+
+def test_instruction_segment_dropped_conditions_kept(tmp_path):
+    # 소연정밀 169: '단차까지275파이부분' 구간은 빼되 조건 낱말 '단차'는 괄호로
+    fake = FakeAI("수리품 막힘 면작업 단차 파이부분")
+    got = it.compose(row(d="면작업 단차까지275파이부분", e="수리품막힘  면작업 Ø275+0. /  / 2개"), idx(), CUT,
+                     writer(tmp_path, fake))
+    assert got.text == "수리품 막힘 면작업 (단차)"
+    assert "파이부분" not in user_msg(fake)
+    # AI 없어도 같은 규칙
+    got = it.compose(row(d="현재0.1 면만잡을것", e="수리품 면작업 Ø200+0.12 / 830 / 2개"), idx(), CUT, None)
+    assert got.text == "수리품 면작업"
+
+
+def test_instruction_tail_dropped_from_ai_answer(tmp_path):
+    # 탑드릴 165
+    fake = FakeAI("2차호닝 TG800C (호닝전 칫수공차확인) 부탁함짱구 작은부위")
+    got = it.compose(row(d="호닝전 칫수공차확인 부탁함짱구0.1 작은부위-0,1~-0.14", e="2차호닝  TG800C Ø546+0.05 /1개",
+                         client="탑드릴"), idx(), CUT, writer(tmp_path, fake))
+    assert got.text == "2차호닝 TG800C"
+
+
+@pytest.mark.parametrize("name,want", [
+    ("케이스", "케이스 호닝"), ("라이너", "라이너 호닝"), ("케이스 (SUS)", "케이스 호닝 (SUS)"),
+    ("호닝 임가공", "호닝 임가공"), ("수리품 면작업", "수리품 면작업"), ("1차원통연마", "1차원통연마"),
+    ("케이스 TG125 QL125", "케이스 TG125 QL125"), ("A84400038-003", "A84400038-003"),
+])
+def test_add_process(name, want):
+    assert it.add_process(name) == want
+
+
+def test_name_only_gets_honing(tmp_path):
+    got = it.compose(row(e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, writer(tmp_path, FakeAI("케이스")))
+    assert got.text in ("호닝 임가공", "케이스 호닝")   # '케이스'는 근거 없으면 빠짐 → 기본
+    got = it.compose(row(d="케이스", e="Ø50 +0~0.05 / 300 / 2개"), idx(), CUT, writer(tmp_path, FakeAI("케이스")))
+    assert got.text == "케이스 호닝"
+
+
+@pytest.mark.parametrize("answer,want", [
+    ("수리품 호닝 (막힘, 면작업)", "수리품 면작업 (막힘, 단차)"),
+    ("수리품 막힘 면작업 단차 파이부분", "수리품 막힘 면작업 (단차)"),
+])
+def test_face_work_out_of_parens_and_compound_word(tmp_path, answer, want):
+    # 면작업이 괄호 속에만 있으면 밖으로, E의 '수리품막힘'은 수리품·막힘이 따로 있으면 다시 안 붙임
+    got = it.compose(row(d="면작업 단차까지275파이부분", e="수리품막힘  면작업 Ø275+0. /  / 2개"), idx(), CUT,
+                     writer(tmp_path, FakeAI(answer)))
+    assert got.text == want
+
+
+def test_face_work_drops_ai_honing(tmp_path):
+    got = it.compose(row(d="작업하지말것 큰칫수0.2넘어서 작업취소", e="수리품 면작업 Ø100+0.  / 380 / 2개"), idx(), CUT,
+                     writer(tmp_path, FakeAI("수리품 호닝 임가공 (면작업, Ø100+0)")))
+    assert got.text == "수리품 면작업"

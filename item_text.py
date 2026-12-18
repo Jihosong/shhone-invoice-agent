@@ -29,6 +29,9 @@ Y 내용 = 품목명만. 다품목은 E의 품목 순서대로 SEP(' + ')로 잇
   것)은 동일품·예시·근거로 안 씀 (old_default).
 사람 메모 괄호 병기: D·E·Q의 품목 성격(수리품·신품·재생)과 조건(재질·막힘·관통·긴급·샘플·1차/2차·메시·조도·해칭각도)은
   '수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)'. 거래처 예시가 괄호 없이 나열하는 양식이면 공백으로 (list_style).
+작업 지시 구간: D·E·Q에서 '~할것·~하지 말것·~주세요·부탁·확인·현재·우선·먼저·까지·~만' 같은 지시·당부 구간은 통째로 뺌
+  (strip_instructions). 그 속 조건 낱말(단차·막힘 …)은 괄호 병기로 남음.
+품명만 남으면 ' 호닝' (add_process): '케이스' → '케이스 호닝'. 호닝·연마·면작업·임가공이 있거나 품번·숫자가 들면 그대로.
 길이: 품목명 NAME_MAX(80)자, 규격 SPEC_MAX(58)자 (과거 실사용 최대). 넘치면 괄호 특이사항부터 빼서 적요로.
 """
 from __future__ import annotations
@@ -579,11 +582,28 @@ def dedupe_parens(name: str) -> str:
     return _tidy(re.sub(r"\(([^()]*)\)", fix, name or ""))
 
 
+_PROCESS_RE = re.compile(r"호닝|연마|면작업|임가공")
+
+
+def add_process(name: str) -> str:
+    """품명 낱말만 남은 품목명에 ' 호닝' ('케이스' → '케이스 호닝', '라이너' → '라이너 호닝'). 이미 호닝·연마·면작업·임가공이
+    있거나, 품번·숫자가 든 이름(거래처 품번 양식 'A84400038-003', '케이스 TG125 QL125')은 그대로. 괄호 앞에 붙임."""
+    m = re.match(r"([^()]*?)\s*(\(.*)?$", name or "")
+    main, tail = m.group(1).strip(), (m.group(2) or "")
+    if not main or _PROCESS_RE.search(name) or re.search(r"\d", main) or not re.search(r"[가-힣A-Za-z]", main):
+        return name
+    return f"{main} 호닝 {tail}".strip()
+
+
 def drop_extra_base(name: str, base: str = BASE_NEUTRAL) -> str:
     """'2차호닝 TG800C (호닝 임가공)'처럼 이미 호닝·면작업이 있는데 붙은 '호닝 임가공' 조각을 뺌.
     면작업 행이면 AI가 붙인 '실린더 호닝'·'호닝'도 뺌 (면작업은 호닝이 아님)."""
     if base == "면작업" and "면작업" in (name or ""):
         name = _tidy(re.sub(r"(?:(?:실린더|시린더)\s*)?호닝(?:\s*임가공)?(?![가-힣])|(?:실린더|시린더)(?![가-힣])", " ", name))
+        m = re.match(r"([^()]*)(\(.*)$", name)
+        if m and "면작업" not in m.group(1):   # 괄호 속 '(막힘, 면작업)' → 공정명이니 밖으로: '수리품 면작업 (막힘)'
+            inner = re.sub(r"\s*,?\s*면작업\s*,?\s*", ", ", m.group(2)).replace("(, ", "(").replace(", )", ")")
+            name = _tidy(re.sub(r"\(\s*,?\s*\)", "", f"{m.group(1).strip()} 면작업 {inner}"))
     if BASE_NEUTRAL not in (name or ""):
         return name
     rest = name.replace(BASE_NEUTRAL, " ")
@@ -601,7 +621,7 @@ _COND_TERMS = [
     (r"(?<![A-Za-z])(SUS|STS)\s*(\d{3}L?)?(?![A-Za-z])", lambda m: m.group(1).upper() + (m.group(2) or "")),
     (r"인코넬|INCONEL", "인코넬"), (r"하스텔로이|HASTELLOY", "하스텔로이"), (r"티타늄", "티타늄"),
     (r"알루미늄|알미늄", "알미늄"), (r"주물", "주물"), (r"황동|신주", "황동"),
-    (r"막힘|막힌", "막힘"), (r"관통", "관통"), (r"긴급|급함|급건", lambda m: m.group(0)), (r"샘플", "샘플"),
+    (r"막힘|막힌", "막힘"), (r"관통", "관통"), (r"긴급|급함|급건", lambda m: m.group(0)), (r"샘플", "샘플"), (r"단차", "단차"),
     (r"사각", "사각"), (r"용접", "용접"), (r"도금", "도금"), (r"딥홀", "딥홀"),
     (r"열처리\s*후\s*2\s*차", "열처리후 2차"), (r"열처리", "열처리"), (r"(?<![\d.])([1-9])\s*차(?![가-힣])", lambda m: f"{m.group(1)}차"),
     (r"불량품", "불량품"), (r"(?<![불])양품", "양품"), (r"재작업", "재작업"),
@@ -898,9 +918,38 @@ _STOP_WORDS = frozenset({
     "메시", "메쉬", "조도"})   # 메시·조도는 '#120'·'Ra…' 값으로 들어감 (괄호 병기)   # 난이도는 F열(작업자 배정용) — 품목명에 안 씀
 
 
+# ---------------------------------------------------------------- 작업 지시 구간 (v4)
+# D·E·Q에서 작업자에게 하는 지시·당부 구간(줄바꿈·쉼표·/·;·괄호로 나뉜)은 품목명에 안 씀. 서술·명령 어미로 끝나거나
+# 지시 낱말을 포함하면 그 구간 전체. 구간 속 조건·속성 낱말(수리품·SUS·막힘·단차·#120·Ra …)은 괄호 병기(memo_terms)가
+# 원문에서 따로 찾으므로 남음. 예) '현재0.1 면만잡을것', '호닝전 칫수공차확인 부탁함짱구0.1', '면작업 단차까지275파이부분'.
+_INSTR_SEG_RE = re.compile(r"(?:[^\n,/;·()\[\]（）]|,(?=\d))+")   # '-0,1' 소수점 쉼표는 구간을 안 나눔
+_INSTR_RE = re.compile(
+    r"(?:할|말|잡을|맞출|볼|하지\s*말)\s*것|주세요|하세요|해\s*주|부탁|확인|바람|바랍니다|요망|주의|현재|우선|먼저|까지"
+    r"|(?<=[가-힣])만(?=\s|$|잡|하|해|작업|가공|호닝|연마)")
+
+
+def instruction_segments(text) -> list[str]:
+    """작업 지시로 볼 구간들."""
+    return [m.group(0).strip() for m in _INSTR_SEG_RE.finditer(str(text or "")) if _INSTR_RE.search(m.group(0))]
+
+
+def strip_instructions(text) -> str:
+    """작업 지시 구간을 통째로 뺀 글 (빈 괄호·구분자 정리)."""
+    s = str(text or "")
+    for m in reversed(list(_INSTR_SEG_RE.finditer(s))):
+        if _INSTR_RE.search(m.group(0)):
+            s = s[:m.start()] + " " + s[m.end():]
+    s = re.sub(r"[(\[]\s*[)\]]", "", s)
+    s = re.sub(r"\s*([/,;·])\s*(?:[/,;·]\s*)+", r" \1 ", s)
+    return re.sub(r"[ \t]{2,}", " ", s).strip(" ,/;·")
+
+
+_COMPOUND_PARTS = ("수리품", "신품", "재생", "막힘", "관통", "긴급", "샘플", "단차", "면작업", "호닝", "사각", "용접", "열처리")
+
+
 def sheet_words(text: str, path: Path | None = None, ok: frozenset = frozenset()) -> list[str]:
-    """명세표에 나가도 되는 시트 글(제외 규칙 적용 뒤)의 한국어 낱말 (조사 뗌, 순서 유지·중복 없음)."""
-    s = strip_foreign(strip_reasons(strip_private(text)), path, ok)
+    """명세표에 나가도 되는 시트 글(제외 규칙·작업 지시 구간 적용 뒤)의 한국어 낱말 (조사 뗌, 순서 유지·중복 없음)."""
+    s = strip_instructions(strip_foreign(strip_reasons(strip_private(text)), path, ok))
     s = re.sub(r"\d+\s*개", " ", s)
     out: list[str] = []
     for w in re.findall(r"(?<![\d.])[1-9]차[가-힣]*|[가-힣]+", s):   # '2차호닝'은 숫자째 ('차호닝' 조각 안 남김)
@@ -919,7 +968,11 @@ def _word_present(word: str, name: str) -> bool:
     for kw, pat in ROW_KEYWORDS:   # '막힌' ↔ '(막힘)' 같은 키워드 변형
         if re.fullmatch(pat, word) and _has_keyword(name, kw):
             return True
-    return False
+    rest = word   # '수리품막힘' ↔ '수리품 … (막힘)' — 붙여 쓴 성격·조건 낱말이 따로따로 다 있음
+    for part in sorted(_COMPOUND_PARTS, key=len, reverse=True):
+        if part in rest and part in c:
+            rest = rest.replace(part, "")
+    return not rest
 
 
 def keep_sheet_words(names: list[str], own: list[list[str]], common: list[str]) -> list[str]:
@@ -1109,6 +1162,7 @@ SYSTEM = """너는 호닝(내경 연마) 임가공 업체 거래명세표의 '�
 7. [괄호 병기]로 주어진 품목 성격·조건(수리품·신품·재생·재질·막힘·관통·긴급·샘플·1차/2차·메시·조도·해칭각도)은
    품목명 뒤 괄호에 쉼표로 넣는다: '수리품 호닝 (#120, Ra1.3~1.4, 해칭각도 60)'. 품목 성격(수리품·신품·재생)은 이름 앞에 써도 된다.
    단 과거 예시가 괄호 없이 나열하는 양식이면 그 양식대로: '수리품호닝#120 조도Ra1.3~1.4 해칭각도60'.
+   품목 글(E)에 품명처럼 적힌 낱말은 그 순서대로 이름에 둔다 (예: '수리품막힘 면작업' → '수리품 막힘 면작업').
    괄호에는 [괄호 병기]·[추가 공정] 낱말만 넣는다. 시트·과거 품목명에 없는 낱말을 지어내거나 풀어 쓰지 않는다.
    작업자 지시·주의와 인도네시아어는 넣지 않는다. 칸 이름(주요 메시지·물품 세부 정보 등)은 쓰지 않는다.
 8. 단가 산정 이유(동결·할인·인상·유사품·견적·금액)는 절대 쓰지 않는다.
@@ -1119,7 +1173,7 @@ def build_message(row: RowText, parts: list, fixed: dict, refs: list, path: Path
                   dims_ok: bool = False, ok: frozenset = frozenset(), examples: list | None = None,
                   base: str = BASE_NEUTRAL, terms: list | None = None) -> str:
     def clean(t):
-        return strip_foreign(strip_private(t), path, ok)
+        return strip_instructions(strip_foreign(strip_private(t), path, ok))
 
     n = len(parts)
     lines = [f"거래처: {row.client or '(미등록)'}", f"품목 수: {n}"]
@@ -1347,7 +1401,8 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
     refs = history_refs(index, row.client, row.reg_no, parts, cutoff)
     past = [ln.item for ln in examples] + [ln.item for ln in refs] + exact_items
     dims_ok = uses_dims(exact_items + [ln.item for ln in refs])   # 거래처 양식이 품목명에 치수를 씀
-    evidence = " ".join([sheet, *past])
+    # 근거 = 작업 지시 구간 뺀 시트 + 과거 품목명. 지시 구간 속 조건 낱말은 AI 글에서 빠졌다가 괄호 병기(add_terms)로 들어감
+    evidence = " ".join([strip_instructions(term_text(t, path, ok)) for t in (row.d, row.e, row.q)] + past)
     base = base_name([term_text(t, path, ok) for t in (row.d, row.e, row.q)] + past)
     if "면작업" in term_text(sheet, path, ok):
         base = "면작업"
@@ -1388,11 +1443,11 @@ def compose(row: RowText, index=None, cutoff: date | None = None, ai: NameWriter
         out.append(clean_name(nm, ok) or clean_name(default_name(p, base, *terms[i]), ok) or base)
     # 검사: 시트 D·E·Q의 한국어 낱말이 (제외 규칙에 안 걸리면) 품목명에서 빠지지 않게 — 빠졌으면 끝에 다시 붙임
     own = [sheet_words(p.plain, path, ok) for p in parts]
-    common = [w for w in sheet_words(" ".join((row.d, row.e, row.q)), path, ok) if not any(w in o for o in own)]
+    common = [w for w in sheet_words("\n".join((row.d, row.e, row.q)), path, ok) if not any(w in o for o in own)]
     fixed_out = keep_sheet_words(out, own, common)
     if fixed_out != out:
         logger.info("품목명 시트 낱말 보충 거래처={} {!r} → {!r}", row.client or "-", SEP.join(out), SEP.join(fixed_out))
-    out = [clean_name(n, ok) for n in fixed_out]
+    out = [add_process(clean_name(n, ok)) for n in fixed_out]
     if ai is not None:
         out = lang_recheck(out, ai, ok, [t for p in parts for t in p.tokens], row.client, base)
     return Composed(SEP.join(out), out, method, src, refs, error)
