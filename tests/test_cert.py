@@ -792,6 +792,59 @@ def test_basic_form_client_matching(tmp_path, blanks):
     assert r.client == "대한정밀" and r.checks == ["수신"]            # 어느 단계도 안 맞음 → 가장 가까운 이름 + [확인]
 
 
+def test_measured_range_in_cells():
+    b = D("57.15")
+    for raw in ("+0.01~+0.03", "+0.03~+0.01", "0,01~0,03", "57.15+0.01~+0.03"):
+        assert values.dev_value(raw, b, "57.15", False).text == "+0.01~+0.03"
+        v = values.dev_value(raw, b, "57.15", True)
+        assert v.text == "Ø57.15 +0.01~+0.03" and v.nums == (D("0.01"), D("0.03")) and not v.problem  # Ø 는 한 번만
+    assert values.dev_value("0~0.03", b, "57.15", False).text == "+0~+0.03"
+    assert values.dev_value("58.15+0.01~+0.03", b, "57.15", True).problem       # 칸에 적은 기준값이 다름
+    assert values.dev_value("+0.01~+0.03", None, "", True).problem == "기준값 없음"
+    v = values.num_value("+0.03~+0.01")
+    assert v.text == "+0.01~+0.03" and v.nums == (D("0.01"), D("0.03")) and not v.problem
+    assert values.num_value("0,01~0,03").text == "+0.01~+0.03"
+    assert values.num_value("57.15+0.01~+0.03", b).text == "57.15 +0.01~+0.03"
+    assert values.num_value("-0.01~+0.04").nums == (D("-0.01"), D("0.04"))
+
+
+RANGE_PAGE = {**DATES, "client": "대한정밀", "item": "실린더", "spec": "Ø57.15 +0~+0.05", "qty": "3",
+              **{f"{ax}_{c}": "+0.01~+0.03" for ax in "XY" for c in "ABC"}, "ra": "0.1", "ang": "N/A"}
+
+
+def test_basic_form_range_cells_ra_and_na(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("A", RANGE_PAGE)])
+    p = r.pages[0]
+    assert not r.checks and p["qty"] == "3"
+    assert [p[f"{ax}_{c}"] for ax in "XY" for c in "ABC"] == ["+0.01~+0.03"] * 6
+    assert p["ra"] == "Ra 0.1" and p["ang"] == "N/A"
+    (r,), _ = read(tmp_path, blanks, [("A", {**RANGE_PAGE, "Y_B": "+0.03~+0.06", "X_C": "+0.02"})])
+    assert r.checks == ["B-Y"] and r.pages[0]["X_C"] == "+0.02"           # 한쪽이 공차 밖 → 그 칸만, 단일 값과 섞여도
+    (r,), _ = read(tmp_path, blanks, [("AC", {**RANGE_PAGE, "Y_B": "-0.01~+0.02", "ra": "0.2~0.1"})])
+    assert r.checks == ["B-Y"] and r.pages[0]["ra"] == "Ra 0.1~0.2"
+
+
+def test_basic_form_blank_ra_angle_become_na(tmp_path, blanks):
+    cells = without(RANGE_PAGE, "ra", "ang")
+    (r,), _ = read(tmp_path, blanks, [("AC", {**cells, "note": "Ra 0.1"})])
+    p = r.pages[0]
+    assert (p["ra"], p["ang"]) == ("N/A", "N/A") and not r.checks
+    assert p["note"] == "Ra 0.1"                                        # 비고는 비고에, 조도 칸은 덮어쓰지 않음
+    (r,), _ = read(tmp_path, blanks, [("A", {**cells, "ra": "Ra 0.4"})])
+    assert (r.pages[0]["ra"], r.pages[0]["ang"]) == ("Ra 0.4", "N/A") and not r.checks
+
+
+def test_mobase_range_cells_base_once(tmp_path, blanks):
+    cells = {**DATES, "client": "대한정밀", "spec": "Ø57.15 +0~+0.05", "qty": "3",
+             **{f"{ax}_{c}": "+0.01~+0.03" for ax in "XY" for c in "ABCD"}, "Y_D": "+0.02"}
+    (r,), _ = read(tmp_path, blanks, [("M", cells)])
+    p = r.pages[0]
+    assert p["X_A"] == "Ø57.15 +0.01~+0.03" and p["X_B"] == "+0.01~+0.03" and p["Y_D"] == "+0.02"
+    assert not r.checks and "ra" not in p and "ang" not in p
+    (r,), _ = read(tmp_path, blanks, [("M", {**cells, "X_D": "-0.01~+0.03"})])
+    assert r.checks == ["D-X"]
+
+
 CERT_MASTER = (*MASTER, "(주)킨텍코리아", "에스티엠(STM)", "에스티엠", "주식회사 시디피", "주식회사 정진에어로스페이스",
                "한화에어로스페이스(주)", "경두정밀", "(주)도남엔지니어링", "주식회사 신원엔지니어링", "신명하이텍(주)")
 

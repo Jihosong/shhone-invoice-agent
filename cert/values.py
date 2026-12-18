@@ -253,11 +253,38 @@ def split_dev(text, base: Decimal | None) -> tuple[Decimal | None, str, str]:
     return None, "", f"기준값 {plain(base)} 과 안 맞음"
 
 
+_DEV_RANGE_RE = re.compile(rf"^(?:Ø?({NUM})(?=[+|-]))?\|?([+-]?{NUM})~([+-]?{NUM})$")
+
+
+def dev_range(text, base: Decimal | None) -> tuple[Pair, str, str] | None:
+    """측정 칸의 범위 '+0.01~+0.03' (여러 개를 한 장으로 보고할 때) → (Pair, 칸에 적힌 기준값, 문제).
+    양 끝은 단일 값과 같은 규칙(split_dev)으로 편차가 됨. 범위 모양이 아니면 None."""
+    m = _DEV_RANGE_RE.match(tight(text).replace("±0", "0"))
+    if not m:
+        return None
+    own, a, b = m.groups()
+    if own and base is not None and dec(own) != base:
+        return None, own, f"기준값 {own} ≠ {plain(base)}"
+    (da, _, wa), (db, _, wb) = split_dev(a, base), split_dev(b, base)
+    if da is None or db is None:
+        return None, own or "", wa or wb
+    return pair("-" if da < 0 else "+", plain(abs(da)), "-" if db < 0 else "+", plain(abs(db))), own or "", ""
+
+
 def dev_value(text, base: Decimal | None, base_text: str, first: bool) -> Val:
-    """태승·모베이스·씨에스엠: A열 X축 첫 칸만 'Ø기준값 편차', 나머지는 편차만."""
+    """태승·모베이스·씨에스엠: A열 X축 첫 칸만 'Ø기준값 편차', 나머지는 편차만. 범위도 같음 ('Ø57.15 +0.01~+0.03')."""
     s = clean(text)
     if s in ("", NA):
         return Val(s)
+    if rng := dev_range(s, base):
+        p, own, why = rng
+        if p is None:
+            return Val(s, problem=why, base=own)
+        shown = p.text
+        if first:
+            b = base_text or own
+            shown, why = (f"Ø{b} {shown}", "") if b else (shown, "기준값 없음")
+        return Val(shown, (p.lo, p.hi), why, own)
     d, own, why = split_dev(s, base)
     if d is None or why:
         return Val(s, problem=why, base=own)             # 값은 쓴 그대로
@@ -284,6 +311,8 @@ def num_value(text, base: Decimal | None = None) -> Val:
     if "~" in t and (tol := parse_tol(t)).lo is not None:           # '+0~+0.05' 처럼 편차를 범위로 쓴 것
         bad = base is not None and tol.base is not None and tol.base != base
         shown, guessed = norm_tol(point(s), True)
+        if tol.base_text and not bad:                               # '57.15+0.01~+0.03' → '57.15 +0.01~+0.03'
+            shown = f"{'Ø' if t.startswith('Ø') else ''}{tol.base_text} {tol_show(tol.lo, tol.hi)}"
         why = f"기준값 {tol.base_text} ≠ {plain(base)}" if bad else (UNSIGNED if guessed else "")
         return Val(shown, () if bad else (tol.lo, tol.hi), why)
     if not _SIGNED_RE.match(t.removeprefix("Ø")):

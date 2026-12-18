@@ -20,6 +20,7 @@ from cert.vision import CONF_OK, INK_MIN, Cell
 HEAD_INHERIT = ("client", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
 TAG_NO = re.compile(r"#?\s*(\d+)\s*번?")
 UNUSED = ("in_y", "in_m", "in_d")          # 옛 버전 종이에만 있는 입고일자 — 안 읽음 (2026-12-17)
+NA_BLANK = ("A", "AC")                     # 조도·각도 칸이 비면 제출용에 N/A (나까조·해길·태승은 빈칸 그대로)
 
 
 @dataclass
@@ -425,6 +426,8 @@ class Builder:
             v, rng = values.ra_value(raw), lim["ra"]
         else:
             v, rng = values.angle_value(raw), lim["ang"]
+        if typ in ("ra", "angle") and p.kind in NA_BLANK and p.empty(fid):
+            v = values.Val(values.NA)          # 기본 양식: 조도·각도를 안 받는 물건이 많아 빈칸은 N/A ([확인] 아님)
         why = v.problem
         if not why and any(values.outside(n, *rng) for n in v.nums):
             why = "범위 밖 " + "~".join("" if r is None else values.plain(r) for r in rng)
