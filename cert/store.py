@@ -9,15 +9,24 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS certs(
   report_no TEXT PRIMARY KEY, kind TEXT, client TEXT, cert_date TEXT, source_path TEXT, result_path TEXT,
   review_path TEXT, values_json TEXT, n_check INTEGER, checks TEXT, row_id TEXT, pages INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS cert_holds(
+  at TEXT, source TEXT, reason TEXT, notice TEXT);
 """
+# cert_holds: 확인필요 폴더로 간 스캔 (보고서가 없음) — notice = 안내문 인쇄 결과 ('' 성공, 아니면 사유)
 COLS = ("report_no", "kind", "client", "cert_date", "source_path", "result_path", "review_path", "values_json",
         "n_check", "checks", "row_id", "pages", "created_at")
+EXTRA = {"printed_at": "TEXT", "print_error": "TEXT"}     # 마지막 인쇄 시각 / 마지막 인쇄 실패 사유 (성공하면 비움)
+ALL = COLS + tuple(EXTRA)
 
 
 def ensure_tables(con: sqlite3.Connection) -> None:
     import dbmigrate
-    dbmigrate.before_migration(con, SCHEMA)
+    dbmigrate.before_migration(con, SCHEMA, {"certs": EXTRA})
     con.executescript(SCHEMA)
+    have = {r[1] for r in con.execute("PRAGMA table_info(certs)")}
+    for name, typ in EXTRA.items():
+        if name not in have:
+            con.execute(f"ALTER TABLE certs ADD COLUMN {name} {typ}")
 
 
 def exists(con: sqlite3.Connection, report_no: str) -> bool:
@@ -69,18 +78,18 @@ def rename(con: sqlite3.Connection, old: str, new: str, pdf, jpg) -> None:
 def find(con: sqlite3.Connection, query: str, limit: int = 30) -> list[dict]:
     """ReportNo(부분) 또는 거래처(부분, 공백 무시) — 최근순."""
     q = "".join(query.split())
-    rows = con.execute(f"SELECT {', '.join(COLS)} FROM certs WHERE instr(upper(report_no), upper(?)) "
+    rows = con.execute(f"SELECT {', '.join(ALL)} FROM certs WHERE instr(upper(report_no), upper(?)) "
                        "OR instr(replace(client, ' ', ''), ?) ORDER BY created_at DESC, report_no LIMIT ?",
                        (q, q, limit)).fetchall()
-    return [dict(zip(COLS, r)) for r in rows]
+    return [dict(zip(ALL, r)) for r in rows]
 
 
 def get(con: sqlite3.Connection, report_no: str) -> dict | None:
     """없으면 묶음 첫 장(-1) — 처음에는 꼬리 없이 나갔다가 둘째 장이 들어와 바뀐 번호."""
     no = report_no.strip().upper()
-    r = con.execute(f"SELECT {', '.join(COLS)} FROM certs WHERE upper(report_no) IN (?, ?) ORDER BY length(report_no)",
+    r = con.execute(f"SELECT {', '.join(ALL)} FROM certs WHERE upper(report_no) IN (?, ?) ORDER BY length(report_no)",
                     (no, no + "-1")).fetchone()
-    return dict(zip(COLS, r)) if r else None
+    return dict(zip(ALL, r)) if r else None
 
 
 def today_counts(con: sqlite3.Connection, day: str) -> tuple[int, int]:
@@ -88,3 +97,25 @@ def today_counts(con: sqlite3.Connection, day: str) -> tuple[int, int]:
     n, k = con.execute("SELECT COUNT(*), COALESCE(SUM(n_check > 0), 0) FROM certs WHERE created_at LIKE ?",
                        (day + "%",)).fetchone()
     return n, k
+
+
+def print_counts(con: sqlite3.Connection, day: str) -> tuple[int, int]:
+    """(그날 인쇄한 성적서 수, 그날 보류 수 = 확인 칸 있는 성적서 + 확인필요 폴더로 간 스캔)."""
+    p, = con.execute("SELECT COUNT(*) FROM certs WHERE printed_at LIKE ?", (day + "%",)).fetchone()
+    k = today_counts(con, day)[1]
+    h, = con.execute("SELECT COUNT(*) FROM cert_holds WHERE at LIKE ?", (day + "%",)).fetchone()
+    return p, k + h
+
+
+def mark_printed(con: sqlite3.Connection, report_no: str, at: datetime | None = None, error: str = "") -> None:
+    """인쇄 결과. 성공이면 printed_at + print_error 비움, 실패면 print_error 만 (printed_at 그대로). commit 은 부른 쪽이."""
+    if error:
+        con.execute("UPDATE certs SET print_error=? WHERE report_no=?", (error, report_no))
+    else:
+        con.execute("UPDATE certs SET printed_at=?, print_error=NULL WHERE report_no=?",
+                    ((at or datetime.now()).isoformat(timespec="seconds"), report_no))
+
+
+def add_hold(con: sqlite3.Connection, source, reason: str, notice: str, at: datetime | None = None) -> None:
+    con.execute("INSERT INTO cert_holds(at, source, reason, notice) VALUES(?, ?, ?, ?)",
+                ((at or datetime.now()).isoformat(timespec="seconds"), str(source), reason, notice))

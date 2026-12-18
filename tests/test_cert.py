@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import notifier
 import watcher
-from cert import CertError, align, cli, clients, forms, itemname, output, products, reader, sheetrows, store, values, watch
+from cert import CertError, align, cli, clients, forms, itemname, output, printing, products, reader, sheetrows, store, values, watch
 from cert import blanks as blank_store
 from cert.vision import CONF_OK, INK_MIN, CertVision, VisionError, montage
 
@@ -1185,15 +1185,26 @@ def env(tmp_path, blanks):
     store.ensure_tables(con)
     inbox, done = tmp_path / "현장성적서", tmp_path / "완료성적서"
     inbox.mkdir()
-    cfg = {"cert": {"enabled": True, "inbox": str(inbox), "done": str(done)}, "sheets": {}}
-    e = SimpleNamespace(con=con, inbox=inbox, done=done, cfg=cfg, t=[0.0], sms=[], tmp=tmp_path)
+    cfg = {"cert": {"enabled": True, "inbox": str(inbox), "done": str(done), "auto_print": False}, "sheets": {}}
+    e = SimpleNamespace(con=con, inbox=inbox, done=done, cfg=cfg, t=[0.0], sms=[], tmp=tmp_path, printed=[])
 
-    def watcher_for(pages, **kw):
+    def watcher_for(pages, printer=None, **kw):
         v, e.fake = vis(tmp_path, pages, **kw)
         return watch.CertWatch(cfg, con, v, master(*MASTER), clock=lambda: e.t[0],
-                               now=lambda: datetime(2026, 12, 16, 16, 0), notify=e.sms.append)
+                               now=lambda: datetime(2026, 12, 16, 16, 0), notify=e.sms.append,
+                               printer=printer or fake_printer(e.printed))
     e.watch = watcher_for
     return e
+
+
+def fake_printer(printed, ready="", ok=True, notes=()):
+    """진짜 CertPrinter + 가짜 대기열. printed 에 (파일 이름, PDF 글자)."""
+    def start(pdf):
+        printed.append((os.path.basename(pdf), pdf_text(pdf)))
+    queue = SimpleNamespace(name="명세표", check_ready=lambda: ready, job_ids=set,
+                            watch=lambda *a, **k: SimpleNamespace(ok=ok, reason="" if ok else "대기열에서 60초 넘게 안 빠짐",
+                                                                  notes=list(notes)))
+    return printing.CertPrinter({}, queue, SimpleNamespace(start=start, finish=lambda p: (0, "")))
 
 
 def test_watch_waits_for_stable_size_then_processes(env, blanks):
@@ -1202,12 +1213,12 @@ def test_watch_waits_for_stable_size_then_processes(env, blanks):
     path = env.inbox / "스캔1.pdf"
     path.write_bytes(b"%PDF part")
     assert w.tick() is None
-    env.t[0] = 14
-    save_pdf(path, [scan(blanks, "H", cells, 1.0)])      # 아직 동기화 중 — 크기 바뀜
+    env.t[0] = 4
+    save_pdf(path, [scan(blanks, "H", cells, 1.0)])      # 아직 쓰는 중 — 크기 바뀜
     assert w.tick() is None
-    env.t[0] = 28
+    env.t[0] = 8.9
     assert w.tick() is None and not env.fake.calls
-    env.t[0] = 29
+    env.t[0] = 9                                          # 크기가 5초 그대로
     assert w.tick() == path
     no, src, pdf, n = env.con.execute("SELECT report_no, source_path, result_path, n_check FROM certs").fetchone()
     assert src == str(env.inbox / "처리됨" / "2026-12" / "스캔1.pdf") and os.path.exists(src) and not path.exists()
@@ -1364,7 +1375,6 @@ def test_watch_disabled_touches_nothing(env):
     assert w.tick() is None and not w.seen
     assert (env.inbox / "x.pdf").exists() and not env.done.exists() and not env.sms and not env.fake.calls
     real = watcher.load_config()["cert"]
-    assert real["auto_print"] is False
     assert real["model"] == "claude-haiku-5-5" and real["fallback"] == "claude-sonnet-5-5"
 
 
@@ -1387,6 +1397,172 @@ def test_cert_sms_follows_quiet_hours(tmp_path):
     clock.t = datetime(2026, 12, 17, 7, 40)
     n.tick(summary=False)
     assert len(post.calls) == 1 and "성적서 해길상사 완료" in post.bodies[0]
+
+
+# ---------------------------------------------------------------- 자동 인쇄 · 보류 안내문
+def run_one(env, w, name, pages_imgs):
+    path = save_pdf(env.inbox / name, pages_imgs)
+    w.tick()
+    env.t[0] += 6
+    assert w.tick() == path
+    return path
+
+
+def test_auto_print_clean_report_once(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    cells = {**HH, **h_rows(1)}
+    w = env.watch([cells])
+    run_one(env, w, "a.pdf", [scan(blanks, "H", cells)])
+    no, at, err = env.con.execute("SELECT report_no, printed_at, print_error FROM certs").fetchone()
+    assert len(env.printed) == 1 and env.printed[0][0].endswith(f"{no}.pdf") and no in env.printed[0][1]
+    assert at == "2026-12-16T16:00:00" and err is None
+    assert env.sms == ["성적서 해길상사 완료·인쇄"]
+    r = store.get(env.con, no)
+    rep = reader.Report("H", "해길상사", DAY, no, "", [{}], [], [1])
+    assert w.print_reports([rep], env.done, 0) == ({}, "") and len(env.printed) == 1     # 같은 ReportNo 두 번 안 함
+    assert r["printed_at"]
+
+
+def test_auto_print_multi_page_report_prints_all_pages(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    pages = [t_page(n=1, r1_tag="#1"), t_page(n=1, r1_tag="#11")]
+    w = env.watch(pages)
+    run_one(env, w, "a.pdf", [scan(blanks, "T", p) for p in pages])
+    (rec,) = env.con.execute("SELECT report_no, pages, n_check FROM certs").fetchall()
+    assert rec[1] == 2 and rec[2] == 0 and len(env.printed) == 1
+    with pymupdf.open(store.get(env.con, rec[0])["result_path"]) as d:
+        assert d.page_count == 2                                                    # 한 파일 = 모든 쪽이 한 번에
+
+
+def test_auto_print_off_prints_nothing(env, blanks):
+    cells = {**HH, **h_rows(1), "r1_ang": "45"}
+    w = env.watch([cells])
+    run_one(env, w, "a.pdf", [scan(blanks, "H", cells)])
+    assert not env.printed and env.sms == ["성적서 해길상사 — 확인 1칸(각도 1행)"]
+
+
+def test_check_cells_print_notice_not_report(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    cells = {**HH, **h_rows(1), "r1_ang": "45"}
+    w = env.watch([cells])
+    path = run_one(env, w, "a.pdf", [scan(blanks, "H", cells)])
+    assert env.con.execute("SELECT printed_at FROM certs").fetchone() == (None,)
+    assert len(env.printed) == 1 and env.printed[0][0] == "성적서_확인필요_안내.pdf"
+    text = env.printed[0][1]
+    for line in ("성적서 확인 필요", "대표 또는 BENNY에게 문의하세요.", "Laporan inspeksi perlu dicek.",
+                 "Silakan hubungi Bapak Jiho atau BENNY."):
+        assert " ".join(line.split()) in " ".join(text.split()), line
+    scanned = datetime.fromtimestamp((env.inbox / "처리됨" / "2026-12" / path.name).stat().st_mtime)
+    assert f"해길상사 · 해길상사 양식 · {scanned:%H:%M} · 확인 1칸 (각도 1행)" in " ".join(text.split())
+    assert env.sms == ["성적서 해길상사 — 확인 1칸(각도 1행)"]
+    assert cli.cmd_status(env.con, env.cfg, DAY) == 0
+
+
+def test_notice_pdf_big_centered_and_editable(tmp_path):
+    lines = printing.notice_lines({"hold_notice": {"check": ["제목", "둘째 줄", "─────", "Baris tiga"]}}, False)
+    assert lines == ["제목", "둘째 줄", "─────", "Baris tiga"]
+    assert printing.notice_lines({}, True)[1].startswith("스캔을 다시 해 주세요")
+    pdf = printing.notice_pdf(tmp_path / "n.pdf", printing.NOTICE["rescan"], "a.pdf · 09:15 · [정렬 실패]")
+    with pymupdf.open(pdf) as d:
+        assert d.page_count == 1 and round(d[0].rect.width) == 595 and round(d[0].rect.height) == 842
+        spans = [s for b in d[0].get_text("dict")["blocks"] for ln in b.get("lines", []) for s in ln["spans"]]
+    big = [s for s in spans if s["text"].strip() and "09:15" not in s["text"]]
+    assert big and min(s["size"] for s in big) >= 24
+    for s in big:                                                   # 가운데 정렬
+        x0, _, x1, _ = s["bbox"]
+        assert abs((x0 + x1) / 2 - 297.6) < 3, s["text"]
+    assert any("09:15" in s["text"] and s["size"] < 24 for s in spans)
+
+
+def test_align_failure_prints_rescan_notice(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    w = env.watch([])
+    bad = blanks["A"].copy()
+    bad[:300, :300] = 255
+    run_one(env, w, "b.pdf", [bad])
+    assert (env.inbox / "확인필요" / "b.pdf").exists()
+    assert len(env.printed) == 1
+    text = " ".join(env.printed[0][1].split())
+    assert "스캔을 다시 해 주세요 (종이를 왼쪽 위 모서리에 맞춰)" in text and "Silakan scan ulang" in text
+    assert "b.pdf" in text and "[정렬 실패]" in text
+    assert len(env.sms) == 1 and "[정렬 실패]" in env.sms[0] and "안내문" not in env.sms[0]
+    assert env.con.execute("SELECT reason, notice FROM cert_holds").fetchone()[1] == ""
+
+
+def test_printer_failure_is_recorded_and_texted(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    cells = {**HH, **h_rows(1)}
+    w = env.watch([cells, cells], printer=fake_printer(env.printed, ready="용지 없음"))
+    run_one(env, w, "a.pdf", [scan(blanks, "H", cells)])
+    no, at, err = env.con.execute("SELECT report_no, printed_at, print_error FROM certs").fetchone()
+    assert at is None and err == "프린터 용지 없음" and not env.printed
+    assert env.sms == [f"성적서 해길상사 완료 — 인쇄 실패(프린터 용지 없음) — cert print {no}"]
+    w._printer = fake_printer(env.printed, notes=["용지 없음"])          # 대기열에서 빠졌어도 용지 없음이 보였으면 실패
+    env.sms.clear()
+    run_one(env, w, "b.pdf", [scan(blanks, "H", cells)])
+    assert len(env.printed) == 1 and "인쇄 실패(용지 없음)" in env.sms[0]
+    assert env.con.execute("SELECT COUNT(*) FROM certs WHERE printed_at IS NOT NULL").fetchone() == (0,)
+
+
+def test_notice_print_failure_in_sms(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    cells = {**HH, **h_rows(1), "r1_ang": "45"}
+    w = env.watch([cells], printer=fake_printer(env.printed, ok=False))
+    run_one(env, w, "a.pdf", [scan(blanks, "H", cells)])
+    assert env.sms == ["성적서 해길상사 — 확인 1칸(각도 1행) · 안내문 인쇄 실패(대기열에서 60초 넘게 안 빠짐)"]
+    bad = blanks["A"].copy()
+    bad[:300, :300] = 255
+    run_one(env, w, "b.pdf", [bad])
+    assert env.sms[1].endswith("· 안내문 인쇄 실패(대기열에서 60초 넘게 안 빠짐)")
+
+
+def test_cmd_print_no_double_print(env, capsys):
+    r = reader.Report("H", "해길상사", DAY, "SH-H-20261216-AB12CD", "ab12cd34", [{"spec": "Ø45"}], [], [1])
+    pdf, jpg = output.write(r, env.done)
+    store.add(env.con, r, "원본.pdf", pdf, jpg, now=datetime(2026, 12, 16, 10))
+    old = datetime(2026, 12, 16, 10).timestamp()
+    os.utime(pdf, (old, old))
+    store.mark_printed(env.con, r.report_no, datetime(2026, 12, 16, 10, 5))
+    pr = fake_printer(env.printed)
+    assert cli.cmd_print(env.con, r.report_no, env.cfg, printer=pr) == 1 and not env.printed
+    assert "--force" in capsys.readouterr().out
+    assert cli.cmd_print(env.con, r.report_no, env.cfg, printer=pr, force=True) == 0 and len(env.printed) == 1
+    later = datetime.now().timestamp() + 60
+    os.utime(pdf, (later, later))                                            # 사람이 고쳐 저장
+    assert cli.cmd_print(env.con, r.report_no, env.cfg, printer=pr) == 0 and len(env.printed) == 2
+    assert cli.cmd_print(env.con, r.report_no, env.cfg, printer=fake_printer(env.printed, ready="오프라인"), force=True) == 1
+    assert store.get(env.con, r.report_no)["print_error"] == "프린터 오프라인"
+
+
+def test_status_counts_printed_and_held(env, capsys):
+    for no, checks, printed in (("SH-H-1", [], True), ("SH-H-2", [], False), ("SH-H-3", ["각도 1행"], False)):
+        r = reader.Report("H", "해길상사", DAY, no, "", [{}], [reader.Tile(c, None, "", "x") for c in checks], [1])
+        store.add(env.con, r, "s.pdf", "p.pdf", "j.jpg", now=datetime(2026, 12, 16, 10))
+        if printed:
+            store.mark_printed(env.con, no, datetime(2026, 12, 16, 10, 1))
+    store.add_hold(env.con, "b.pdf", "[정렬 실패]", "", datetime(2026, 12, 16, 11))
+    store.add_hold(env.con, "c.pdf", "[정렬 실패]", "", datetime(2026, 12, 15, 11))      # 어제
+    assert store.print_counts(env.con, "2026-12-16") == (1, 2)
+    cli.cmd_status(env.con, env.cfg, DAY)
+    assert "오늘 인쇄 1건 · 보류 2건" in capsys.readouterr().out
+
+
+def test_wait_and_watch_checks_inbox_every_poll():
+    t, ticks = [0.0], []
+
+    def wait(sec):
+        t[0] += sec
+        return t[0] >= 100                        # 100초에 중지 요청
+    certw = SimpleNamespace(opts={"poll_sec": 5}, tick=lambda snap: ticks.append(t[0]), con=None)
+    assert watch.wait_and_watch(certw, 12, {}, wait=wait, clock=lambda: t[0]) is False
+    assert ticks == [5, 10] and t[0] == 12
+    assert watch.wait_and_watch(None, 3, wait=lambda s: s == 3) is True
+    t[0] = 90
+    assert watch.wait_and_watch(certw, 30, {}, wait=wait, clock=lambda: t[0]) is True and ticks[-1] == 95
+
+
+def test_defaults_print_and_settle_fast():
+    assert watch.DEFAULTS["auto_print"] is True and watch.DEFAULTS["settle_sec"] == 5 and watch.DEFAULTS["poll_sec"] == 5
 
 
 # ---------------------------------------------------------------- 명령
@@ -1446,4 +1622,13 @@ def test_schema_migrates_certs():
     import schema
     con = sqlite3.connect(":memory:")
     schema.migrate(con)
-    assert {r[1] for r in con.execute("PRAGMA table_info(certs)")} == set(store.COLS)
+    assert {r[1] for r in con.execute("PRAGMA table_info(certs)")} == set(store.ALL)
+    assert {r[1] for r in con.execute("PRAGMA table_info(cert_holds)")} == {"at", "source", "reason", "notice"}
+
+
+def test_old_certs_table_gets_print_columns():
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE certs(" + ", ".join(store.COLS) + ")")
+    con.execute("INSERT INTO certs(report_no) VALUES('SH-H-1')")
+    store.ensure_tables(con)
+    assert store.get(con, "SH-H-1")["printed_at"] is None

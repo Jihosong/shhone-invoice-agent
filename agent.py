@@ -274,7 +274,8 @@ def _run_loop(args: argparse.Namespace) -> None:
         hangwatch.round_done()  # 감시견 + data/heartbeat.json (status '마지막 바퀴 완료')
         if args.once and cycles >= 2:  # 첫 바퀴는 보호 모드라 --once는 보호 바퀴 + 평소 한 바퀴
             return
-        if ops.wait_or_stop(interval - (time.monotonic() - started)):  # agent_ctl stop → 정상 종료
+        from cert.watch import wait_and_watch   # 대기 중에도 성적서 받은함을 cert.poll_sec(5초)마다
+        if wait_and_watch(certw, interval - (time.monotonic() - started), w.snapshots):  # agent_ctl stop → 정상 종료
             if ops.stop_reason() == ops.STOP_REASON_RESTART:   # agent_ctl restart (매일 06:00 작업 등)
                 logger.info("중지 요청(data/agent.stop) → {}", ops.PLANNED_LOG)
                 try:
@@ -841,7 +842,7 @@ def cmd_cert(args: argparse.Namespace) -> None:
         elif args.cert_cmd == "status":
             rc = cli.cmd_status(con)
         else:
-            rc = cli.cmd_print(con, args.report_no)
+            rc = cli.cmd_print(con, args.report_no, force=args.force)
     finally:
         con.close()
     sys.exit(rc)
@@ -1029,9 +1030,10 @@ def main() -> None:
     p_cef = p_ce.add_parser("find", help="만든 성적서 찾기: find <ReportNo 또는 거래처>")
     p_cef.add_argument("query", nargs="+")
     p_cef.set_defaults(func=cmd_cert)
-    p_ce.add_parser("status", help="오늘 처리·확인필요 수").set_defaults(func=cmd_cert)
+    p_ce.add_parser("status", help="오늘 처리·인쇄·보류 수").set_defaults(func=cmd_cert)
     p_cep = p_ce.add_parser("print", help="제출용 PDF 를 명세표 프린터로 (수동): print <ReportNo>")
     p_cep.add_argument("report_no")
+    p_cep.add_argument("--force", action="store_true", help="이미 인쇄한 번호도 그대로 다시 인쇄")
     p_cep.set_defaults(func=cmd_cert)
     p_ai = sub.add_parser("ai", help="Claude API").add_subparsers(dest="ai_cmd", required=True)
     p_ait = p_ai.add_parser("test", help="짧은 호출 1번 — 응답 시간·모델·오류, 오늘 ai_calls.jsonl 요약")

@@ -566,13 +566,13 @@ python agent.py gyeongri status                          # 크롬 살아 있음�
 화면에 1줄 읽힘(오류 칸 0, 거래처 자동 매칭) → 대조 일치 → 저장 안 누르고 화면 비움. 49초.
 
 ## 성적서 자동화 1단계 (cert/ — 호닝 검사 보고서)
-현장에서 손으로 채운 양식 스캔 → 읽기 → 제출용 PDF(디지털 사본). 인쇄는 명령으로만.
+현장에서 손으로 채운 양식 스캔 → 읽기 → 제출용 PDF(디지털 사본) → (2단계) 자동 인쇄 또는 보류 안내문.
 
 ```
 python agent.py cert blank [A|AC|P|H|T|M|C|S|all] [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 cert.blank_dir)
 python agent.py cert read <스캔파일> [--debug]   # --debug: 칸 자리를 그린 _정렬.jpg 도.
                                           # 판독 시험: 값·검토 JPG·PDF 미리보기(data/cert/read). 원본·완료 폴더·certs·문자 안 건드림
-python agent.py cert find <ReportNo|거래처> / cert status / cert print <ReportNo>
+python agent.py cert find <ReportNo|거래처> / cert status / cert print <ReportNo> [--force]
 ```
 - 양식: A 기본 뚫린 · AC 기본 막힌 · P 코리아나까조 · H 해길상사 · T 태승기계 · M 모베이스 · C 씨에스엠 · S 신명하이텍. 현장용과 제출용은 `cert/forms.py` 가
   같은 좌표로 그림. 칸 위치(mm)는 `cert/layouts/<종류>.json` — 양식 코드를 고치면 `python -m cert.forms` 로 다시 만들기. 이미 나눠 준 종이와
@@ -589,7 +589,7 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
 - 빈 양식은 빈성적서 폴더의 것(`cert blank`)으로만 인쇄할 것. 시안 PDF(`reference_blank_v1.pdf` = 참고_현장용_빈양식_7종.pdf)는 7쪽 QR 이 모두 A-v1 로 잘못 찍혀
   있음. 이미 인쇄한 종이를 위해 A-v1 QR 은 인쇄된 그림·표와 대조해 종이대로 읽음 (`align.printed_kind`).
   그 종이는 괄호·Tolerance 줄 글꼴 폭도 달라 P·H·T 는 칸 위치 `<종류>-v0.json` 을 씀 (읽기 전용).
-- 감시(`config/sheets.yaml` `cert.enabled: true`, 기본 꺼짐): 현장성적서 폴더의 PDF/JPG/PNG 를 한 바퀴에 한 파일. 원본은 `처리됨\YYYY-MM`,
+- 감시(`config/sheets.yaml` `cert.enabled: true`, 기본 꺼짐): 현장성적서 폴더의 PDF/JPG/PNG 를 한 번에 한 파일. 원본은 `처리됨\YYYY-MM`,
   사람이 봐야 하면 `확인필요`. 결과는 완료성적서에 `<거래처>_<검사일>_<ReportNo>[_확인필요].pdf` 와 `…_검토.jpg`, 문자 1통.
 - 읽기: 코너마크 4개로 정렬 → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
   기록 `logs/ai_calls.jsonl` source=cert_read, 하루 500회까지. 스캔할 때 네 귀퉁이 검은 표시가 잘리면 `[정렬 실패]`.
@@ -608,6 +608,18 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
 - 잇단 스캔(태승·신명하이텍·나까조·해길): 한 파일이었으면 한 보고서가 됐을 파일(같은 거래처·Tolerance, 나까조·해길은 규격 숫자까지)이 앞 파일과
   10분 안에(파일 수정 시각 기준) 들어오면 보고서 번호에 `-1`, `-2` …. 합치지 않음. 첫 장은 꼬리 없이 나갔다가 둘째 장이 올 때 `-1` 로 PDF·검토 그림·DB 를 바꿈
   (파일이 열려 있거나 고쳐졌으면 그대로 둠). `cert find`·`cert print` 는 옛 번호로도 찾음.
+- **스캔 → 인쇄 / 보류 안내문** (2단계, `cert.auto_print: true`, `cert/printing.py`): 받은함은 바퀴 사이 대기 중에도 `cert.poll_sec`(5초)마다
+  보고, 파일 크기가 `settle_sec`(5초) 그대로면 처리 — 스캔 버튼에서 종이까지 1분 안(견적 바퀴가 길면 그만큼 늦음). `[확인]` 0칸 보고서는
+  곧바로 명세표 프린터(`gyeongri.print.statement_printer`, SumatraPDF)로 전 쪽 인쇄, `certs.printed_at` 기록, 문자 `성적서 태승기계 완료·인쇄`.
+  같은 ReportNo 는 자동으로 두 번 안 뽑음. 프린터가 막혔거나(오프라인·용지 없음 …) 대기열에서 빠졌어도 그동안 용지 없음·걸림이 보였으면
+  실패로 `certs.print_error` 에 남기고 문자 `… 인쇄 실패(사유) — cert print <ReportNo>`. `[확인]` 이 있으면 성적서는 안 뽑고(`_확인필요` PDF·
+  문자는 그대로) 안내문 A4 1장(`성적서 확인 필요 / 대표 또는 BENNY에게 문의하세요.` + 인도네시아어, 아래 작은 글씨 거래처·양식·스캔 시각·칸),
+  정렬 실패·QR·양식 버전 모름 등으로 확인필요 폴더로 가면 둘째 줄이 `스캔을 다시 해 주세요 (종이를 왼쪽 위 모서리에 맞춰)` 인 안내문
+  (`cert_holds` 에 기록). 문구는 `cert.hold_notice`. 안내문 인쇄도 실패하면 문자 끝에 `· 안내문 인쇄 실패(사유)`.
+  **보류 처리법**: 검토 JPG 의 빨간 칸을 보고 완료성적서의 `_확인필요` PDF 를 고쳐 저장(이름의 `_확인필요` 는 떼도 됨) → `cert print <ReportNo>`.
+  스캔 문제면 작업자가 다시 스캔(새 파일로 처리됨). 이미 인쇄한 번호는 PDF 를 그 뒤에 고쳤을 때만 다시 인쇄되고, 그대로 한 장 더는
+  `cert print <ReportNo> --force`. 잇단 스캔으로 먼저 인쇄한 첫 장이 `-1` 로 바뀌면 문자로 알림(종이 번호는 그대로).
+  `cert status` 에 오늘 인쇄 N건 · 보류 N건(확인 칸 있는 성적서 + 확인필요 폴더로 간 스캔).
 - 나까조·해길(제빙기 파이프, `cert/products.py`): 공차 괄호가 비면 45.43 +0~+0.05, 조도·각도 괄호는 비운 채. 공차·각도를 첫 줄에만 썼으면
   쓴 줄 모두 같은 값, 조도는 안 채움. 읽은 뒤 품목표 `config/cert_types.yaml` 과 대조해 맞는 줄이 없으면 문자 1통 더 (막지 않음).
 

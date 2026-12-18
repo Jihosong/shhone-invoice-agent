@@ -302,10 +302,25 @@ cert:
   inbox: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\현장성적서'   # 처리한 원본 → 처리됨\YYYY-MM\, 실패 → 확인필요\
   done: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\완료성적서'
   blank_dir: 'C:\Users\ss243\Dropbox\SHHONE_LAB\00_AGENT\성적서\빈성적서'   # 현장용 빈 양식: 에이전트 시작·cert blank 때 최신으로, 옛 버전 → 이전버전\. enabled 와 상관없음, "" 면 끔
-  auto_print: false               # (2단계 예약) 지금은 켜도 인쇄 안 함 — 'agent.py cert print <ReportNo>' 로만
+  auto_print: true                # [확인] 0칸 → 제출용 PDF 를 곧바로 명세표 프린터(gyeongri.print.statement_printer)로.
+                                  #   [확인] 있음·확인필요 폴더행 → 성적서 대신 아래 안내문 1장. false 면 아무것도 인쇄 안 함
+  hold_notice:                    # 보류 안내문 (A4 가운데 큰 글씨, 첫 줄 제목, '─────' 줄은 가로줄). 아래 작은 글씨는 거래처·양식·시각·칸
+    check:                        #   [확인] 칸이 있을 때
+      - 성적서 확인 필요
+      - 대표 또는 BENNY에게 문의하세요.
+      - ─────
+      - Laporan inspeksi perlu dicek.
+      - Silakan hubungi Bapak Jiho atau BENNY.
+    rescan:                       #   정렬 실패·QR 없음·양식 버전 모름 등 스캔 문제로 확인필요 폴더로 갈 때
+      - 성적서 확인 필요
+      - 스캔을 다시 해 주세요 (종이를 왼쪽 위 모서리에 맞춰)
+      - ─────
+      - Laporan inspeksi perlu dicek.
+      - Silakan scan ulang (rapatkan kertas ke sudut kiri atas)
   model: claude-haiku-5-5         # 1차 판독
   fallback: claude-sonnet-5-5     # 확신 낮은 칸만 재판독
-  settle_sec: 15                  # 파일 크기가 이 시간 동안 안 변해야 처리 (Dropbox 동기화 중 방지)
+  settle_sec: 5                   # 파일 크기가 이 시간 동안 안 변해야 처리 (NAPS2 는 파일을 한 번에 씀)
+  poll_sec: 5                     # 바퀴 사이 대기 중에도 이 간격으로 받은함 확인 (스캔 → 종이 1분 안)
   angle_tol_deg: 5                # 각도 힌트가 값 하나('30°')면 ± 이 각도까지 정상
 
 # 경리나라 웹(크롬) 자동화 — gyeongri/web.py · agent.py gyeongri check

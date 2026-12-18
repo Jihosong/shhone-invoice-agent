@@ -134,8 +134,11 @@ def cmd_status(con: sqlite3.Connection, cfg: dict | None = None, today: date | N
     from cert import store, watch
     from cert.align import SCAN_EXT
     opts = watch.options(cfg if cfg is not None else _cfg())
-    n, k = store.today_counts(con, (today or date.today()).isoformat())
+    day = (today or date.today()).isoformat()
+    n, k = store.today_counts(con, day)
+    printed, held = store.print_counts(con, day)
     print(f"감시 {'켜짐' if opts['enabled'] else '꺼짐'} — 오늘 처리 {n}건 (확인 칸 있는 것 {k}건)")
+    print(f"자동 인쇄 {'켜짐' if opts['auto_print'] else '꺼짐'} — 오늘 인쇄 {printed}건 · 보류 {held}건")
     inbox = Path(opts["inbox"]) if opts["inbox"] else None
 
     def count(folder):
@@ -158,9 +161,12 @@ def result_file(rec: dict, done: str) -> Path | None:
     return None
 
 
-def cmd_print(con: sqlite3.Connection, report_no: str, cfg: dict | None = None, queue=None, sender=None) -> int:
-    """제출용 PDF 를 명세표 프린터(gyeongri.print.statement_printer, 비면 기본 프린터)로. 사람이 부를 때만."""
+def cmd_print(con: sqlite3.Connection, report_no: str, cfg: dict | None = None, queue=None, sender=None,
+              force: bool = False, printer=None) -> int:
+    """제출용 PDF 를 명세표 프린터(gyeongri.print.statement_printer, 비면 기본 프린터)로.
+    이미 인쇄한 번호는 PDF 를 그 뒤에 고쳤을 때만, 아니면 --force 로만 다시 인쇄."""
     from cert import store, watch
+    from cert.printing import CertPrinter
     cfg = cfg if cfg is not None else _cfg()
     rec = store.get(con, report_no)
     if rec is None:
@@ -170,25 +176,24 @@ def cmd_print(con: sqlite3.Connection, report_no: str, cfg: dict | None = None, 
     if pdf is None:
         print(f"PDF 없음: {rec['result_path']}")
         return 1
+    if rec["printed_at"] and not force:
+        when = datetime.fromisoformat(rec["printed_at"])
+        if pdf.stat().st_mtime <= when.timestamp():
+            print(f"이미 인쇄함 {when:%m-%d %H:%M} — 그대로 다시 인쇄하려면 cert print {rec['report_no']} --force")
+            return 1
+        print(f"{when:%m-%d %H:%M} 인쇄 뒤 고친 PDF — 다시 인쇄")
     if rec["n_check"]:
         print(f"주의: 확인 {rec['n_check']}칸({rec['checks']}) 있는 성적서")
-    if queue is None:
-        from gyeongri import web as gw
-        if gw.headless_session():
-            import desktop_run
-            print(desktop_run.hint(f"cert print {report_no}"))
-            return 1
-        from envelope import printer_names
-        from gyeongri.printer import PrinterQueue, SumatraSender
-        queue = PrinterQueue(printer_names(cfg)[0] or None)
-        sender = SumatraSender(printer=queue.name, settings="noscale")
-    ready = queue.check_ready()
-    if ready:
-        print(f"프린터 {ready} — 인쇄 안 함")
-        return 1
-    before = queue.job_ids()
-    proc = sender.start(pdf)
-    w = queue.watch(before, timeout=60, appear_timeout=30)
-    _, err = sender.finish(proc)
-    print(f"인쇄 {'성공' if w.ok else '실패(' + w.reason + (' / ' + err if err else '') + ')'} — {pdf.name} → {queue.name}")
-    return 0 if w.ok else 1
+    if printer is None:
+        if queue is None:
+            from gyeongri import web as gw
+            if gw.headless_session():
+                import desktop_run
+                print(desktop_run.hint(f"cert print {report_no}"))
+                return 1
+        printer = CertPrinter(cfg, queue, sender)
+    why = printer.print_pdf(pdf)
+    store.mark_printed(con, rec["report_no"], datetime.now(), why)
+    con.commit()
+    print(f"인쇄 {'성공' if not why else '실패(' + why + ')'} — {pdf.name} → {printer.name or '기본 프린터'}")
+    return 0 if not why else 1
