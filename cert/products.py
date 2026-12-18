@@ -52,8 +52,8 @@ def load(path=None) -> list[Product]:
     rows = yaml.safe_load(Path(path or TYPES_YAML).read_text(encoding="utf-8"))["types"]
     out = []
     for r in rows:
-        ra = sorted(numbers(r["ra"]))
-        out.append(Product(str(r["type"] or ""), values.parse_tol(f"Ø{r['dia']} {r['tol']}"), int(r["len"]),
+        ra = sorted(numbers(values.point(r["ra"])))
+        out.append(Product(str(r["type"] or ""), values.parse_tol(f"Ø{values.point(r['dia'])} {r['tol']}"), int(r["len"]),
                            numbers(r["angle"]), (ra[0], ra[-1])))
     return out
 
@@ -116,12 +116,12 @@ def mismatch(kind: str, w: Written, products: list[Product] | None = None) -> st
     near = max(rows, key=lambda p: sum(k for k, ok in zip((8, 6, 4, 2, 1), checks(p)) if ok))    # 동점이면 앞 줄
     parts = [named[0].shown] if named else []
     if w.tol.base is not None:
-        dev = "" if dev_ok(near) else f" {values.plain(w.tol.lo)}~{values.plain(w.tol.hi)}"
+        dev = "" if dev_ok(near) else " " + values.tol_show(w.tol.lo, w.tol.hi)
         parts.append(f"Ø{values.plain(w.tol.base)}{dev}")
     if angle:
         parts.append("각도 " + (angle if "°" in angle else angle + "°"))
     if w.ra != (None, None):
-        parts.append("Ra " + "~".join("" if v is None else values.plain(v) for v in w.ra))
+        parts.append("Ra " + "~".join("" if v is None else values.plain(v) for v in values.ra_pair(*w.ra)))
     if length:
         parts.append(f"길이 {length}")
     return f"{NAMES[kind]} 성적서 — 품목표와 불일치 ({' / '.join(parts)}, 가장 가까운 TYPE: {near.shown})"

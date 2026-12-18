@@ -2,6 +2,7 @@
 이어 번호·확인 판정·감시·명령. 비전은 가짜 클라이언트 — 실제 API·DB·폴더 안 건드림."""
 import json
 import os
+import re
 import sqlite3
 from datetime import date, datetime
 from decimal import Decimal as D
@@ -509,6 +510,98 @@ def test_ra_angle_tol():
     assert values.parse_tol("Ø74(Ø74.5+0.0~Ø75+0.0)").base is None     # 기준값 둘 → 추측 안 함
 
 
+PLUS = ("0.00~0.025", "0~+0.025", "+0.025~0", "+0~0.025", "+0~+0.025", "0,00~0,025")
+MINUS = ("-0.025~0", "-0.025~-0", "0~-0.025", "-0~0.025", "-0.0~-0.025")
+
+
+@pytest.mark.parametrize("raw", PLUS + MINUS)
+def test_tolerance_range_zero_first_and_signed(raw):
+    want = "+0~+0.025" if raw in PLUS else "-0~-0.025"
+    lo, hi = (D(0), D("0.025")) if raw in PLUS else (D("-0.025"), D(0))
+    assert values.norm_tol(raw) == (want, False)                       # 0 이 있으면 부호를 짐작해도 [확인] 아님
+    assert values.norm_tol("Ø50.8 " + raw) == ("Ø50.8 " + want, False)
+    assert values.norm_spec(f"Ø50,8 {raw}") == "Ø50.8 " + want
+    assert values.parse_tol("Ø50.8 " + raw) == values.Tol(D("50.8"), lo, hi, "50.8")
+    assert values.num_value(raw).text == want and values.num_value(raw).nums == (lo, hi)
+    a, b = raw.split("~")
+    p = values.pair_of(a, b)
+    assert p.text == want and (p.lo, p.hi) == (lo, hi) and not any(p.unsigned)
+
+
+def test_tolerance_range_mixed_unsigned_and_text():
+    assert values.norm_tol("+0.02~-0.01") == ("-0.01~+0.02", False)          # 둘 다 0 아님: 작은 값이 앞
+    assert values.norm_tol("+0.03~+0.01") == ("+0.01~+0.03", False)
+    assert values.norm_tol("Ø25.4-0.0~-0.025") == ("Ø25.4-0~-0.025", False)  # 치수에 붙어 써도
+    assert values.norm_tol("0.01~0.03", known=True) == ("+0.01~+0.03", True)  # 부호 없음 → + 로 보되 [확인]
+    assert values.norm_tol("0.01~0.03") == ("0.01~0.03", False)               # 규격 글에선 공차인지 몰라 그대로
+    assert values.pair_of("0.01", "0.03").unsigned == (True, True)
+    assert values.pair_of("0.01", "0.03", plus=True).unsigned == (False, False)   # + 가 인쇄된 양식
+    for keep in ("Ø45.5~45.53", "25~35°", "Ra0.8~1.0", "Ra 1.7~2.0", "720~730"):
+        assert values.norm_tol(keep)[0] == keep
+    assert values.tol_show(D("-0.025"), D(0)) == "-0~-0.025" and values.tol_show(D(0), D("0.05")) == "+0~+0.05"
+    assert values.tol_show(D("-0.01"), D("0.02")) == "-0.01~+0.02"
+
+
+def test_decimal_comma_and_ra_order():
+    assert values.dev_value("0,025", D("57.15"), "57.15", False).text == "+0.025"
+    assert values.dev_value("45,43", D("45.43"), "45.43", True).text == "Ø45.43 0"
+    assert values.point("45,43 +0~+0,05") == "45.43 +0~+0.05"
+    assert values.ra_value("0,4").text == "Ra 0.4"
+    assert values.ra_value("Ra 0.3~0.2").text == "Ra 0.2~0.3" and values.ra_value("0.3~0.2").nums == (D("0.2"), D("0.3"))
+    assert values.norm_ra("Ø45.43 Ra 0.3~0.2 30°") == "Ø45.43 Ra 0.2~0.3 30°"
+    assert values.norm_ra("Ra0,3~0,2") == "Ra0.2~0.3" and values.norm_ra("Ra 0.3") == "Ra 0.3"
+    assert values.norm_spec("Ø50.8 0~0.03 Ra0.4~0.2") == "Ø50.8 +0~+0.03 Ra0.2~0.4"
+    assert values.parse_ra_range("Ra 0.3~0.2") == (D("0.2"), D("0.3"))
+    assert values.ra_pair(D("0.3"), D("0.2")) == (D("0.2"), D("0.3")) and values.ra_pair(D("0.3"), None) == (D("0.3"), None)
+
+
+def test_cert_types_use_same_rules(tmp_path):
+    y = tmp_path / "t.yaml"
+    y.write_text('types:\n  - {type: X1, dia: "45,43", tol: "0.00~0.05", len: 300, angle: "45°", ra: "2.0~1.7"}\n',
+                 encoding="utf-8")
+    (p,) = products.load(y)
+    assert (p.tol.base, p.tol.lo, p.tol.hi, p.ra) == (D("45.43"), D(0), D("0.05"), (D("1.7"), D("2.0")))
+    w = products.Written(values.parse_tol("Ø45.43 -0.05~0"), "45", (D("2.0"), D("1.7")))
+    assert "Ø45.43 -0~-0.05" in products.mismatch("P", w, [p])
+    assert not products.mismatch("P", products.Written(values.parse_tol("Ø45.43 +0.05~0"), "45"), [p])
+
+
+def test_taeseung_minus_tolerance_zero_first_in_pdf(tmp_path, blanks):
+    cells = t_page("25.4", "-0.025", "0", n=1, ra_lo="0.4", ra_hi="0,2",
+                   **{f"r1_{x}_{k}": "-0,01" for x in "XY" for k in "ABC"})
+    (r,), _ = read(tmp_path, blanks, [("T", cells)])
+    p = r.pages[0]
+    assert not r.checks, r.checks
+    assert (p["tol_lo"], p["tol_hi"], p["ra_lo"], p["ra_hi"]) == ("-0", "-0.025", "0.2", "0.4")
+    assert p["r1_X_A"] == "Ø25.4 -0.01" and "Ø25.4 -0~-0.025" in r.meta
+    with pymupdf.open(output.write(r, tmp_path / "o")[0]) as d:
+        text = " ".join(d[0].get_text().split())
+    assert re.search(r"Ø _+ 25\.4 _+ -0 ~ _+ -0\.025 / Ra _+ 0\.2 ~ _+ 0\.4", text) and "0,2" not in text
+
+
+def test_taeseung_both_unsigned_nonzero_is_checked(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(lo="0.03", n=1, tol_hi="0.01"))])
+    p = r.pages[0]
+    assert (p["tol_lo"], p["tol_hi"]) == ("+0.01", "+0.03") and r.checks == ["공차 하한", "공차 상한"]
+    (r,), _ = read(tmp_path, blanks, [("T", t_page(lo="0.00", hi="0.03", n=1))])
+    assert (r.pages[0]["tol_lo"], r.pages[0]["tol_hi"]) == ("+0", "+0.03") and not r.checks
+
+
+def test_haegil_bracket_normalized_in_pdf(tmp_path, blanks):
+    cells = {**HH, **h_rows(2), "tol_hint": "45,43 0.00~0,05", "ra_lo": "2.0", "ra_hi": "1.7",
+             "spec": "Ø45.43 0~0.05 Ra2.0~1.7", "r1_tol": "+0,01"}
+    (r,), _ = read(tmp_path, blanks, [("H", cells)])
+    p = r.pages[0]
+    assert not r.checks and not r.mismatch, (r.checks, r.mismatch)
+    assert p["tol_hint"] == "45.43 +0~+0.05" and (p["ra_lo"], p["ra_hi"]) == ("1.7", "2.0")
+    assert p["spec"] == "Ø45.43 +0~+0.05 Ra1.7~2.0" and p["r1_tol"] == "+0.01"
+    with pymupdf.open(output.write(r, tmp_path / "o")[0]) as d:
+        text = d[0].get_text()
+    assert "45.43 +0~+0.05" in text and "Ra1.7~2.0" in text and "0,05" not in text
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, **h_rows(1), "tol_hint": "45.43 0.01~0.05"})])
+    assert r.pages[0]["tol_hint"] == "45.43 +0.01~+0.05" and "공차 힌트" in r.checks
+
+
 def test_read_date():
     assert values.read_date("26", "12", "8", DAY) == (("2026", "12", "8"), date(2026, 12, 8), "")
     assert values.read_date("", "", "", DAY) == (("", "", ""), None, "")
@@ -579,7 +672,7 @@ def test_taeseung_split_by_tolerance_numbers_and_base_once(tmp_path, blanks):
     assert one.pages[0]["r1_X_A"] == "Ø57.15 +0.02" and one.pages[0]["r2_X_A"] == one.pages[0]["r1_Y_A"] == "+0.02"
     assert one.pages[0]["r10_tag"] == "#10" and one.pages[1]["r1_tag"] == "#11" and one.pages[1]["r2_tag"] == "#12"
     assert one.pages[0]["tol_hi"] == "+0.03" and one.pages[0]["r1_ra"] == "Ra 0.3"
-    assert two.pages[0]["r1_X_A"] == "Ø25.4 -0.01" and two.pages[0]["tol_lo"] == "-0.025"
+    assert two.pages[0]["r1_X_A"] == "Ø25.4 -0.01" and (two.pages[0]["tol_lo"], two.pages[0]["tol_hi"]) == ("-0", "-0.025")
 
 
 @pytest.mark.parametrize("version", ["v1", "v2", "v3"])
@@ -854,8 +947,10 @@ def test_sinmyeong_form_is_taeseung_with_other_name(tmp_path, blanks):
     assert (one.kind, one.client, one.source_pages, two.kind) == ("S", "신명하이텍", [1, 3], "T")
     assert one.report_no == "SH-S-20261216-AB12CD" and not one.checks and one.pages[1]["r2_tag"] == "#12"
     assert all(len(kw["messages"][0]["content"]) == 2 for *_, kw in fake.calls)       # 수신이 인쇄된 양식은 후보를 안 보냄
-    (r,), _ = read(tmp_path, blanks, [("S", {**t_page(), "tol_hi": "0.03"})], cert_master())
+    (r,), _ = read(tmp_path, blanks, [("S", {**t_page(lo="-0.02"), "tol_hi": "0.03"})], cert_master())
     assert r.checks == ["공차 상한"] and r.pages[0]["tol_hi"] == "+0.03"
+    (r,), _ = read(tmp_path, blanks, [("S", {**t_page(), "tol_hi": "0.03"})], cert_master())
+    assert not r.checks and (r.pages[0]["tol_lo"], r.pages[0]["tol_hi"]) == ("+0", "+0.03")   # 0 과 짝이면 + 로 확실
     with pymupdf.open(output.write(one, tmp_path / "o")[0]) as d:
         text = d[0].get_text()
     assert "신명하이텍" in text and "태승" not in text and "SH-S-20261216-AB12CD" in text and len(one.pages) == 2
@@ -962,7 +1057,7 @@ def test_product_mismatch_message():
     for name, w in bad.items():
         assert products.mismatch("H", w).endswith(f"가장 가까운 TYPE: {name})"), name
     assert "길이 300" in products.mismatch("H", bad["70K"])
-    assert "Ø45.43 0~0.1" in products.mismatch("H", written(tol="+0~+0.1"))
+    assert "Ø45.43 +0~+0.1" in products.mismatch("H", written(tol="+0~+0.1"))
 
 
 def test_product_length():
@@ -981,10 +1076,10 @@ def item(rid, client, spec, name=""):
 def test_sheet_reconcile(tmp_path, blanks):
     items = [item("ab12cd34", "주식회사 해길상사", "Ø45.43 +0.0~+0.05"), item("ffff0000", "태승기계", "Ø45.43 +0~+0.05")]
     (r,), _ = read(tmp_path, blanks, [("H", {**HH, **h_rows(1)})], items=items)
-    assert r.pages[0]["spec"] == "Ø45.43 +0.0~+0.05" and r.report_no == "SH-H-20261216-AB12CD" and not r.checks
+    assert r.pages[0]["spec"] == "Ø45.43 +0~+0.05" and r.report_no == "SH-H-20261216-AB12CD" and not r.checks
     assert r.pages[0]["qty"] == "500개"                                         # 수량은 손글씨 그대로
     (r,), _ = read(tmp_path, blanks, [("H", {**HH, "spec": "Ø45.48 +0~+0.05", **h_rows(1)})], items=items)
-    assert r.pages[0]["spec"] == "Ø45.43 +0.0~+0.05" and r.checks == ["규격"]   # 숫자가 다르면 바꾸되 [확인]
+    assert r.pages[0]["spec"] == "Ø45.43 +0~+0.05" and r.checks == ["규격"]   # 숫자가 다르면 바꾸되 [확인]
     (r,), _ = read(tmp_path, blanks, [("H", {**HH, "spec": "모델 TX-9", **h_rows(1)})], items=items)
     assert r.pages[0]["spec"] == "모델 TX-9" and not r.row_id
 

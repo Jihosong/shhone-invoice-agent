@@ -175,14 +175,14 @@ def limits(p: Page, angle_spread=5) -> dict:
     if "tol_base" in t:
         base = values.tight(t["tol_base"]).removeprefix("Ø")
         tol = values.parse_tol("Ø" + base) if base else values.Tol()
-        tol = values.Tol(tol.base, sign_of(t["tol_lo"]), sign_of(t["tol_hi"]), tol.base_text)
-        if tol.lo is not None and tol.hi is not None and tol.lo > tol.hi:
-            tol = values.Tol(tol.base, tol.hi, tol.lo, tol.base_text)
+        two = values.pair_of(t["tol_lo"], t["tol_hi"])
+        lo, hi = (two.lo, two.hi) if two else (sign_of(t["tol_lo"]), sign_of(t["tol_hi"]))
+        tol = values.Tol(tol.base, lo, hi, tol.base_text)
     else:
         tol = values.parse_tol(hint_tol(t)) if t.get("tol_hint") else values.Tol()
         if tol == values.Tol() or (tol.base is None and tol.lo is None):
             tol = values.parse_tol(t.get("spec"))
-    ra = (values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
+    ra = values.ra_pair(values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
     if ra == (None, None):
         ra = values.parse_ra_range(t.get("spec"))
     return {"tol": tol, "ra": ra, "ang": values.parse_angle(t.get("ang_hint"), angle_spread)}
@@ -269,7 +269,7 @@ class Builder:
         if self.kind not in products.NAMES:
             return ""
         t = self.first.text
-        ra = (values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
+        ra = values.ra_pair(values.parse_limit(t.get("ra_lo")), values.parse_limit(t.get("ra_hi")))
         angle = t.get("ang_hint") or next((v for b in body[:1] for k, v in b.items() if k.endswith("_ang")), "")
         try:
             return products.mismatch(self.kind, products.Written(lim["tol"], angle, ra, t.get("spec", ""),
@@ -318,15 +318,15 @@ class Builder:
         self.reconcile(official)
         for fid, label in (("qty", "수량"), ("note", "비고")):
             if fid in t:
-                self.head[fid] = t[fid]
-                self.add(p, fid, label, t[fid])
+                self.head[fid] = values.norm_ra(t[fid]) if fid == "note" and t[fid] else t[fid]
+                self.add(p, fid, label, self.head[fid])
         return day
 
     def reconcile(self, official: str) -> None:
         """현황표 대조: 닮은 미출고 행이 있으면 규격 글자를 그 값으로. 품명은 itemname 규칙 ([확인] 안 붙임)."""
         p, t = self.first, self.first.text
         self.row_id = ""
-        item, spec = t.get("item", ""), t.get("spec", "")
+        item, spec = t.get("item", ""), values.point(t.get("spec", ""))
         if "spec" not in t:                       # 태승: 품목 표 없음 — Tolerance 로 행ID 만 찾음
             got, _ = sheetrows.best(self.items, official, "", tol_text(t))
             self.row_id = got.row_id if got else ""
@@ -348,6 +348,7 @@ class Builder:
             spec = got.spec
             if same:
                 p.conf["spec"] = 1.0              # 숫자까지 같은 행이 있음 → 읽기 확인됨
+        spec = values.norm_spec(spec)
         self.head["spec"] = spec
         self.add(p, "spec", "규격", spec, why_spec)
 
@@ -364,15 +365,21 @@ class Builder:
 
     def hints(self, lim: dict) -> None:
         for n, p in enumerate(self.pages, 1):
+            printed_plus = forms.plus_printed(p.kind, p.layout["version"])       # v2 부터는 부호를 작업자가 씀
+            two = values.pair_of(p.text.get("tol_lo"), p.text.get("tol_hi"), printed_plus) if "tol_lo" in p.text else None
             for fid, f in p.layout["fields"].items():
                 if f["group"] != "hint" or (n > 1 and fid in p.inherited):
                     continue
-                raw, why = p.text.get(fid, ""), ""
+                raw, why = values.point(p.text.get(fid, "")), ""
                 shown = raw
-                if f["type"] == "signed" and raw:
+                if two and fid in ("tol_lo", "tol_hi"):          # 0 이 앞, 0 에도 부호 — 제출용은 차례대로, 검토 칸은 쓴 칸 그대로
+                    k = fid == "tol_hi"
+                    shown, why = two.own[k], values.UNSIGNED if two.unsigned[k] else ""
+                    if n == 1:
+                        self.head[fid] = two.texts[k]
+                elif f["type"] == "signed" and raw:
                     d = sign_of(raw)
                     shown = values.signed(d) if d is not None else raw
-                    printed_plus = forms.plus_printed(p.kind, p.layout["version"])       # v2 부터는 부호를 작업자가 씀
                     if d == 0:
                         shown = "+" + raw if printed_plus and raw[0] not in "+-" else raw
                     elif d is not None and raw[0] not in "+-" and not printed_plus:
@@ -381,9 +388,12 @@ class Builder:
                     shown = re.sub(r"\s*[°도]$", "", raw)
                 elif f["type"] in ("base", "tol"):
                     shown = raw.removeprefix("Ø").strip()
+                    if f["type"] == "tol" and shown:
+                        shown, guessed = values.norm_tol(shown, True)
+                        why = values.UNSIGNED if guessed else ""
                 if raw and not values.shape_ok(f["type"], raw):
                     why = "숫자 아님"
-                if n == 1:
+                if n == 1 and not (two and fid in ("tol_lo", "tol_hi")):
                     self.head[fid] = shown
                 if fid in p.filled:
                     own = values.parse_tol(p.text.get("spec")).base
@@ -391,6 +401,9 @@ class Builder:
                         why = f"괄호가 비어 기본값 — 규격 Ø{values.plain(own)} 와 다름"
                 label = f["label"] if n == 1 else f"{n}장째 {f['label']}"
                 self.add(p, fid, label, shown, why)
+            lo, hi = (values.parse_limit(self.head.get(k)) for k in ("ra_lo", "ra_hi"))
+            if n == 1 and lo is not None and hi is not None and lo > hi:          # Ra 0.3~0.2 → 0.2~0.3
+                self.head["ra_lo"], self.head["ra_hi"] = self.head["ra_hi"], self.head["ra_lo"]
         if self.kind in forms.TAG_FORMS and lim["tol"].base is None:
             p = self.first
             if not any(t.label == "공차 기준값" and t.reason for t in self.tiles):

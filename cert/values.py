@@ -62,6 +62,107 @@ def _sgn(sign: str, num: str) -> Decimal:
     return -dec(num) if sign == "-" else dec(num)
 
 
+NUMC = r"(?:(?:0|[1-9]\d*)(?:[.,]\d+)?|\.\d+)"           # 쉼표 소수점(0,025)까지 받는 숫자
+UNSIGNED = "부호 없음 (+ 로 읽음)"
+
+
+def point(text) -> str:
+    """숫자 안의 쉼표는 소수점 (인도네시아식 0,025 → 0.025). 천 단위 구분은 성적서 숫자에 없음."""
+    return re.sub(r"(?<=\d),(?=\d)", ".", str(text or ""))
+
+
+@dataclass(frozen=True)
+class Pair:
+    """공차 범위 하나. lo ≤ hi (범위 검사용), texts = 제출용 앞·뒤 글자 (0 이 있으면 0 이 앞, 0 에도 부호),
+    own = 쓴 칸 차례대로의 글자, unsigned = 쓴 칸 차례대로 '부호를 안 써 + 로 읽음'."""
+    lo: Decimal
+    hi: Decimal
+    texts: tuple[str, str]
+    own: tuple[str, str]
+    unsigned: tuple[bool, bool]
+
+    @property
+    def text(self) -> str:
+        return "~".join(self.texts)
+
+
+def pair(sa: str, na: str, sb: str, nb: str, plus: bool = False) -> Pair:
+    """(부호, 숫자) 둘 → 공차 범위. 모든 공차 표기(규격·Tolerance 줄·P/H 괄호·품목표)가 이것을 씀.
+    · 한쪽이 0: 0 이 앞, 둘 다 0 아닌 쪽의 부호 (그쪽에 부호가 없으면 0 에 쓴 부호, 그것도 없으면 +)
+      '0.00~0.025'·'0~+0.025'·'+0.025~0'·'+0~0.025' → '+0~+0.025', '-0.025~0'·'0~-0.025'·'-0~0.025' → '-0~-0.025'
+    · 둘 다 0 아님: 작은 값이 앞, 각 값에 부호. 부호를 안 쓴 값은 + 로 보되 unsigned (plus = + 가 인쇄된 양식)."""
+    sa, sb = (sa or "+", sb or "+") if plus else (sa, sb)
+    na, nb = point(na), point(nb)
+    va, vb = dec(na), dec(nb)
+    if va == 0 or vb == 0:
+        s_other, n_other, s_zero = (sb, nb, sa) if va == 0 else (sa, na, sb)
+        s = s_other if dec(n_other) else ""
+        s = s or s_zero or s_other or "+"
+        other = dec(n_other)
+        z, o = s + "0", s + ("0" if other == 0 else plain(abs(other)))
+        lo, hi = sorted((D0, -abs(other) if s == "-" else abs(other)))
+        return Pair(lo, hi, (z, o), (z, o) if va == 0 else (o, z), (False, False))
+    x, y = _sgn(sa or "+", na), _sgn(sb or "+", nb)
+    lo, hi = sorted((x, y))
+    return Pair(lo, hi, (signed(lo), signed(hi)), (signed(x), signed(y)), (not sa, not sb))
+
+
+def pair_of(a, b, plus: bool = False) -> Pair | None:
+    """칸 둘(태승 Tolerance 줄 하한·상한)의 글자 → Pair. 하나라도 숫자가 아니면 None."""
+    ma, mb = (re.match(rf"^([+-]?)({NUM})$", tight(t)) for t in (a, b))
+    return pair(*ma.groups(), *mb.groups(), plus) if ma and mb else None
+
+
+# 글 속 공차 범위: 부호 있는 값은 치수 바로 뒤에 붙어도(25.4-0.0~-0.025) 되고, 부호 없는 값은 앞이 숫자·Ø·글자가 아니어야 함
+# (Ø45.5~45.53 · Ra0.8~1.0 · 각도 25~35 는 공차가 아님).
+_TOL_IN = re.compile(rf"(?:(?<![\w.,Ø+-])|(?<=[\d)])(?=[+-]))(?<![Rr][Aa]\s)(?<![Rr][Aa][:=])"
+                     rf"([+-]?)\s*({NUMC})\s*~\s*([+-]?)\s*({NUMC})(?![\d.,])")
+_RA_IN = re.compile(rf"(Ra\s*[:=]?\s*)({NUMC})(\s*~\s*)({NUMC})(?![\d.,])", re.I)
+
+
+def norm_tol(text, known: bool = False) -> tuple[str, bool]:
+    """글 속 공차 범위를 pair 표기로 → (글, 부호를 짐작했나). known = 공차만 쓰는 칸 (P/H 괄호):
+    부호 없는 두 값(0.01~0.03)도 공차로 보고 + 로 읽음. 아니면(규격·비고) 부호도 0 도 없는 범위는 공차인지 몰라 그대로."""
+    guessed = False
+
+    def fix(m):
+        nonlocal guessed
+        sa, na, sb, nb = m.groups()
+        a, b = dec(point(na)), dec(point(nb))
+        if max(a, b) >= NEAR or (not known and not (sa or sb) and a and b):
+            return m.group(0)
+        p = pair(sa, na, sb, nb)
+        guessed = guessed or any(p.unsigned)
+        return p.text
+    return _TOL_IN.sub(fix, clean(text)), guessed
+
+
+def norm_ra(text) -> str:
+    """글 속 'Ra 0.3~0.2' → 'Ra 0.2~0.3' (작은 값이 앞). 값 하나·한쪽만 적힌 것은 그대로."""
+    def fix(m):
+        a, b = point(m.group(2)), point(m.group(4))
+        if dec(a) > dec(b):
+            a, b = b, a
+        return f"{m.group(1)}{a}{m.group(3)}{b}"
+    return _RA_IN.sub(fix, clean(text))
+
+
+def norm_spec(text) -> str:
+    """규격 칸: 쉼표 소수점 → 공차 범위 표기 → Ra 차례."""
+    s = clean(text)
+    return norm_ra(norm_tol(point(s))[0]) if s != NA else s
+
+
+def ra_pair(lo, hi) -> tuple[Decimal | None, Decimal | None]:
+    """조도 하한·상한 (둘 다 있으면 작은 값이 앞)."""
+    return tuple(sorted((lo, hi))) if lo is not None and hi is not None else (lo, hi)
+
+
+def tol_show(lo: Decimal, hi: Decimal) -> str:
+    """숫자 하한·상한 → 제출 표기 ('+0~+0.05', '-0~-0.025', '-0.01~+0.02')."""
+    return pair("-" if lo < 0 else "+", plain(abs(lo)), "-" if hi < 0 else "+", plain(abs(hi))).text
+
+
 def parse_tol(text) -> Tol:
     """'Ø45.43 +0~+0.05' · '45.5~45.53' · 'Ø25.4-0.0~-0.025' · 'Ø30 ±0.02' · 'Ø185+0.03' → 기준값·하한·상한.
     기준값이 둘 이상이라 하나로 못 정하면 base=None (추측하지 않음)."""
@@ -90,7 +191,8 @@ def parse_tol(text) -> Tol:
     elif m := re.match(rf"\(?±({NUM})", rest):
         lo, hi = -dec(m.group(1)), dec(m.group(1))
     elif m := re.match(rf"\(?([+-]?)({NUM})(?:~([+-]?)|/([+-]))({NUM})", rest):
-        lo, hi = sorted((_sgn(m.group(1), m.group(2)), _sgn(m.group(3) or m.group(4) or "", m.group(5))))
+        p = pair(m.group(1), m.group(2), m.group(3) or m.group(4) or "", m.group(5))
+        lo, hi = p.lo, p.hi
     elif m := re.match(rf"\(?([+-])({NUM})", rest):
         lo, hi = sorted((D0, _sgn(m.group(1), m.group(2))))
     if lo is not None and max(abs(lo), abs(hi)) > NEAR:
@@ -106,7 +208,7 @@ def parse_limit(text) -> Decimal | None:
 def parse_ra_range(text) -> tuple[Decimal | None, Decimal | None]:
     """규격 글 속 'Ra0.8~1.0' → (0.8, 1.0). 범위가 아니면 (None, None)."""
     m = re.search(rf"Ra({NUM})~({NUM})", tight(text), re.I)
-    return (dec(m.group(1)), dec(m.group(2))) if m else (None, None)
+    return ra_pair(dec(m.group(1)), dec(m.group(2))) if m else (None, None)
 
 
 def parse_angle(text, spread=5) -> tuple[Decimal | None, Decimal | None]:
@@ -181,7 +283,9 @@ def num_value(text, base: Decimal | None = None) -> Val:
                    "" if base is None or dec(m.group(1)) == base else f"기준값 {m.group(1)} ≠ {plain(base)}")
     if "~" in t and (tol := parse_tol(t)).lo is not None:           # '+0~+0.05' 처럼 편차를 범위로 쓴 것
         bad = base is not None and tol.base is not None and tol.base != base
-        return Val(s, () if bad else (tol.lo, tol.hi), f"기준값 {tol.base_text} ≠ {plain(base)}" if bad else "")
+        shown, guessed = norm_tol(point(s), True)
+        why = f"기준값 {tol.base_text} ≠ {plain(base)}" if bad else (UNSIGNED if guessed else "")
+        return Val(shown, () if bad else (tol.lo, tol.hi), why)
     if not _SIGNED_RE.match(t.removeprefix("Ø")):
         return Val(s, problem="숫자 아님")
     d, _, why = split_dev(t, base)
@@ -196,7 +300,7 @@ def ra_value(text) -> Val:
     if _NUM_RE.match(t):
         return Val("Ra " + plain(dec(t)), (dec(t),))
     if m := _RANGE_RE.match(t):
-        a, b = dec(m.group(1)), dec(m.group(2))
+        a, b = sorted((dec(m.group(1)), dec(m.group(2))))
         return Val(f"Ra {plain(a)}~{plain(b)}", (a, b))
     return Val(s, problem="숫자 아님")
 
