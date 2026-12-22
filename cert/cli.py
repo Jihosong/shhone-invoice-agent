@@ -119,6 +119,70 @@ def cmd_read(path: str, db_path: str, out: str | None = None, vision=None, items
     return 0
 
 
+def cmd_redo(path: str, con: sqlite3.Connection, cfg: dict | None = None, vision=None, items=None, printer=None,
+             notify=None) -> int:
+    """cert read <파일> --redo: 같은 스캔의 이전 기록(certs 행, 완료성적서의 제출용 PDF·검토 JPG)을 지우고
+    감시와 똑같이 다시 처리 (DB·완료성적서·자동 인쇄). 처리됨 폴더의 원본은 그 자리에 둠. 문자 대신 화면에 출력."""
+    from cert import clients, sheetrows, store, watch
+    from cert.vision import VisionError
+
+    src = Path(path).resolve()
+    if not src.is_file():
+        print(f"파일 없음: {src}")
+        return 1
+    cfg = cfg if cfg is not None else _cfg()
+    opts = watch.options(cfg)
+    if not opts["inbox"] or not opts["done"]:
+        print("config cert.inbox·cert.done 이 비어 있음")
+        return 1
+    if opts["auto_print"] and printer is None:
+        from gyeongri import web as gw
+        if gw.headless_session():
+            import desktop_run
+            print(desktop_run.hint(f'cert read "{src}" --redo'))
+            return 1
+    store.ensure_tables(con)
+    old = [dict(zip(store.ALL, r)) for r in con.execute(
+        f"SELECT {', '.join(store.ALL)} FROM certs WHERE lower(source_path)=lower(?)", (str(src),))]
+    gone: list[Path] = []
+    for rec in old:
+        for f in (result_file(rec, opts["done"]), Path(rec["review_path"] or "")):
+            if f is not None and f.is_file():
+                try:
+                    f.unlink()
+                except OSError as e:
+                    print(f"이전 파일을 못 지움 (열려 있음?) {f}: {e} — 다시 처리 안 함")
+                    return 1
+                gone.append(f)
+        con.execute("DELETE FROM certs WHERE report_no=?", (rec["report_no"],))
+    con.commit()
+    for rec in old:
+        print(f"이전 기록 지움 {rec['report_no']}" + (f" (인쇄 {rec['printed_at']})" if rec["printed_at"] else ""))
+    for f in gone:
+        print(f"  지움 {f}")
+    master = clients.load_master(con)
+    if items is None:
+        try:
+            items = sheetrows.from_sheets(cfg, master, names=[])
+        except Exception as e:  # noqa: BLE001 — 시트를 못 읽어도 다시 처리는 계속
+            print(f"현황표 읽기 실패 ({type(e).__name__}) — 대조 없이 읽음")
+            items = []
+    w = watch.CertWatch(cfg, con, vision=vision, master=master, printer=printer,
+                        notify=notify or (lambda text: print("알림: " + text)))
+    try:
+        reports = w.process(src, None, items)
+    except (CertError, VisionError) as e:
+        print(f"실패: {e}")
+        return 1
+    for r in reports:
+        rec = store.get(con, r.report_no) or {}
+        how = ("인쇄함 " + rec["printed_at"]) if rec.get("printed_at") else (
+            f"인쇄 실패 ({rec['print_error']})" if rec.get("print_error") else
+            f"보류 — 확인 {len(r.checks)}칸 ({', '.join(r.checks)})" if r.checks else "인쇄 안 함 (auto_print 꺼짐)")
+        print(f"== {r.report_no}  {r.client}  검사 {r.day}  {how}\n  {rec.get('result_path', '')}")
+    return 0
+
+
 def cmd_find(con: sqlite3.Connection, query: str) -> int:
     from cert import store
     rows = store.find(con, query)

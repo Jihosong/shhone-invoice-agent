@@ -832,12 +832,14 @@ def cmd_cert(args: argparse.Namespace) -> None:
     sys.stdout.reconfigure(errors="replace")      # 파이프(cp949)로 받으면 '—' 에서 죽지 않게
     if args.cert_cmd == "blank":
         sys.exit(cli.cmd_blank(args.kind, args.copies, args.out))
-    if args.cert_cmd == "read":
+    if args.cert_cmd == "read" and not args.redo:
         from config.settings import settings
         sys.exit(cli.cmd_read(args.file, settings.DB_PATH, args.out, debug=args.debug))
     con = _db()
     try:
-        if args.cert_cmd == "find":
+        if args.cert_cmd == "read":
+            rc = cli.cmd_redo(args.file, con)
+        elif args.cert_cmd == "find":
             rc = cli.cmd_find(con, " ".join(args.query))
         elif args.cert_cmd == "status":
             rc = cli.cmd_status(con)
@@ -1021,11 +1023,13 @@ def main() -> None:
     p_ceb.add_argument("--copies", type=int, default=1, help="한 파일에 몇 장 (기본 1)")
     p_ceb.add_argument("--out", help="저장 폴더 (기본 config cert.blank_dir = 빈성적서 폴더)")
     p_ceb.set_defaults(func=cmd_cert)
-    p_cer = p_ce.add_parser("read", help="스캔을 읽기만 (정확도 시험): 값 출력 + 검토 JPG. 원본·완료성적서·DB·문자 안 건드림")
+    p_cer = p_ce.add_parser("read", help="스캔을 읽기만 (정확도 시험): 값 출력 + 검토 JPG. 원본·완료성적서·DB·문자 안 건드림 (--redo 면 다시 처리)")
     p_cer.add_argument("file")
     p_cer.add_argument("--dry-run", action="store_true", help="안 줘도 같음 - read 는 늘 읽기만 함")
     p_cer.add_argument("--out", help="검토 JPG 폴더 (기본 data/cert/read/<파일>_<시각>)")
     p_cer.add_argument("--debug", action="store_true", help="정렬된 쪽에 칸 자리를 빨간 사각형으로 그린 _정렬.jpg 도 저장")
+    p_cer.add_argument("--redo", action="store_true",
+                       help="같은 스캔의 이전 기록(DB·완료성적서 PDF·검토 JPG)을 지우고 감시처럼 다시 처리 (DB·완료성적서·자동 인쇄)")
     p_cer.set_defaults(func=cmd_cert)
     p_cef = p_ce.add_parser("find", help="만든 성적서 찾기: find <ReportNo 또는 거래처>")
     p_cef.add_argument("query", nargs="+")

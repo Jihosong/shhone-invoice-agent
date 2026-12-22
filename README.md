@@ -572,6 +572,8 @@ python agent.py gyeongri status                          # 크롬 살아 있음�
 python agent.py cert blank [A|AC|P|H|T|M|C|S|all] [--copies N] [--out 폴더]   # 현장용 빈 양식 (기본 cert.blank_dir)
 python agent.py cert read <스캔파일> [--debug]   # --debug: 칸 자리를 그린 _정렬.jpg 도.
                                           # 판독 시험: 값·검토 JPG·PDF 미리보기(data/cert/read). 원본·완료 폴더·certs·문자 안 건드림
+python agent.py cert read <스캔파일> --redo       # 다시 처리: 그 스캔의 certs 행·완료성적서 PDF·검토 JPG 를 지우고 감시와 똑같이
+                                          # (DB·완료성적서·자동 인쇄, 처리됨의 원본은 그 자리). 문자 대신 화면 출력. SSH 면 desktop_run 으로
 python agent.py cert find <ReportNo|거래처> / cert status / cert print <ReportNo> [--force]
 ```
 - 양식: A 기본 뚫린 · AC 기본 막힌 · P 코리아나까조 · H 해길상사 · T 태승기계 · M 모베이스 · C 씨에스엠 · S 신명하이텍. 현장용과 제출용은 `cert/forms.py` 가
@@ -594,6 +596,10 @@ python agent.py cert find <ReportNo|거래처> / cert status / cert print <Repor
 - 읽기: 코너마크 4개로 정렬 → QR 찾기 무늬가 양식 정위치(일반 오른쪽 아래, 태승·신명 그림 옆 오른쪽 위)에 오도록 방향을 바로 세움
   (거꾸로 180°·가로 90°/270° 스캔도, QR 글자를 못 읽어도 위치로) → QR 로 종류 → 표 단위로 칸을 모아 Haiku, 확신 0.8 미만·숫자 꼴 아님·글씨 있는데 빈 답인 칸만 Sonnet.
   기록 `logs/ai_calls.jsonl` source=cert_read, 하루 500회까지. 스캔할 때 네 귀퉁이 검은 표시가 잘리면 `[정렬 실패]`.
+- 검사일자(`values.inspection_date`): 기본은 **스캔한 날**(스캐너 파일 이름 `scan_2026-12-22_…`·`img20261218_…`, 없으면 파일 수정 시각).
+  AI 에 스캔 날짜를 알려 주고 손글씨가 그 날짜와 맞는지 먼저 보게 함. 같거나 년도만 두 자리(`26`)면 스캔 날짜, 스캔 날짜 ±1년 안의
+  다른 실제 날짜면 그 날짜, 못 읽음·빈칸·없는 날짜·1년 넘게 차이는 스캔 날짜. 검사일자로는 `[확인]`·보류 없음(둘째 장 날짜가 달라도) —
+  검토 JPG 에 `검사일자: 스캔 날짜 사용` / `손글씨 날짜 사용` 한 줄. Report No 날짜도 이것.
 - 수신(기본 양식 A·AC 손글씨, `cert/clients.py`): AI 에 후보(단골 목록 `config/cert_clients.yaml` → 임가공·호닝파이프 당월 탭 거래처)를 같이 보내
   읽은 글자와 고른 후보를 둘 다 받고, 읽은 글자를 ⓪ 거의 그대로 쓴 이름(전체 clients·별칭·당월 탭 0.92) ① 단골 0.75 ② 당월 탭 0.80
   ③ 전체 clients 0.90(2등과 0.10 차이) 차례로 대조 — 맞으면 멈춤, 다 안 되면 가장 가까운 이름 + `[확인]`. 닮음은 자모 편집 거리

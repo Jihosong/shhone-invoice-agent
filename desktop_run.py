@@ -100,6 +100,7 @@ def run_remote(args: list[str], timeout: float = DEFAULT_TIMEOUT, poll: float = 
 
 
 def main(argv: list[str]) -> int:
+    sys.stdout.reconfigure(errors="replace")      # SSH 콘솔(cp949)에서 '—' 같은 글자로 중계가 죽지 않게
     if argv[:1] == ["exec"] and len(argv) == 2:
         return run_exec(Path(argv[1]))
     timeout = DEFAULT_TIMEOUT

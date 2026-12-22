@@ -104,7 +104,7 @@ def tol_text(cells: dict) -> str:
 
 
 # ---------------------------------------------------------------- 쪽 읽기
-def read_page(img, no: int, vision, tag: str = "", candidates=(), item_hints=()) -> Page:
+def read_page(img, no: int, vision, tag: str = "", candidates=(), item_hints=(), day: date | None = None) -> Page:
     try:
         al = align.align(img)
         lay = forms.load_layout(al.kind, al.version)
@@ -122,7 +122,8 @@ def read_page(img, no: int, vision, tag: str = "", candidates=(), item_hints=())
         pg.crop[fid], pg.ink[fid] = c.img, c.ink
         groups.setdefault("table" if f["group"] == "table" else "head", []).append(c)
     for name in ("head", "table"):
-        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip(), candidates, item_hints)
+        got = vision.read(groups.get(name) or [], f"{tag} {no}쪽 {al.kind} {name}".strip(), candidates, item_hints,
+                          day)
         for fid, a in got.items():
             pg.text[fid], pg.conf[fid] = a["text"], a["conf"]
             if fid == "client":
@@ -130,7 +131,7 @@ def read_page(img, no: int, vision, tag: str = "", candidates=(), item_hints=())
     return pg
 
 
-def read_pages(path, vision, progress=None, candidates=(), item_hints=()) -> list[Page]:
+def read_pages(path, vision, progress=None, candidates=(), item_hints=(), day: date | None = None) -> list[Page]:
     path = Path(path)
     imgs = [(i, im) for i, im in enumerate(align.load_pages(path), 1) if not align.is_blank(im)]
     if not imgs:
@@ -139,7 +140,7 @@ def read_pages(path, vision, progress=None, candidates=(), item_hints=()) -> lis
     for i, im in imgs:
         if progress:
             progress(f"성적서 {path.name} {i}쪽")
-        out.append(read_page(im, i, vision, path.name, candidates, item_hints))
+        out.append(read_page(im, i, vision, path.name, candidates, item_hints, day))
     return out
 
 
@@ -303,19 +304,12 @@ class Builder:
             if hit.line:
                 self.notes.append(f"수신 '{t['client']}': {hit.line}")
         self.head["client"] = self.client
-        day = self.scan_day
         ids = [f"insp_{k}" for k in "ymd"]
-        shown, got, why = values.read_date(*(t.get(i, "") for i in ids), self.scan_day)
-        low = next((p.low(i) for i in ids if p.low(i)), "")
-        crop = [p.crop[i] for i in ids if i in p.crop]
-        if got:
-            day = got
-        elif not any(shown) and not low:
-            shown, why = (str(day.year), str(day.month), str(day.day)), ""
-        self.head.update(zip(ids, shown))
-        text = "-".join(shown) if any(shown) else ""
-        if text or low or why:
-            self.tiles.append(Tile("검사일자", hstack(crop), text, low or why))
+        day, hand = values.inspection_date(*(t.get(i, "") for i in ids), self.scan_day)
+        self.head.update(zip(ids, (str(day.year), str(day.month), str(day.day))))
+        written = "-".join(t.get(i, "") for i in ids) if any(t.get(i) for i in ids) else ""
+        note = "검사일자: 손글씨 날짜 사용" if hand else "검사일자: 스캔 날짜 사용" + (f" (읽은 글자 {written})" if written else "")
+        self.tiles.append(Tile("검사일자", hstack([p.crop[i] for i in ids if i in p.crop]), day.isoformat(), "", note))
         self.reconcile(official)
         for fid, label in (("qty", "수량"), ("note", "비고")):
             if fid in t:
@@ -354,10 +348,10 @@ class Builder:
         self.add(p, "spec", "규격", spec, why_spec)
 
     def same_head(self) -> None:
-        """둘째 장부터 다시 쓴 머리글이 첫 장과 다르면 [확인] (제출용은 첫 장 값)."""
+        """둘째 장부터 다시 쓴 머리글이 첫 장과 다르면 [확인] (제출용은 첫 장 값). 검사일자는 빼고 (스캔 날짜 규칙)."""
         for n, p in enumerate(self.pages[1:], 2):
             for fid in HEAD_INHERIT:
-                if fid not in p.text or fid in p.inherited or fid == "item":
+                if fid not in p.text or fid in p.inherited or fid == "item" or fid.startswith("insp_"):
                     continue
                 a, b = values.tight(self.first.text[fid]), values.tight(p.text[fid])
                 if a != b and b:
@@ -547,6 +541,13 @@ def hstack(imgs: list[np.ndarray]) -> np.ndarray | None:
 
 
 def scan_day(path) -> date:
+    """스캔한 날: 스캐너가 붙인 파일 이름 날짜(scan_2026-12-22_…, img20261218_…), 없으면 파일 수정 시각."""
+    m = re.search(r"(20\d\d)-?(\d\d)-?(\d\d)", Path(path).stem)
+    if m:
+        try:
+            return date(*map(int, m.groups()))
+        except ValueError:
+            pass
     return date.fromtimestamp(Path(path).stat().st_mtime)
 
 
@@ -555,7 +556,7 @@ def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=N
     """파일 하나(여러 쪽 = 한 작업) → 보고서들. month = 당월 탭 거래처 정식명들. 사람이 봐야 하면 CertError, AI 가 안 되면 VisionError."""
     day = scan_day(path)
     picker = clients.Picker(master, month)
-    pages = read_pages(path, vision, progress, picker.names, itemname.hints(sheet_items or ()))
+    pages = read_pages(path, vision, progress, picker.names, itemname.hints(sheet_items or ()), day)
     inherit(pages)
     default_tol(pages)
     used: set[str] = set()

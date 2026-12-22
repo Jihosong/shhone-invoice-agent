@@ -173,18 +173,20 @@ class CertWatch:
             self.fail(path, f"[처리 오류] {type(e).__name__}")
         return path
 
-    def process(self, path: Path, snapshots: dict | None) -> list:
+    def process(self, path: Path, snapshots: dict | None, items=None) -> list:
+        """items 를 주면 현황표 행으로 그것을 씀 (cert read --redo). 이미 처리됨 폴더에 있는 원본은 그 자리에 둠."""
         from cert import clients, output, reader, sheetrows, store
 
         if self.vision is None:
             self.vision = make_vision(self.opts, self.progress)
         master = self.master or clients.load_master(self.con)
         month: list[str] = []
-        try:
-            items = sheetrows.from_snapshots(self.cfg, snapshots or {}, month)
-        except Exception:  # noqa: BLE001 — 대조는 있으면 좋은 것
-            logger.exception("성적서 현황표 대조 준비 실패 — 손글씨대로")
-            items = []
+        if items is None:
+            try:
+                items = sheetrows.from_snapshots(self.cfg, snapshots or {}, month)
+            except Exception:  # noqa: BLE001 — 대조는 있으면 좋은 것
+                logger.exception("성적서 현황표 대조 준비 실패 — 손글씨대로")
+                items = []
         reports = reader.read_file(path, self.vision, master, items, float(self.opts["angle_tol_deg"]),
                                    lambda no: store.exists(self.con, no), self.progress, month)
         arrived = path.stat().st_mtime
@@ -193,7 +195,8 @@ class CertWatch:
         done.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="cert_") as tmp:
             made = [(r, *output.write(r, tmp)) for r in reports]      # 다 만든 뒤에 옮김
-            kept = move(path, self.inbox / DONE_DIR / f"{self.now():%Y-%m}")
+            stay = path.parent.parent == self.inbox / DONE_DIR
+            kept = path if stay else move(path, self.inbox / DONE_DIR / f"{self.now():%Y-%m}")
             out: list[Path] = []
             try:
                 for r, pdf, jpg in made:
@@ -205,7 +208,8 @@ class CertWatch:
                 self.con.rollback()
                 for f in out:
                     f.unlink(missing_ok=True)
-                shutil.move(str(kept), str(path))                     # 원본을 되돌려 놓고 위에서 처리
+                if not stay:
+                    shutil.move(str(kept), str(path))                 # 원본을 되돌려 놓고 위에서 처리
                 raise
         renamed = [x for x in (self.mark_first(rec) for rec in bare) if x]
         logger.info("성적서 {} → {}", path.name, ", ".join(r.base_name for r in reports))

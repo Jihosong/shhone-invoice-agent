@@ -74,6 +74,11 @@ ITEM_HINTS = """item 칸(품명)에 자주 나오는 말이다. 힌트일 뿐이
 힌트:
 """
 
+DATE_HINT = """insp_y·insp_m·insp_d 칸(검사일자)에는 대개 이 종이를 스캔한 날 {d.year}년 {d.month}월 {d.day}일을 쓴다.
+- 먼저 손글씨가 이 날짜와 일치하는지 확인한다. 일치하면 (년도를 두 자리 '{yy}' 로 썼어도) insp_y "{d.year}", insp_m "{d.month}", insp_d "{d.day}" 로 답한다.
+- 명백히 다른 날짜가 적혀 있을 때만 그 날짜를 답한다.
+"""
+
 
 class VisionError(Exception):
     """비전 호출 실패 (연결·한도·거절·깨진 답) — 파일 잘못이 아니므로 나중에 다시 해 볼 수 있음."""
@@ -137,8 +142,10 @@ class CertVision:
             self.client = make_client(timeout=API_TIMEOUT, max_retries=API_RETRIES)
         return self.client
 
-    def call(self, model: str, cells: list[Cell], tag: str = "", candidates=(), items=()) -> dict[str, dict]:
+    def call(self, model: str, cells: list[Cell], tag: str = "", candidates=(), items=(),
+             day: date | None = None) -> dict[str, dict]:
         """한 번 호출 → {칸ID: {"text", "conf"}}. 수신 칸이 있고 candidates 를 주면 그 칸에 "pick"(고른 후보)도. items = 품명 힌트.
+        day = 스캔한 날 (검사일자 칸이 있으면 그 날짜와 맞는지 먼저 보라고 알림).
         답에 없는 칸은 conf 0. 실패하면 VisionError."""
         from pricer_ai import calls_today, log_call
 
@@ -153,6 +160,8 @@ class CertVision:
         extra = [{"type": "text", "text": head + "\n".join(f"- {' '.join(n.split())}" for n in names)}
                  for head, names, on in ((CANDIDATES, candidates, ask),
                                          (ITEM_HINTS, items, bool(items) and any(c.id == "item" for c in cells))) if on]
+        if day and any(c.id.startswith("insp_") for c in cells):
+            extra.append({"type": "text", "text": DATE_HINT.format(d=day, yy=f"{day.year % 100:02d}")})
         listing = "\n".join(f"{c.id}: {HINTS.get(c.typ, '글')}" for c in cells)
         rec = {"ts": datetime.now().isoformat(timespec="seconds"), "source": SOURCE, "model": model, "tag": tag,
                "cells": len(cells)}
@@ -200,20 +209,20 @@ class CertVision:
         return (ans["conf"] < CONF_OK or not values.shape_ok(cell.typ, ans["text"])
                 or bool(ans["text"]) != (cell.ink >= INK_MIN))
 
-    def read(self, cells: list[Cell], tag: str = "", candidates=(), items=()) -> dict[str, dict]:
+    def read(self, cells: list[Cell], tag: str = "", candidates=(), items=(), day: date | None = None) -> dict[str, dict]:
         """칸들 읽기 → {칸ID: {"text", "conf", "model"}}. 미심쩍은 칸만 한 번 더 (상위 모델)."""
         if not cells:
             return {}
         out: dict[str, dict] = {}
         try:
-            out = {k: {**v, "model": self.model} for k, v in self.call(self.model, cells, tag, candidates, items).items()}
+            out = {k: {**v, "model": self.model} for k, v in self.call(self.model, cells, tag, candidates, items, day).items()}
         except VisionError:
             again = cells
         else:
             again = [c for c in cells if self.doubtful(c, out[c.id])]
         if again:
             try:
-                for k, v in self.call(self.fallback, again, f"{tag} 재판독".strip(), candidates, items).items():
+                for k, v in self.call(self.fallback, again, f"{tag} 재판독".strip(), candidates, items, day).items():
                     out[k] = {**v, "model": self.fallback}
             except VisionError:
                 if not out:

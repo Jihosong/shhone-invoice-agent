@@ -376,20 +376,21 @@ def shape_ok(typ: str, text) -> bool:
 
 
 # ---------------------------------------------------------------- 날짜
-def read_date(y, m, d, fallback: date) -> tuple[tuple[str, str, str], date | None, str]:
-    """년·월·일 칸 → (쓸 글자 셋, 날짜, 문제). 다 비었으면 (빈칸, None, '')."""
-    raw = [re.sub(r"\D", "", clean(v)) for v in (y, m, d)]
-    if not any(clean(v) for v in (y, m, d)):
-        return ("", "", ""), None, ""
-    why = ""
-    if not raw[0]:
-        raw[0], why = str(fallback.year), "년 빈칸"
-    if len(raw[0]) == 2:
-        raw[0] = "20" + raw[0]
-    try:
-        got = date(*(int(v) for v in raw))
-    except ValueError:
-        return tuple(clean(v) for v in (y, m, d)), None, "날짜 아님"
-    if abs((got - fallback).days) > 366:
-        why = "스캔 날짜와 1년 넘게 차이"
-    return (str(got.year), str(got.month), str(got.day)), got, why
+def inspection_date(y, m, d, scan: date) -> tuple[date, bool]:
+    """검사일자 칸 → (쓸 날짜, 손글씨 날짜를 썼나). 기본은 스캔한 날.
+    손글씨가 스캔 날짜와 같거나 년도만 두 자리(26)면 스캔 날짜, 스캔 날짜 ±1년 안의 다른 실제 날짜면 그 날짜,
+    못 읽음·빈칸·말이 안 되는 날짜도 스캔 날짜. [확인] 은 붙이지 않는다."""
+    yy, mm, dd = (re.sub(r"\D", "", clean(v)) for v in (y, m, d))
+    if not (mm and dd):
+        return scan, False
+    years = [int(yy) + (2000 if int(yy) < 100 else 0)] if yy else [scan.year, scan.year - 1, scan.year + 1]
+    for year in years:
+        try:
+            got = date(year, int(mm), int(dd))
+        except ValueError:
+            continue
+        if got != scan and abs((got - scan).days) <= 366:
+            return got, True
+        if got == scan:
+            break
+    return scan, False

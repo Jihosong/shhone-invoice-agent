@@ -644,11 +644,24 @@ def test_haegil_bracket_normalized_in_pdf(tmp_path, blanks):
     assert r.pages[0]["tol_hint"] == "45.43 +0.01~+0.05" and "공차 힌트" in r.checks
 
 
-def test_read_date():
-    assert values.read_date("26", "12", "8", DAY) == (("2026", "12", "8"), date(2026, 12, 8), "")
-    assert values.read_date("", "", "", DAY) == (("", "", ""), None, "")
-    assert values.read_date("", "12", "8", DAY)[2] == "년 빈칸"
-    assert values.read_date("2026", "13", "8", DAY)[1:] == (None, "날짜 아님")
+def test_inspection_date():
+    """기본은 스캔한 날. 두 자리 년도(26·0026)는 스캔 날짜, ±1년 안의 다른 실제 날짜만 손글씨대로."""
+    scan = date(2026, 12, 22)
+    f = values.inspection_date
+    assert f("2026", "12", "22", scan) == (scan, False)
+    assert f("26", "12", "22", scan) == (scan, False)
+    assert f("0026", "12", "22", scan) == (scan, False)          # 실제 사고: 서기 26년 → SH-AC-00261222
+    assert f("2026", "12", "8", scan) == (date(2026, 12, 8), True)
+    assert f("26", "12", "8", scan) == (date(2026, 12, 8), True)
+    assert f("", "12", "8", scan) == (date(2026, 12, 8), True)   # 년 빈칸 → 스캔 년도
+    assert f("", "1", "3", date(2027, 1, 2)) == (date(2027, 1, 3), True)
+    assert f("2025", "12", "30", date(2026, 1, 2)) == (date(2025, 12, 30), True)
+    assert f("", "", "", scan) == (scan, False)
+    assert f("2026", "13", "8", scan) == (scan, False)            # 없는 날짜
+    assert f("2026", "2", "30", scan) == (scan, False)
+    assert f("2024", "12", "22", scan) == (scan, False)           # 1년 넘게 차이
+    assert f("2026", "12", "", scan) == (scan, False)
+    assert f("?", "?", "?", scan) == (scan, False)
 
 
 # ---------------------------------------------------------------- 판독 (가짜 비전)
@@ -823,6 +836,40 @@ def test_blank_inspection_date_uses_scan_file_date(tmp_path, blanks):
     assert r.day == DAY and [r.pages[0][f"insp_{k}"] for k in "ymd"] == ["2026", "12", "16"] and not r.checks
 
 
+def test_inspection_date_defaults_to_scan_day_without_check(tmp_path, blanks):
+    """'2026' 을 '0026' 으로 읽어도 스캔 날짜 (SH-AC-00261222 사고). 다른 실제 날짜만 손글씨대로. 어느 쪽도 [확인] 없음."""
+    rows = h_rows(1)
+    (r,), fake = read(tmp_path, blanks, [("H", {**HH, **rows, "insp_y": "0026"})], low={"insp_y": 0.3})
+    tile = next(t for t in r.tiles if t.label == "검사일자")
+    assert r.day == DAY and "-20261216-" in r.report_no and not r.checks
+    assert [r.pages[0][f"insp_{k}"] for k in "ymd"] == ["2026", "12", "16"]
+    assert tile.reason == "" and tile.note.startswith("검사일자: 스캔 날짜 사용") and tile.value == "2026-12-16"
+    hint = [c["text"] for *_, kw in fake.calls for c in kw["messages"][0]["content"][2:] if "insp_y" in c.get("text", "")]
+    assert hint and "2026년 12월 16일" in hint[0] and "명백히 다른 날짜" in hint[0]
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, **rows, "insp_d": "14"})])
+    tile = next(t for t in r.tiles if t.label == "검사일자")
+    assert r.day == date(2026, 12, 14) and "-20261214-" in r.report_no and not r.checks
+    assert tile.note == "검사일자: 손글씨 날짜 사용" and r.pages[0]["insp_d"] == "14"
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, **rows, "insp_y": "2024"})])
+    assert r.day == DAY and not r.checks                                   # 1년 넘게 차이 → 보류 없이 스캔 날짜
+
+
+def test_second_sheet_other_date_is_not_a_check(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("H", {**HH, **h_rows(1)}), ("H", {**HH, **h_rows(1, 2), "insp_d": "15"})])
+    assert not r.checks and r.day == DAY
+
+
+def test_scan_day_from_scanner_file_name(tmp_path):
+    for name, day in (("scan_2026-12-22_19-24-30.pdf", date(2026, 12, 22)), ("img20261218_08484501.pdf", date(2026, 12, 18))):
+        f = tmp_path / name
+        f.write_bytes(b"x")
+        assert reader.scan_day(f) == day
+    f = tmp_path / "TEST1.pdf"
+    f.write_bytes(b"x")
+    os.utime(f, (datetime(2026, 12, 16, 9).timestamp(),) * 2)
+    assert reader.scan_day(f) == DAY
+
+
 def test_basic_form_client_matching(tmp_path, blanks):
     cells = {**DATES, "client": "대한 정밀", "item": "실린더", "spec": "Ø30 +0~+0.03", "qty": "2", "X_A": "30.02",
              "ra": "0.4", "ang": "45"}
@@ -988,7 +1035,8 @@ def test_item_name_rules(tmp_path, blanks):
     name, _, fake = one("실린더", 0.5, "")
     assert name == ""
     content = fake.calls[0][2]["messages"][0]["content"]
-    assert len(content) == 4 and "- 실린더라이너\n" in content[3]["text"] and "- 도파관 호닝" in content[3]["text"]
+    assert len(content) == 5 and "- 실린더라이너\n" in content[3]["text"] and "- 도파관 호닝" in content[3]["text"]
+    assert "2026년 12월 16일" in content[4]["text"]
     (r,), _ = read(tmp_path, blanks, [("A", base)], wrong={"item": "실린더"}, fixed={"item": ("실린더", 0.9)})
     assert r.pages[0]["item"] == "" and not r.checks                    # 안 쓴 칸을 힌트로 지어낸 것
 
@@ -1041,7 +1089,7 @@ def test_sinmyeong_form_is_taeseung_with_other_name(tmp_path, blanks):
     one, two = reports
     assert (one.kind, one.client, one.source_pages, two.kind) == ("S", "신명하이텍", [1, 3], "T")
     assert one.report_no == "SH-S-20261216-AB12CD" and not one.checks and one.pages[1]["r2_tag"] == "#12"
-    assert all(len(kw["messages"][0]["content"]) == 2 for *_, kw in fake.calls)       # 수신이 인쇄된 양식은 후보를 안 보냄
+    assert all(len(kw["messages"][0]["content"]) == 2 + ("insp_y" in ids) for _, ids, kw in fake.calls)  # 수신이 인쇄된 양식은 후보를 안 보냄 (날짜 안내만)
     (r,), _ = read(tmp_path, blanks, [("S", {**t_page(lo="-0.02"), "tol_hi": "0.03"})], cert_master())
     assert r.checks == ["공차 상한"] and r.pages[0]["tol_hi"] == "+0.03"
     (r,), _ = read(tmp_path, blanks, [("S", {**t_page(), "tol_hi": "0.03"})], cert_master())
@@ -1267,6 +1315,38 @@ def test_watch_waits_for_stable_size_then_processes(env, blanks):
     assert sorted(p.name for p in env.done.iterdir()) == [f"해길상사_20261216_{no}.pdf", f"해길상사_20261216_{no}_검토.jpg"]
     assert n == 0 and env.sms == ["성적서 해길상사 완료"] and os.path.exists(pdf)
     assert w.tick() is None and len(env.sms) == 1
+
+
+def test_cert_read_redo_replaces_old_record_and_prints(env, blanks, monkeypatch):
+    """cert read --redo: 이전 certs 행·완료성적서 파일을 지우고 다시 처리 (원본은 처리됨에 그대로, 중복 번호 아님, 자동 인쇄)."""
+    cells = {**HH, **h_rows(1)}
+    old = {**cells, "insp_y": "0026"}
+    w = env.watch([old])
+    path = save_pdf(env.inbox / "scan_2026-12-16_15-00-00.pdf", [scan(blanks, "H", old)])
+    w.tick()
+    env.t[0] = 9
+    assert w.tick() == path
+    src = env.inbox / "처리됨" / "2026-12" / path.name
+    (first,) = env.con.execute("SELECT report_no FROM certs").fetchone()
+    env.con.execute("UPDATE certs SET n_check=1, checks='검사일자'")            # 예전 규칙이 남긴 보류 기록인 척
+    stale = env.done / f"해길상사_00261216_{first}_확인필요.pdf"
+    (env.done / f"해길상사_20261216_{first}.pdf").rename(stale)
+    env.con.execute("UPDATE certs SET result_path=?", (str(stale),))
+    env.con.commit()
+    v, _ = vis(env.tmp, [cells])
+    cfg = {**env.cfg, "cert": {**env.cfg["cert"], "auto_print": True}}
+    said = []
+    assert cli.cmd_redo(str(src), env.con, cfg, vision=v, items=[], printer=fake_printer(env.printed),
+                        notify=said.append) == 0
+    rows = env.con.execute("SELECT report_no, source_path, n_check, printed_at FROM certs").fetchall()
+    assert len(rows) == 1 and rows[0][1] == str(src) and rows[0][2] == 0 and rows[0][3]
+    assert "-20261216-" in rows[0][0] and src.exists() and not list((env.inbox / "처리됨" / "2026-12").glob("* (2)*"))
+    assert sorted(p.name for p in env.done.iterdir()) == [f"해길상사_20261216_{rows[0][0]}.pdf",
+                                                          f"해길상사_20261216_{rows[0][0]}_검토.jpg"]
+    assert len(env.printed) == 1 and len(said) == 1 and said[0].startswith("성적서 해길상사 완료")
+    monkeypatch.setattr("gyeongri.web.headless_session", lambda: True)
+    assert cli.cmd_redo(str(src), env.con, cfg) == 1                        # 화면 없는 세션은 desktop_run 안내, 아무것도 안 지움
+    assert env.con.execute("SELECT COUNT(*) FROM certs").fetchone()[0] == 1
 
 
 def feed(env, w, blanks, name, kind, cells, minute):
