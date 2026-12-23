@@ -1771,6 +1771,27 @@ def test_notice_with_every_reason_fits_one_page(tmp_path):
     assert all("".join(x.split()) in text for x in lines if "─" not in x)
 
 
+@pytest.mark.parametrize("kind", ["A", "AC", "AM", "ACM"])
+def test_basic_forms_hold_blank_spec(env, blanks, kind):
+    """기본 양식 4종: 규격(기준값)이 비면 성적서 대신 작업자용 안내문, 쓰면 인쇄."""
+    env.cfg["cert"]["auto_print"] = True
+    good = am_page(n=1) if kind in forms.BASIC_TAG else {**RANGE_PAGE}
+    bad = without(good, "spec", "tol_base", "tol_lo", "tol_hi")
+    w = env.watch([bad, good])
+    run_one(env, w, "a.pdf", [scan(blanks, kind, bad)])
+    text = " ".join(env.printed[0][1].split())
+    assert len(env.printed) == 1 and "규격(Ø·공차)을 적고 다시 스캔하세요" in text and "BENNY" not in text
+    assert "Tulis ukuran (Ø·toleransi) lalu scan ulang" in text
+    assert env.con.execute("SELECT printed_at FROM certs").fetchall() == [(None,)]
+    run_one(env, w, "b.pdf", [scan(blanks, kind, good)])
+    assert len(env.printed) == 2 and env.printed[1][0] != "성적서_확인필요_안내.pdf"
+
+
+def test_second_sheet_blank_spec_inherits(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("A", RANGE_PAGE), ("A", without(RANGE_PAGE, "spec"))])
+    assert not r.checks and r.source_pages == [1, 2]
+
+
 def test_blank_spec_prints_worker_notice(env, blanks):
     env.cfg["cert"]["auto_print"] = True
     cells = without(t_page(n=1), "tol_base", "tol_lo", "tol_hi")

@@ -363,6 +363,8 @@ class Builder:
             if same:
                 p.conf["spec"] = 1.0              # 숫자까지 같은 행이 있음 → 읽기 확인됨
         spec = values.norm_spec(spec)
+        if self.kind in NA_BLANK and p.empty("spec"):
+            why_spec = "규격 빈칸"                 # A·AC: 공차가 없으면 범위 검사를 못 함 — AM·ACM 의 기준값 빈칸과 같이 보류
         self.head["spec"] = spec
         self.add(p, "spec", "규격", spec, why_spec)
 
