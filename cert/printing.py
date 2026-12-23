@@ -19,15 +19,40 @@ NOTICE = {
               "Laporan inspeksi perlu dicek.", "Silakan hubungi Bapak Jiho atau BENNY."],
     "rescan": ["성적서 확인 필요", "스캔을 다시 해 주세요 (종이를 왼쪽 위 모서리에 맞춰)", "─────",
                "Laporan inspeksi perlu dicek.", "Silakan scan ulang (rapatkan kertas ke sudut kiri atas)"],
+    # 작업자가 고칠 수 있는 사유 한 줄씩 (한국어, 인도네시아어)
+    "fix": {"spec": ["규격(Ø·공차)을 적고 다시 스캔하세요", "Tulis ukuran (Ø·toleransi) lalu scan ulang"],
+            "sign": ["공차 부호(+ 또는 -)를 적고 다시 스캔하세요", "Tulis tanda (+ atau -) lalu scan ulang"],
+            "client": ["수신(거래처)을 적고 다시 스캔하세요", "Tulis nama pelanggan (수신) lalu scan ulang"],
+            "tag": ["TAG 번호를 적고 다시 스캔하세요", "Tulis nomor TAG lalu scan ulang"],
+            "marks": ["네 모서리 검은 네모(■)가 모두 보여야 합니다", "Keempat kotak hitam (■) di sudut harus terlihat"]},
 }
 BIG, TITLE, SMALL = 26, 40, 12        # pt — 본문 24pt 이상
 
 
-def notice_lines(opts: dict, rescan: bool) -> list[str]:
-    """config cert.hold_notice.check / rescan (줄 목록, 비면 기본)."""
+def _is_rule(line: str) -> bool:
+    return bool(line.strip()) and not line.strip().strip("─-—_=")
+
+
+def notice_lines(opts: dict, rescan: bool, fixes=(), only: bool = False) -> list[str]:
+    """config cert.hold_notice.check / rescan (줄 목록, 비면 기본). fixes = 사유 종류(NOTICE["fix"]) — 한국어 줄은 제목 아래,
+    인도네시아어 줄은 가로줄 다음 첫 줄 아래에 넣음. only 면 원래 둘째 줄부터(대표·BENNY 에게 문의)는 뺌."""
+    conf = opts.get("hold_notice") or {}
     key = "rescan" if rescan else "check"
-    got = ((opts.get("hold_notice") or {}).get(key)) or NOTICE[key]
-    return [str(x) for x in got]
+    lines = [str(x) for x in conf.get(key) or NOTICE[key]]
+    said = [(conf.get("fix") or {}).get(f) or NOTICE["fix"][f] for f in fixes]
+    if not said:
+        return lines
+    cut = next((i for i, x in enumerate(lines) if _is_rule(x)), None)
+    ko, rest = (lines, []) if cut is None else (lines[:cut], lines[cut + 1:])
+    out = [*ko[:1], *(str(s[0]) for s in said), *([] if only else ko[1:])]
+    return [*out, lines[cut] if cut is not None else "─────", *rest[:1], *(str(s[1]) for s in said),
+            *([] if only else rest[1:])]
+
+
+def worker_fixes(reports) -> tuple[list[str], bool]:
+    """보류된 보고서들의 [확인] → (작업자가 고칠 사유 종류, 모두 그런 사유인가)."""
+    kinds = [t.fix for r in reports for t in r.tiles if t.reason]
+    return [k for k in NOTICE["fix"] if k in kinds], bool(kinds) and all(kinds)
 
 
 def _wrap(text: str, font: str, size: float, room: float) -> list[str]:
@@ -53,15 +78,19 @@ def notice_pdf(path, lines: list[str], foot: str) -> Path:
     w, h = A4
     room = w - 2 * 50
     c = canvas.Canvas(str(path), pagesize=A4)
-    rows: list[tuple[str, str, float]] = []      # (글, 글꼴, 크기) / ('', 'RULE', 간격)
-    for i, line in enumerate(lines):
-        if line.strip() and not line.strip().strip("─-—_="):
-            rows.append(("", "RULE", BIG))
-            continue
-        font, size = ("KRB", TITLE) if i == 0 else ("KR", BIG)
-        rows += [(t, font, size) for t in _wrap(line, font, size, room)]
-    gap = 1.45
-    total = sum(s * gap for _, _, s in rows)
+    gap, big = 1.45, BIG
+    while True:                                  # 사유가 여러 줄이면 한 장에 들어갈 때까지 글자를 줄임
+        rows: list[tuple[str, str, float]] = []      # (글, 글꼴, 크기) / ('', 'RULE', 간격)
+        for i, line in enumerate(lines):
+            if _is_rule(line):
+                rows.append(("", "RULE", big))
+                continue
+            font, size = ("KRB", TITLE) if i == 0 else ("KR", big)
+            rows += [(t, font, size) for t in _wrap(line, font, size, room)]
+        total = sum(s * gap for _, _, s in rows)
+        if total <= h - 210 or big <= 14:
+            break
+        big -= 1
     y = h / 2 + total / 2 + 40
     for text, font, size in rows:
         y -= size * gap

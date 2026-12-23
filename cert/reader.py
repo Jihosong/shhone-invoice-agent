@@ -22,6 +22,9 @@ TAG_NO = re.compile(r"#?\s*(\d+)\s*번?")
 UNUSED = ("in_y", "in_m", "in_d")          # 옛 버전 종이에만 있는 입고일자 — 안 읽음 (2026-12-17)
 NA_BLANK = ("A", "AC", *forms.BASIC_TAG)    # 조도·각도 칸이 비면 제출용에 N/A (나까조·해길·태승은 빈칸 그대로)
 
+# 비어 있어 [확인] 이 붙으면 작업자가 적어서 고칠 수 있는 칸 → 안내문 문구 (printing.NOTICE["fix"])
+FIX_BLANK = {"client": "client", "spec": "spec", "tol_base": "spec", "tol_lo": "spec", "tol_hi": "spec"}
+
 
 @dataclass
 class Page:
@@ -65,6 +68,7 @@ class Tile:
     value: str
     reason: str = ""          # 있으면 [확인] (빨간 테두리)
     note: str = ""            # 회색 작은 글씨 한 줄 (수신을 어느 단계·점수로 골랐는지)
+    fix: str = ""             # 작업자가 고칠 수 있는 확인이면 그 종류 (spec·sign·client·tag), '' = 사람이 판단
 
 
 @dataclass
@@ -253,7 +257,21 @@ class Builder:
         """검토 칸 하나. 아무것도 안 쓰인 칸은 이유가 있을 때만."""
         reason = p.low(fid) or reason
         if value or reason or force or p.ink.get(fid, 0) >= INK_MIN:
-            self.tiles.append(Tile(label, p.crop.get(fid), value, reason, note))
+            self.tiles.append(Tile(label, p.crop.get(fid), value, reason, note, self.fix(p, fid, reason)))
+
+    def fix(self, p: Page, fid: str, reason: str) -> str:
+        """작업자가 종이에 적어서 고칠 수 있는 이유(빈칸·부호 없음)면 그 종류. 읽기 불확실·값 이상은 ''."""
+        if not reason:
+            return ""
+        if reason == values.UNSIGNED:
+            return "sign"
+        if reason == "기준값 없음":               # 측정 칸은 멀쩡하고 규격(Tolerance)이 빈 것 — 썼는데 못 읽었으면 ''
+            return "spec" if self.first.empty("tol_base" if "tol_base" in self.first.text else "spec") else ""
+        if fid == "tol_hint" and fid in p.filled:
+            return "spec"
+        if not p.empty(fid):
+            return ""
+        return "tag" if fid.endswith("_tag") else FIX_BLANK.get(fid, "")
 
     def build(self) -> Report:
         key = bundle_key(self.first)
@@ -381,7 +399,7 @@ class Builder:
                     if d == 0:
                         shown = "+" + raw if printed_plus and raw[0] not in "+-" else raw
                     elif d is not None and raw[0] not in "+-" and not printed_plus:
-                        why = "부호 없음 (+ 로 읽음)"
+                        why = values.UNSIGNED
                 elif f["type"] == "angle":
                     shown = re.sub(r"\s*[°도]$", "", raw)
                     if p.kind in NA_BLANK and p.empty(fid):
@@ -407,7 +425,8 @@ class Builder:
         if self.kind in forms.TAG_FORMS and lim["tol"].base is None:
             p = self.first
             if not any(t.label == "공차 기준값" and t.reason for t in self.tiles):
-                self.tiles.append(Tile("공차 기준값", p.crop.get("tol_base"), p.text.get("tol_base", ""), "기준값 없음"))
+                self.tiles.append(Tile("공차 기준값", p.crop.get("tol_base"), p.text.get("tol_base", ""), "기준값 없음",
+                                       fix=self.fix(p, "tol_base", "기준값 없음")))
 
     # ------------------------------------------------------------ 측정값
     def measure(self, p: Page, fid: str, typ: str, lim: dict, label: str, first: bool = False) -> str:

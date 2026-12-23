@@ -317,6 +317,13 @@ cert:
       - ─────
       - Laporan inspeksi perlu dicek.
       - Silakan scan ulang (rapatkan kertas ke sudut kiri atas)
+    fix:                          #   작업자가 고칠 수 있는 사유 [한국어, 인도네시아어]. 이런 사유뿐이면 check 의 '문의하세요' 줄 대신,
+                                  #   읽기 불확실·범위 밖 등이 섞였으면 그 줄과 함께. marks(모서리 표시 잘림)는 rescan 에 덧붙임
+      spec: ["규격(Ø·공차)을 적고 다시 스캔하세요", "Tulis ukuran (Ø·toleransi) lalu scan ulang"]
+      sign: ["공차 부호(+ 또는 -)를 적고 다시 스캔하세요", "Tulis tanda (+ atau -) lalu scan ulang"]
+      client: ["수신(거래처)을 적고 다시 스캔하세요", "Tulis nama pelanggan (수신) lalu scan ulang"]
+      tag: ["TAG 번호를 적고 다시 스캔하세요", "Tulis nomor TAG lalu scan ulang"]
+      marks: ["네 모서리 검은 네모(■)가 모두 보여야 합니다", "Keempat kotak hitam (■) di sudut harus terlihat"]
   model: claude-haiku-5-5         # 1차 판독
   fallback: claude-sonnet-5-5     # 확신 낮은 칸만 재판독
   settle_sec: 5                   # 파일 크기가 이 시간 동안 안 변해야 처리 (NAPS2 는 파일을 한 번에 씀)

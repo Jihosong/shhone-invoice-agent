@@ -250,13 +250,13 @@ class CertWatch:
         if held:
             checks = [c for r in held for c in r.checks]
             foot = printing.hold_foot(held[0].client, held[0].kind, datetime.fromtimestamp(arrived), checks)
-            notice = self.print_notice(foot, rescan=False)
+            notice = self.print_notice(foot, False, *printing.worker_fixes(held))
         return printed, notice
 
-    def print_notice(self, foot: str, rescan: bool) -> str:
+    def print_notice(self, foot: str, rescan: bool, fixes=(), only: bool = False) -> str:
         from cert import printing
         self.progress_note("성적서 안내문 인쇄")
-        why = self.printer.print_notice(printing.notice_lines(self.opts, rescan), foot)
+        why = self.printer.print_notice(printing.notice_lines(self.opts, rescan, fixes, only), foot)
         if why:
             logger.warning("성적서 안내문 인쇄 실패: {}", why)
         else:
@@ -347,7 +347,8 @@ class CertWatch:
             logger.warning("성적서 {} 를 확인필요로 못 옮김: {}", path.name, e)
         notice = ""
         if self.opts["auto_print"]:
-            notice = self.print_notice(printing.fail_foot(path.name, at, why), rescan)
+            notice = self.print_notice(printing.fail_foot(path.name, at, why), rescan,
+                                       ("marks",) if why.startswith("[정렬 실패]") else ())
         try:
             store.add_hold(self.con, path, why, notice if self.opts["auto_print"] else "-", self.now())
             self.con.commit()

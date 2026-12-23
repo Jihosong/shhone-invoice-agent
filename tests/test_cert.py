@@ -1721,8 +1721,64 @@ def test_align_failure_prints_rescan_notice(env, blanks):
     text = " ".join(env.printed[0][1].split())
     assert "스캔을 다시 해 주세요 (종이를 왼쪽 위 모서리에 맞춰)" in text and "Silakan scan ulang" in text
     assert "b.pdf" in text and "[정렬 실패]" in text
+    assert "네 모서리 검은 네모(■)가 모두 보여야 합니다" in text and "Keempat kotak hitam" in text
     assert len(env.sms) == 1 and "[정렬 실패]" in env.sms[0] and "안내문" not in env.sms[0]
     assert env.con.execute("SELECT reason, notice FROM cert_holds").fetchone()[1] == ""
+
+
+def fixes_of(r):
+    return printing.worker_fixes([r])
+
+
+def test_worker_fix_reasons(tmp_path, blanks):
+    """빈칸·부호 없음만 작업자용. 썼는데 못 읽음·확신 낮음·범위 밖은 사람이 판단."""
+    def one(kind, cells, **kw):
+        (r,), _ = read(tmp_path, blanks, [(kind, cells)], **kw)
+        assert r.checks
+        return fixes_of(r)
+    no_base = without(t_page(n=1), "tol_base", "tol_lo", "tol_hi")
+    assert one("T", no_base) == (["spec"], True)
+    assert one("AM", {**no_base, "client": "대한정밀"}) == (["spec"], True)
+    assert one("AM", no_base) == (["spec", "client"], True)
+    assert one("M", {**DATES, "X_A": "+0.01"}) == (["spec"], True)
+    assert one("T", {**t_page(lo="-0.02", n=1), "tol_hi": "0.03"}) == (["sign"], True)
+    assert one("T", t_page(n=2, r1_tag="K-17")) == (["tag"], True)
+    assert one("H", {**without({**HH, **h_rows(1)}, "tol_hint"), "spec": "Ø47.5 +0~+0.05"}) == (["spec"], True)
+    assert one("T", t_page(n=1), wrong={"tol_base": ""}, fixed={"tol_base": ("", 0.9)}) == ([], False)     # 썼는데 못 읽음
+    assert one("T", t_page(n=1), low={"tol_base": 0.5}, fixed={"tol_base": ("57.15", 0.5)}) == ([], False)
+    assert one("T", t_page(n=1, r1_X_B="+0.09")) == ([], False)
+    assert one("T", {**no_base, "r1_ra": "0.9"}) == (["spec"], False)                                    # 섞임
+
+
+def test_notice_lines_with_reasons():
+    ko, idn = printing.NOTICE["fix"]["spec"]
+    assert (ko, idn) == ("규격(Ø·공차)을 적고 다시 스캔하세요", "Tulis ukuran (Ø·toleransi) lalu scan ulang")
+    base = printing.NOTICE["check"]
+    assert printing.notice_lines({}, False) == base
+    assert printing.notice_lines({}, False, ["spec"], True) == [base[0], ko, base[2], base[3], idn]
+    assert printing.notice_lines({}, False, ["spec"]) == [base[0], ko, base[1], base[2], base[3], idn, base[4]]
+    conf = {"hold_notice": {"check": ["제목", "문의"], "fix": {"spec": ["가", "나"]}}}
+    assert printing.notice_lines(conf, False, ["spec"], True) == ["제목", "가", "─────", "나"]
+    assert watcher.load_config()["cert"]["hold_notice"]["fix"] == printing.NOTICE["fix"]
+
+
+def test_notice_with_every_reason_fits_one_page(tmp_path):
+    lines = printing.notice_lines({}, False, ["spec", "sign", "client", "tag"])
+    with pymupdf.open(printing.notice_pdf(tmp_path / "n.pdf", lines, "맨 아래 작은 글씨 " * 12)) as d:
+        spans = [s for b in d[0].get_text("dict")["blocks"] for ln in b.get("lines", []) for s in ln["spans"]]
+        assert d.page_count == 1 and min(s["bbox"][1] for s in spans) > 20 and max(s["bbox"][3] for s in spans) < 822
+        text = "".join(d[0].get_text().split())
+    assert all("".join(x.split()) in text for x in lines if "─" not in x)
+
+
+def test_blank_spec_prints_worker_notice(env, blanks):
+    env.cfg["cert"]["auto_print"] = True
+    cells = without(t_page(n=1), "tol_base", "tol_lo", "tol_hi")
+    w = env.watch([cells])
+    run_one(env, w, "a.pdf", [scan(blanks, "T", cells)])
+    text = " ".join(env.printed[0][1].split())
+    assert len(env.printed) == 1 and "규격(Ø·공차)을 적고 다시 스캔하세요" in text
+    assert "Tulis ukuran (Ø·toleransi) lalu scan ulang" in text and "BENNY" not in text
 
 
 def test_printer_failure_is_recorded_and_texted(env, blanks):
