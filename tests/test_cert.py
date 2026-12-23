@@ -1182,10 +1182,61 @@ def test_basic_tag_blank_ra_angle_na_and_no_default_tolerance(tmp_path, blanks, 
     assert "r3_ra" not in p                                                       # 안 쓴 줄은 빈칸 그대로
     (r,), _ = read(tmp_path, blanks, [(kind, without(am_page(n=1), "tol_base", "tol_lo", "tol_hi", "ra_lo", "ra_hi"))])
     p = r.pages[0]
-    assert [p[k] for k in ("tol_base", "tol_lo", "tol_hi", "ra_lo", "ra_hi")] == [""] * 5
+    assert [p[k] for k in ("tol_base", "tol_lo", "tol_hi", "ra_lo", "ra_hi")] == [""] * 3 + ["N/A"] * 2
     assert "공차 기준값" in r.checks                                               # 태승과 같음: 기준값 없이는 자동 인쇄 안 함
     (r,), _ = read(tmp_path, blanks, [("T", without(t_page(n=1), "r1_ra", "ang_hint"))])
     assert (r.pages[0]["r1_ra"], r.pages[0]["ang_hint"]) == ("", "")               # 태승은 그대로
+
+
+NONE_MARKS = ("N/A", "NA", "없음", "-", "X")
+
+
+def test_none_marks():
+    assert all(map(values.is_none, (*NONE_MARKS, "n/a", "x", "×", "—", "해당 없음")))
+    assert not any(map(values.is_none, ("", "0", "-0.1", "0.2", "X1", "30")))
+
+
+@pytest.mark.parametrize("mark", ["", *NONE_MARKS])
+def test_basic_tag_no_requirement_prints_na_and_skips_range(tmp_path, blanks, mark):
+    """AM·ACM: Tolerance 줄 Ra·각도가 비었거나 해당 없음 표시 → N/A, 표의 조도는 범위 검사 없이 쓴 그대로."""
+    cells = am_page(n=3, ra_lo=mark, ra_hi=mark, ang_hint=mark, r1_ra="9.9", r2_ra="-")
+    for kind in ("AM", "ACM"):
+        (r,), fake = read(tmp_path, blanks, [(kind, cells)], low={"ra_lo": 0.5} if not mark else None)
+        p = r.pages[0]
+        assert not r.checks and [p[k] for k in ("ra_lo", "ra_hi", "ang_hint")] == ["N/A"] * 3
+        assert [p[f"r{i}_ra"] for i in (1, 2, 3)] == ["Ra 9.9", "-", "Ra 0.3"]
+        asked = fake.calls[0][2]["messages"][0]["content"][1]["text"]
+        assert "해당 없음 표시" in next(ln for ln in asked.splitlines() if ln.startswith("ra_lo:"))
+        assert "해당 없음 표시" not in next(ln for ln in asked.splitlines() if ln.startswith("tol_lo:"))
+
+
+def test_basic_tag_ra_requirement_still_checked(tmp_path, blanks):
+    (r,), _ = read(tmp_path, blanks, [("AM", am_page(n=2, r1_ra="9.9", r2_ra="-"))])
+    assert r.checks == ["Ra #1", "Ra #2"]                                         # 요구가 있으면 지금처럼
+    (r,), _ = read(tmp_path, blanks, [("AM", am_page(n=2, ra_lo="", r1_ra="9.9"))])
+    assert r.checks == ["Ra #1"] and (r.pages[0]["ra_lo"], r.pages[0]["ra_hi"]) == ("", "0.4")     # 상한만
+    (r,), _ = read(tmp_path, blanks, [("AM", am_page(n=1, ra_lo="-", ra_hi="-"))], low={"ra_lo": 0.5},
+                   fixed={"ra_lo": ("-", 0.5)})
+    assert r.checks == ["조도 하한"]                                              # 표시인지 숫자인지 확신이 없으면 사람이
+    (r,), _ = read(tmp_path, blanks, [("AM", am_page(n=1))], wrong={"ang_hint": ""}, fixed={"ang_hint": ("", 0.9)})
+    assert r.checks == ["각도 힌트"]                                              # 글씨가 있는데 못 읽음은 빈칸이 아님
+
+
+@pytest.mark.parametrize("mark", ["", *NONE_MARKS])
+def test_basic_form_no_requirement_marks_become_na(tmp_path, blanks, mark):
+    cells = {**RANGE_PAGE, "spec": "Ø57.15 +0~+0.05 Ra0.1~0.2", "ra": mark, "ang": mark}
+    for kind in ("A", "AC"):
+        (r,), _ = read(tmp_path, blanks, [(kind, cells)], low={"ra": 0.5} if not mark else None)
+        assert not r.checks and (r.pages[0]["ra"], r.pages[0]["ang"]) == ("N/A", "N/A")
+
+
+@pytest.mark.parametrize("kind", ["T", "S"])
+def test_taeseung_none_marks_unchanged(tmp_path, blanks, kind):
+    (r,), fake = read(tmp_path, blanks, [(kind, t_page(n=1, ra_lo="-", ra_hi="X", ang_hint="없음", r1_ra="-"))])
+    assert r.checks == ["조도 하한", "조도 상한", "각도 힌트", "Ra #1"]
+    assert "해당 없음 표시" not in fake.calls[0][2]["messages"][0]["content"][1]["text"]
+    (r,), _ = read(tmp_path, blanks, [(kind, t_page(n=1, ra_lo="", ra_hi="", ang_hint=""))])
+    assert not r.checks and [r.pages[0][k] for k in ("ra_lo", "ra_hi", "ang_hint")] == [""] * 3
 
 
 def test_basic_tag_sheets_are_independent(tmp_path, blanks):

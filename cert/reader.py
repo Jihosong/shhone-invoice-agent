@@ -15,12 +15,13 @@ import numpy as np
 from loguru import logger
 
 from cert import CertError, align, clients, forms, itemname, products, sheetrows, values
-from cert.vision import CONF_OK, INK_MIN, Cell
+from cert.vision import CONF_OK, INK_MIN, NONE_HINT, Cell
 
 HEAD_INHERIT = ("client", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
 TAG_NO = re.compile(r"#?\s*(\d+)\s*번?")
 UNUSED = ("in_y", "in_m", "in_d")          # 옛 버전 종이에만 있는 입고일자 — 안 읽음 (2026-12-17)
 NA_BLANK = ("A", "AC", *forms.BASIC_TAG)    # 조도·각도 칸이 비면 제출용에 N/A (나까조·해길·태승은 빈칸 그대로)
+NA_TYPES = ("ra", "angle", "limit")         # 그 칸들 (limit = Tolerance 줄의 Ra 하한·상한)
 
 # 비어 있어 [확인] 이 붙으면 작업자가 적어서 고칠 수 있는 칸 → 안내문 문구 (printing.NOTICE["fix"])
 FIX_BLANK = {"client": "client", "spec": "spec", "tol_base": "spec", "tol_lo": "spec", "tol_hi": "spec"}
@@ -46,10 +47,17 @@ class Page:
         """정말 안 쓴 칸 (글씨가 있는데 못 읽은 칸은 아님)."""
         return not self.text.get(fid) and self.ink.get(fid, 0) < INK_MIN
 
+    def none(self, fid: str) -> bool:
+        """기본 양식(A·AC·AM·ACM)의 조도·각도 칸이 비었거나 해당 없음 표시(N/A·없음·-·X)뿐."""
+        return (self.kind in NA_BLANK and self.layout["fields"][fid]["type"] in NA_TYPES
+                and (self.empty(fid) or values.is_none(self.text.get(fid))))
+
     def low(self, fid: str) -> str:
         """읽기 자체가 미심쩍은 이유 ('' = 괜찮음)."""
         if fid in self.inherited or fid in self.filled or fid not in self.crop:
             return ""
+        if self.none(fid) and (not self.text.get(fid) or self.conf[fid] >= CONF_OK):
+            return ""                             # 빈칸이든 표시든 뜻이 같음. 확신 낮은 표시는 숫자일 수 있어 아래로
         if self.conf[fid] < CONF_OK:
             return "판독 확신 낮음"
         has = self.ink[fid] >= INK_MIN
@@ -123,7 +131,8 @@ def read_page(img, no: int, vision, tag: str = "", candidates=(), item_hints=(),
         if "fixed" in f or fid in UNUSED:
             continue
         c = Cell(fid, f["type"], align.crop(al.img, f["rect"], 2.0, lay["qr"]),
-                 align.ink_mm2(al.img, f["rect"], f["border"], lay["qr"]))
+                 align.ink_mm2(al.img, f["rect"], f["border"], lay["qr"]),
+                 NONE_HINT if al.kind in NA_BLANK and f["type"] in NA_TYPES else "")
         pg.crop[fid], pg.ink[fid] = c.img, c.ink
         groups.setdefault("table" if f["group"] == "table" else "head", []).append(c)
     for name in ("head", "table"):
@@ -404,14 +413,15 @@ class Builder:
                         why = values.UNSIGNED
                 elif f["type"] == "angle":
                     shown = re.sub(r"\s*[°도]$", "", raw)
-                    if p.kind in NA_BLANK and p.empty(fid):
-                        shown = values.NA         # AM·ACM: 해칭 각도 칸은 이것 하나 — A·AC 처럼 빈칸은 N/A
                 elif f["type"] in ("base", "tol"):
                     shown = raw.removeprefix("Ø").strip()
                     if f["type"] == "tol" and shown:
                         shown, guessed = values.norm_tol(shown, True)
                         why = values.UNSIGNED if guessed else ""
-                if raw and not values.shape_ok(f["type"], raw):
+                if p.none(fid):                   # AM·ACM 의 Ra 범위·각도: 요구 없음 → N/A. Ra 한쪽만 빈칸이면 빈칸 그대로
+                    pair = ("ra_lo", "ra_hi") if fid in ("ra_lo", "ra_hi") else (fid,)
+                    shown = values.NA if raw or all(map(p.none, pair)) else ""
+                elif raw and not values.shape_ok(f["type"], raw):
                     why = "숫자 아님"
                 if n == 1 and not (two and fid in ("tol_lo", "tol_hi")):
                     self.head[fid] = shown
@@ -446,8 +456,11 @@ class Builder:
             v, rng = values.ra_value(raw), lim["ra"]
         else:
             v, rng = values.angle_value(raw), lim["ang"]
-        if typ in ("ra", "angle") and p.kind in NA_BLANK and p.empty(fid):
-            v = values.Val(values.NA)          # 기본 양식: 조도·각도를 안 받는 물건이 많아 빈칸은 N/A ([확인] 아님)
+        if p.none(fid):                        # 기본 양식: 조도·각도를 안 받는 물건이 많음 ([확인] 아님)
+            if p.empty(fid) or self.kind not in forms.BASIC_TAG:
+                v = values.Val(values.NA)
+            elif all(map(self.first.none, ("ra_lo", "ra_hi"))):
+                v = values.Val(v.text)         # AM·ACM 표: Tolerance 줄에 Ra 요구가 없으면 표시도 쓴 그대로
         why = v.problem
         if not why and any(values.outside(n, *rng) for n in v.nums):
             why = "범위 밖 " + "~".join("" if r is None else values.plain(r) for r in rng)

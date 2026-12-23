@@ -11,6 +11,7 @@ NA = "N/A"
 D0 = Decimal(0)
 NUM = r"(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)"
 _NA_RE = re.compile(r"^n\s*[/.\\]?\s*a\.?$", re.I)
+_NONE_RE = re.compile(r"^(?:(?:해당)?없음|-+|[x×✕])$", re.I)
 _NUM_RE = re.compile(rf"^{NUM}$")
 _SIGNED_RE = re.compile(rf"^([+-]?)({NUM})$")
 _FULL_RE = re.compile(rf"^Ø?({NUM})([+-]|\|)({NUM})$")  # 57.15+0.025 (부호를 빠뜨린 '57.15 0.025' 는 +)
@@ -27,6 +28,12 @@ def clean(text) -> str:
     s = s.replace("º", "°").replace("˚", "°")
     s = re.sub(r"[ \t]+", " ", s)
     return NA if _NA_RE.match(s) else s
+
+
+def is_none(text) -> bool:
+    """'해당 없음' 표시만 쓴 글자인가: N/A·NA·없음·-·X (빈칸은 아님)."""
+    s = clean(text)
+    return s == NA or bool(_NONE_RE.match(re.sub(r"\s", "", s)))
 
 
 def tight(text) -> str:

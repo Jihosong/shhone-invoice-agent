@@ -39,6 +39,8 @@ HINTS = {
     "tol": "치수와 공차 (예 45.43 +0~+0.05)", "tag": "번호·꼬리표, 쓴 그대로 (예 #11, 11, 11번)",
 }
 
+NONE_HINT = ". 해당 없음 표시(N/A, 없음, -, X)만 쓰여 있으면 지운 글자가 아니니 그 표시를 그대로 옮긴다"
+
 SYSTEM = """너는 호닝 공장 검사 보고서의 손글씨를 옮겨 적는 사람이다.
 그림에는 표에서 잘라낸 칸들이 있고, 칸마다 위 노란 띠에 칸ID가 인쇄돼 있다.
 
@@ -90,6 +92,7 @@ class Cell:
     typ: str
     img: np.ndarray        # 보정한 쪽에서 잘라낸 조각 (300dpi, 여유 포함)
     ink: float = 0.0
+    hint: str = ""         # 그 칸에만 덧붙일 설명
 
 
 def montage(cells: list[Cell]) -> np.ndarray:
@@ -162,7 +165,7 @@ class CertVision:
                                          (ITEM_HINTS, items, bool(items) and any(c.id == "item" for c in cells))) if on]
         if day and any(c.id.startswith("insp_") for c in cells):
             extra.append({"type": "text", "text": DATE_HINT.format(d=day, yy=f"{day.year % 100:02d}")})
-        listing = "\n".join(f"{c.id}: {HINTS.get(c.typ, '글')}" for c in cells)
+        listing = "\n".join(f"{c.id}: {HINTS.get(c.typ, '글')}{c.hint}" for c in cells)
         rec = {"ts": datetime.now().isoformat(timespec="seconds"), "source": SOURCE, "model": model, "tag": tag,
                "cells": len(cells)}
         try:
