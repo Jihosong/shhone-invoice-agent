@@ -20,7 +20,7 @@ from cert.vision import CONF_OK, INK_MIN, Cell
 HEAD_INHERIT = ("client", "insp_y", "insp_m", "insp_d", "item", "spec", "qty", "note")
 TAG_NO = re.compile(r"#?\s*(\d+)\s*번?")
 UNUSED = ("in_y", "in_m", "in_d")          # 옛 버전 종이에만 있는 입고일자 — 안 읽음 (2026-12-17)
-NA_BLANK = ("A", "AC")                     # 조도·각도 칸이 비면 제출용에 N/A (나까조·해길·태승은 빈칸 그대로)
+NA_BLANK = ("A", "AC", *forms.BASIC_TAG)    # 조도·각도 칸이 비면 제출용에 N/A (나까조·해길·태승은 빈칸 그대로)
 
 
 @dataclass
@@ -36,6 +36,7 @@ class Page:
     pick: str = ""                                     # AI 가 후보 목록에서 고른 수신
     inherited: set[str] = field(default_factory=set)   # 앞 장 값을 물려받은 칸
     note: str = ""                                     # QR 과 종이가 달랐던 사정
+    who: str = ""                                      # 확실히 맞춘 수신 정식명 (AM·ACM — 장마다 글씨가 달라도 한 묶음)
     filled: set[str] = field(default_factory=set)      # 빈 칸을 규칙으로 채운 칸 (나까조·해길)
 
     def empty(self, fid: str) -> bool:
@@ -205,9 +206,9 @@ def group_key(p: Page) -> tuple:
     lim = limits(p)
     tol = lim["tol"]
     key = (p.kind, tol.base, tol.lo, tol.hi, lim["ra"], lim["ang"])
+    who = p.who or re.sub(r"\s", "", p.text.get("client", ""))
     if p.kind in forms.TAG_FORMS:
-        return key
-    who = re.sub(r"\s", "", p.text.get("client", ""))
+        return (*key, who) if p.kind in forms.BASIC_TAG else key
     return (*key, who, sheetrows.numbers(p.text.get("spec")))
 
 
@@ -322,16 +323,16 @@ class Builder:
         p, t = self.first, self.first.text
         self.row_id = ""
         item, spec = t.get("item", ""), values.point(t.get("spec", ""))
-        if "spec" not in t:                       # 태승: 품목 표 없음 — Tolerance 로 행ID 만 찾음
-            got, _ = sheetrows.best(self.items, official, "", tol_text(t))
-            self.row_id = got.row_id if got else ""
-            return
         if "item" in t:
             blank = p.ink.get("item", 0) < INK_MIN and "item" in p.crop      # 안 쓴 칸인데 읽힌 글자는 안 믿음
             item, how = ("", "") if blank else itemname.choose(item, not p.low("item"), self.items, official)
             self.head["item"] = item
             if not blank:
                 self.tiles.append(Tile("품명", p.crop.get("item"), item, "", how))
+        if "spec" not in t:                       # 태승 모양: 품목 표 없음 — Tolerance 로 행ID 만 찾음
+            got, _ = sheetrows.best(self.items, official, item, tol_text(t))
+            self.row_id = got.row_id if got else ""
+            return
         got, score = sheetrows.best(self.items, official, item, spec)
         why_spec = ""
         if got:
@@ -353,6 +354,8 @@ class Builder:
             for fid in HEAD_INHERIT:
                 if fid not in p.text or fid in p.inherited or fid == "item" or fid.startswith("insp_"):
                     continue
+                if fid == "client" and p.who and p.who == self.first.who:
+                    continue                      # 글씨는 달라도 같은 거래처로 확실히 맞음
                 a, b = values.tight(self.first.text[fid]), values.tight(p.text[fid])
                 if a != b and b:
                     self.tiles.append(Tile(f"{n}장째 {p.layout['fields'][fid]['label']}", p.crop[fid], p.text[fid],
@@ -381,6 +384,8 @@ class Builder:
                         why = "부호 없음 (+ 로 읽음)"
                 elif f["type"] == "angle":
                     shown = re.sub(r"\s*[°도]$", "", raw)
+                    if p.kind in NA_BLANK and p.empty(fid):
+                        shown = values.NA         # AM·ACM: 해칭 각도 칸은 이것 하나 — A·AC 처럼 빈칸은 N/A
                 elif f["type"] in ("base", "tol"):
                     shown = raw.removeprefix("Ø").strip()
                     if f["type"] == "tol" and shown:
@@ -496,7 +501,7 @@ class Builder:
 
     @staticmethod
     def tags(p: Page, used: list[int], seen: set[str]) -> dict[int, tuple[str, str]]:
-        """태승 TAG {줄: (번호, 확인 이유)}. 쓴 번호(#11, 11, 11번)는 그대로 '#11', 제품 고유 번호도 쓴 그대로.
+        """태승 모양 양식의 TAG {줄: (번호, 확인 이유)}. 쓴 번호(#11, 11, 11번)는 그대로 '#11', 제품 고유 번호도 쓴 그대로.
         빈 줄만 그 장 안에서 앞 줄 다음 번호 (장을 넘어 잇지 않음). seen = 앞 장까지 쓴 번호."""
         raw = {i: values.clean(p.text.get(f"r{i}_tag", "")) for i in used}
         num = {i: TAG_NO.fullmatch(r) for i, r in raw.items()}
@@ -559,6 +564,10 @@ def read_file(path, vision, master=None, sheet_items=(), angle_spread=5, taken=N
     pages = read_pages(path, vision, progress, picker.names, itemname.hints(sheet_items or ()), day)
     inherit(pages)
     default_tol(pages)
+    for p in pages:
+        if p.kind in forms.BASIC_TAG:
+            hit = picker.match(p.text.get("client", ""), p.pick)
+            p.who = hit.name if hit.sure else ""
     used: set[str] = set()
     out = []
     for g in group(pages):

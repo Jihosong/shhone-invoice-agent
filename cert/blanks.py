@@ -1,6 +1,6 @@
 """현장용 빈 양식을 드롭박스 빈성적서 폴더(config cert.blank_dir)에 최신으로 둠 — 에이전트 시작 때와 `cert blank` 때.
 
-빈양식_<종류>_<버전>.pdf 8개 + 합본 빈양식_전체.pdf. 내용이 같으면 안 씀 (Dropbox 가 괜히 다시 올리지 않게),
+빈양식_<종류>_<버전>.pdf 10개 + 합본 빈양식_전체.pdf. 내용이 같으면 안 씀 (Dropbox 가 괜히 다시 올리지 않게),
 옛 버전 파일은 이전버전\\ 으로 옮김. 열려 있는 등 못 쓰는 파일은 건너뛰고 errors 에 적음 — 다음 시작 때 다시.
 """
 from __future__ import annotations
@@ -42,7 +42,7 @@ def file_name(kind: str, copies: int = 1) -> str:
 
 
 def save(folder: Path, kinds=tuple(forms.KINDS), copies: int = 1) -> Saved:
-    """kinds 를 종류마다 한 파일로. 8종 전부·1장씩이면 합본도."""
+    """kinds 를 종류마다 한 파일로. 10종 전부·1장씩이면 합본도."""
     folder, out = Path(folder), Saved()
     folder.mkdir(parents=True, exist_ok=True)
     jobs = [(file_name(k, copies), [k]) for k in kinds]

@@ -160,7 +160,7 @@ def test_layout_json_matches_code():
         for fid, f in lay["fields"].items():
             x, t, w, h = f["rect"]
             assert w > 3 and h > 3 and 0 < x and x + w <= 196 and t + h < 290, fid
-    assert counts == {"A": 16, "AC": 16, "P": 21, "H": 42, "T": 90, "M": 16, "C": 16, "S": 90}
+    assert counts == {"A": 16, "AC": 16, "P": 21, "H": 42, "T": 90, "M": 16, "C": 16, "S": 90, "AM": 91, "ACM": 91}
 
 
 def test_haegil_v2_moves_table_off_the_qr():
@@ -186,7 +186,7 @@ def test_haegil_v2_moves_table_off_the_qr():
 def test_newest_forms_have_one_date_and_move_up(tmp_path):
     """7종 마지막 버전: 입고일자 없음, 검사일자가 그 자리로, 아래는 모두 6.5mm 위로. 해길 6행 각도와 QR 사이 6mm 이상."""
     assert {k: forms.versions(k)[-1] for k in forms.KINDS} == {
-        "A": "v2", "AC": "v2", "P": "v2", "H": "v3", "T": "v3", "M": "v2", "C": "v2", "S": "v1"}
+        "A": "v2", "AC": "v2", "P": "v2", "H": "v3", "T": "v3", "M": "v2", "C": "v2", "S": "v1", "AM": "v1", "ACM": "v1"}
     for kind in forms.DRAFT_PDF:
         prev, last = forms.versions(kind)[-2:]
         a, lay = forms.load_layout(kind, prev), forms.load_layout(kind)
@@ -261,7 +261,7 @@ def check_boxes(al):
 
 @pytest.mark.parametrize("kind,version", [(k, v) for k in forms.KINDS for v in forms.versions(k)])
 def test_boxes_sit_on_printed_lines(tmp_path, kind, version):
-    """빈 양식을 그려 래스터·정렬 → JSON 칸 자리에 인쇄된 선이 실제로 있음 (8종, 모든 버전)."""
+    """빈 양식을 그려 래스터·정렬 → JSON 칸 자리에 인쇄된 선이 실제로 있음 (10종, 모든 버전)."""
     page = align.load_pages(forms.blank_pdf(tmp_path / "b.pdf", kind, version=version))[0]
     al = align.align(scan({kind: page}, kind, {}, 1.0, 0.98))
     assert (al.kind, al.version, al.note) == (kind, version, "")
@@ -346,11 +346,11 @@ def test_cmd_blank_default_folder_gets_all_kinds(tmp_path, capsys):
     cfg = {"cert": {"blank_dir": str(tmp_path / "빈성적서")}}
     assert cli.cmd_blank(cfg=cfg) == 0
     assert {p.name for p in (tmp_path / "빈성적서").iterdir()} == BLANK_NAMES
-    assert capsys.readouterr().out.count("저장") == 9
+    assert capsys.readouterr().out.count("저장") == 11
     assert cli.cmd_blank("T", 2, cfg=cfg) == 0
     assert {p.name for p in (tmp_path / "빈성적서").iterdir()} == BLANK_NAMES | {blank_store.file_name("T", 2)}
-    assert capsys.readouterr().out.count("그대로") == 9
-    assert cli.cmd_blank(cfg={"cert": {"blank_dir": ""}}) == 0 and len(list((cli.OUT / "blank").iterdir())) == 9
+    assert capsys.readouterr().out.count("그대로") == 11
+    assert cli.cmd_blank(cfg={"cert": {"blank_dir": ""}}) == 0 and len(list((cli.OUT / "blank").iterdir())) == 11
 
 
 def test_blank_dir_config():
@@ -363,13 +363,13 @@ def test_blanks_rewrite_only_changed(tmp_path):
     s = blank_store.save(tmp_path)
     assert {p.name for p in s.written} == BLANK_NAMES and not s.errors
     with pymupdf.open(tmp_path / "빈양식_전체.pdf") as d:
-        assert len(d) == 8
+        assert len(d) == 10
     assert align.read_qr(align.load_pages(tmp_path / blank_store.file_name("T"))[0]).endswith(f"T-{forms.versions('T')[-1]}")
     for p in s.files:
         os.utime(p, (1e9, 1e9))
     (tmp_path / blank_store.file_name("A")).write_bytes(b"old")
     s = blank_store.save(tmp_path)
-    assert [p.name for p in s.written] == [blank_store.file_name("A")] and len(s.files) == 9
+    assert [p.name for p in s.written] == [blank_store.file_name("A")] and len(s.files) == 11
     assert (tmp_path / "빈양식_전체.pdf").stat().st_mtime == 1e9
 
 
@@ -395,14 +395,14 @@ def test_blanks_locked_file_does_not_stop_others(tmp_path, monkeypatch):
         return real(self, data)
     monkeypatch.setattr(type(tmp_path), "write_bytes", locked)
     s = blank_store.save(tmp_path)
-    assert len(s.written) == 8 and s.errors == [f"{blank_store.file_name('A')} 저장 실패 (PermissionError)"]
+    assert len(s.written) == 10 and s.errors == [f"{blank_store.file_name('A')} 저장 실패 (PermissionError)"]
 
 
 def test_blanks_at_start(tmp_path, monkeypatch):
     cfg = {"cert": {"enabled": False, "blank_dir": str(tmp_path / "성적서" / "빈성적서")}}
     assert blank_store.at_start(cfg) is None and not (tmp_path / "성적서").exists()      # 드롭박스 없는 PC
     (tmp_path / "성적서").mkdir()
-    assert len(blank_store.at_start(cfg).written) == 9 and blank_store.at_start(cfg).written == []
+    assert len(blank_store.at_start(cfg).written) == 11 and blank_store.at_start(cfg).written == []
     assert blank_store.at_start({"cert": {"blank_dir": ""}}) is None
     monkeypatch.setattr(blank_store, "save", lambda folder: 1 / 0)
     assert blank_store.at_start(cfg) is None                                             # 에이전트는 계속
@@ -803,11 +803,11 @@ def tags_of(page):
     return [page.get(f"r{i}_tag") for i in range(1, 11) if f"r{i}_X_A" in page]
 
 
-@pytest.mark.parametrize("kind", ["T", "S"])
+@pytest.mark.parametrize("kind", ["T", "S", "AM", "ACM"])
 def test_tag_numbers_as_written_blank_continues_on_the_sheet(tmp_path, blanks, kind):
-    (r,), _ = read(tmp_path, blanks, [(kind, t_page(n=6, r1_tag="#11", r2_tag="12", r3_tag="13번", r5_tag="#20"))])
+    (r,), _ = read(tmp_path, blanks, [(kind, t_page(client="대한정밀", n=6, r1_tag="#11", r2_tag="12", r3_tag="13번", r5_tag="#20"))])
     assert tags_of(r.pages[0]) == ["#11", "#12", "#13", "#14", "#20", "#21"] and not r.checks
-    (r,), _ = read(tmp_path, blanks, [(kind, t_page(n=3))])
+    (r,), _ = read(tmp_path, blanks, [(kind, t_page(client="대한정밀", n=3))])
     assert tags_of(r.pages[0]) == ["#1", "#2", "#3"] and not r.checks
 
 
@@ -1097,6 +1097,120 @@ def test_sinmyeong_form_is_taeseung_with_other_name(tmp_path, blanks):
     with pymupdf.open(output.write(one, tmp_path / "o")[0]) as d:
         text = d[0].get_text()
     assert "신명하이텍" in text and "태승" not in text and "SH-S-20261216-AB12CD" in text and len(one.pages) == 2
+
+
+# ---------------------------------------------------------------- 기본 개별치수 (AM·ACM)
+def am_page(**over):
+    return t_page(**{"client": "대한정밀", "item": "실린더", **over})
+
+
+@pytest.mark.parametrize("kind", ["AM", "ACM"])
+def test_basic_tag_layout_is_taeseung_plus_client_and_item(tmp_path, blanks, kind):
+    """칸 위치는 T-v3 그대로 — 수신이 손글씨 칸이고 품명 칸이 하나 더. QR·바닥글에 종류."""
+    lay, t = forms.load_layout(kind), forms.load_layout("T", "v3")
+    assert (lay["kind"], lay["version"], lay["qr"]) == (kind, "v1", t["qr"]) and (forms.LAYOUTS / f"{kind}.json").is_file()
+    client, old = lay["fields"].pop("client"), t["fields"].pop("client")
+    item_f = lay["fields"].pop("item")
+    assert "fixed" not in client and "fixed" not in item_f and client["rect"] == old["rect"]
+    assert lay["fields"] == t["fields"]
+    x, top, w, h = item_f["rect"]
+    assert x > client["rect"][0] + client["rect"][2] and top + h + 5 < lay["qr"][1]
+    al = align.align(blanks[kind])
+    assert align.read_qr(blanks[kind]) == f"SHHONE-CERT|form={kind}-v1" and (al.kind, al.version) == (kind, "v1")
+    with pymupdf.open(forms.blank_pdf(tmp_path / "b.pdf", kind)) as d:
+        text, words = d[0].get_text(), d[0].get_text("words")
+        assert f"양식 {kind}-v1 · 현장 기록용" in text and "* 기본 양식 — 측정 위치 참고용 그림이며" in text
+        assert "*Basic format — reference diagram" in text and "태승" not in text and len(d[0].get_images()) == 3   # 로고·도장·QR
+        note = min(w[1] for w in words if w[4] == "양식" and w[1] < 400)
+        marks = [w for w in words if w[4] in "ABC" and 340 < w[1] < note]
+        assert len(marks) == 3 and max(w[3] for w in marks) < note + 2      # 측정 위치 글자가 각주와 안 겹침
+
+
+def test_basic_tag_open_and_closed_drawings_differ(blanks):
+    """막힌 쪽만 보어 끝에 벽이 있음."""
+    a, b = (cv2.cvtColor(blanks[k], cv2.COLOR_BGR2GRAY)[round(88 * align.PX):round(126 * align.PX),
+                                                        :round(178 * align.PX)] for k in ("AM", "ACM"))
+    assert (cv2.absdiff(a, b) > 100).sum() > 500
+
+
+@pytest.mark.parametrize("kind", ["AM", "ACM"])
+def test_basic_tag_report(tmp_path, blanks, kind):
+    items = [item("ab12cd34", "대한정밀", "Ø57.15 +0~+0.03", "시린더호닝")]
+    (r,), fake = read(tmp_path, blanks, [(kind, am_page(client="대한 정밀", n=3))], items=items)
+    p = r.pages[0]
+    assert (r.kind, r.client, p["client"], p["item"]) == (kind, "대한정밀", "대한정밀", "실린더") and not r.checks
+    assert r.report_no == f"SH-{kind}-20261216-AB12CD" and tags_of(p) == ["#1", "#2", "#3"]
+    assert p["r1_X_A"] == "Ø57.15 +0.02" and p["r2_X_A"] == "+0.02"
+    assert "대한정밀 | 실린더 Ø57.15 +0~+0.03" in r.meta
+    assert len(fake.calls[0][2]["messages"][0]["content"]) == 5                  # 거래처 후보·품명 힌트·날짜
+    with pymupdf.open(output.write(r, tmp_path / "o")[0]) as d:
+        text = d[0].get_text()
+    assert "대한정밀" in text and "실린더" in text and r.report_no in text and "현장 기록용" not in text
+
+
+def test_basic_tag_client_matching(tmp_path, blanks):
+    def one(name, **kw):
+        (r,), _ = read(tmp_path, blanks, [("AM", am_page(client=name, n=1))], cert_master("대한정밀산업"), **kw)
+        return r
+    assert one("(주)킨텍코리아").client == "(주)킨텍코리아"                       # ⓪ 그대로 쓴 이름
+    r = one("윈텍코리아")
+    assert r.client == "(주)킨텍코리아" and not r.checks and any("단골 목록" in t.note for t in r.tiles)
+    assert one("가나다라").checks == ["수신"]
+    r = one("한화에어로스페이스")
+    assert "한화" not in r.client and r.checks == ["수신"]                        # 제외 거래처
+
+
+def test_basic_tag_item_never_asks(tmp_path, blanks):
+    items = [item("b" * 8, "대한정밀", "Ø98", "도파관 호닝")]
+
+    def one(text, got):
+        (r,), _ = read(tmp_path, blanks, [("ACM", am_page(item=text, n=1))], items=items, low={"item": 0.5},
+                       wrong={"item": got}, fixed={"item": (got, 0.5)})
+        assert not r.checks
+        return r.pages[0]["item"]
+    assert one("실린더라이너", "실린디라이니") == "실린더라이너"                   # 후보 낱말
+    assert one("도파관 호닝", "도파판호닝") == "도파관 호닝"                       # 당월 D/Y
+    assert one("STO-401", "STO-401") == ""
+
+
+@pytest.mark.parametrize("kind", ["AM", "ACM"])
+def test_basic_tag_blank_ra_angle_na_and_no_default_tolerance(tmp_path, blanks, kind):
+    cells = without(am_page(n=2), "r2_ra", "ang_hint")
+    (r,), _ = read(tmp_path, blanks, [(kind, cells)])
+    p = r.pages[0]
+    assert (p["r1_ra"], p["r2_ra"], p["ang_hint"]) == ("Ra 0.3", "N/A", "N/A") and not r.checks
+    assert "r3_ra" not in p                                                       # 안 쓴 줄은 빈칸 그대로
+    (r,), _ = read(tmp_path, blanks, [(kind, without(am_page(n=1), "tol_base", "tol_lo", "tol_hi", "ra_lo", "ra_hi"))])
+    p = r.pages[0]
+    assert [p[k] for k in ("tol_base", "tol_lo", "tol_hi", "ra_lo", "ra_hi")] == [""] * 5
+    assert "공차 기준값" in r.checks                                               # 태승과 같음: 기준값 없이는 자동 인쇄 안 함
+    (r,), _ = read(tmp_path, blanks, [("T", without(t_page(n=1), "r1_ra", "ang_hint"))])
+    assert (r.pages[0]["r1_ra"], r.pages[0]["ang_hint"]) == ("", "")               # 태승은 그대로
+
+
+def test_basic_tag_sheets_are_independent(tmp_path, blanks):
+    """여러 장: 장마다 한 쪽, TAG 는 쓴 그대로. 수신 글씨가 조금 달라도 같은 거래처면 한 묶음, 다른 거래처면 따로."""
+    pages = [("AM", am_page(n=10)), ("AM", am_page(n=2, r1_tag="11", client="대한정일")),
+             ("AM", am_page(n=2, r1_tag="K-7", r2_tag="K-9", client="태승기계")), ("ACM", am_page(n=1)),
+             ("AM", without(am_page(n=1, r1_tag="21"), "client", "item"))]
+    reports, _ = read(tmp_path, blanks, pages)
+    assert [(r.kind, r.client, r.source_pages) for r in reports] == [
+        ("AM", "대한정밀", [1, 2]), ("AM", "태승기계", [3, 5]), ("ACM", "대한정밀", [4])]
+    one, two, _ = reports
+    assert [tags_of(p) for p in one.pages] == [[f"#{i}" for i in range(1, 11)], ["#11", "#12"]] and not one.checks
+    assert tags_of(two.pages[0]) == ["K-7", "K-9"] and tags_of(two.pages[1]) == ["#21"]      # 빈 수신은 앞 장 것
+    with pymupdf.open(output.write(one, tmp_path / "o")[0]) as d:
+        assert len(d) == 2 and all("대한정밀" in p.get_text() for p in d)
+
+
+def test_basic_tag_scans_in_ten_minutes_are_numbered(env, blanks):
+    pages = [am_page(n=1), am_page(n=1, r1_tag="11", client="대한정일"), am_page(n=1, client="태승기계")]
+    w = env.watch(pages)
+    w.now = datetime.now
+    first = feed(env, w, blanks, "a.pdf", "AM", pages[0], 0)
+    assert first.startswith("SH-AM-")
+    assert feed(env, w, blanks, "b.pdf", "AM", pages[1], 5) == first + "-2"
+    assert store.split_no(first)[0] not in feed(env, w, blanks, "c.pdf", "AM", pages[2], 6)
 
 
 def test_blank_back_side_skipped_and_wrong_file(tmp_path, blanks):

@@ -1,4 +1,4 @@
-"""성적서 양식 8종 그리기 (A4, mm 좌표 — 왼쪽 위 기준). 확정 시안(2026-12-16) 좌표 그대로, 글꼴만 맑은 고딕.
+"""성적서 양식 10종 그리기 (A4, mm 좌표 — 왼쪽 위 기준). 확정 시안(2026-12-16) 좌표 그대로, 글꼴만 맑은 고딕.
 
 현장용(빈칸·코너마크·QR=SHHONE-CERT|form=<종류>-<버전>)과 제출용(값 채움·QR=Report No. 메타)을 같은 코드로 그린다.
 입력 칸은 그리면서 Form.field() 로 위치를 적어 두고, 그것이 layouts/<종류>.json (읽기가 씀).
@@ -28,8 +28,8 @@ FONT_FILES = {"KR": r"C:\Windows\Fonts\malgun.ttf", "KRB": r"C:\Windows\Fonts\ma
 # T-v2: Tolerance 줄의 인쇄된 + 를 없애 작업자가 +/- 를 직접 씀.
 # 마지막 버전(ONE_DATE): 입고일자 줄을 없애고 그 아래를 모두 ROW_UP 만큼 위로 (태승은 그림 띠의 QR 도). 나까조·해길은 괄호도 넓힘.
 VERSIONS = {"A": ("v1", "v2"), "AC": ("v1", "v2"), "P": ("v1", "v2"), "H": ("v1", "v2", "v3"), "T": ("v1", "v2", "v3"),
-            "M": ("v1", "v2"), "C": ("v1", "v2"), "S": ("v1",)}
-ONE_DATE = {"A": 2, "AC": 2, "P": 2, "H": 3, "T": 3, "M": 2, "C": 2, "S": 1}      # 이 버전부터 날짜는 검사일자 하나
+            "M": ("v1", "v2"), "C": ("v1", "v2"), "S": ("v1",), "AM": ("v1",), "ACM": ("v1",)}
+ONE_DATE = {"A": 2, "AC": 2, "P": 2, "H": 3, "T": 3, "M": 2, "C": 2, "S": 1, "AM": 1, "ACM": 1}   # 이 버전부터 날짜는 검사일자 하나
 ROW_UP = 6.5                           # 날짜 줄 간격 (mm)
 # v0 = 이미 인쇄해 쓴 확정 시안 PDF. 선·표는 v1 과 같고 글꼴 폭만 달라 괄호·Tolerance 줄(hint) 칸 자리가 다름. 읽기 전용, 새로 안 그림.
 DRAFT = "v0"
@@ -37,7 +37,9 @@ DRAFT_KINDS = ("P", "H", "T")          # 나머지는 hint 칸이 없어 v1 그�
 DRAFT_EM = {"_": .5, " ": .3, "+": .6, "~": .6, "Ø": .66, "(": .3, ")": .3, "R": .618, "a": .539, "/": .52, "°": .4}  # 시안 글꼴 폭
 DRAFT_PDF = ("A", "AC", "P", "H", "T", "M", "C")   # 시안 PDF 에 있는 7종 (쪽 차례)
 W, H = A4
-TAG_FORMS = ("T", "S")                 # 태승 모양: 품목 표 없이 Tolerance 줄 + TAG 표, QR 은 그림 띠
+TAG_FORMS = ("T", "S", "AM", "ACM")    # 태승 모양: 품목 표 없이 Tolerance 줄 + TAG 표, QR 은 그림 띠
+BASIC_TAG = ("AM", "ACM")              # 그중 기본 양식: 수신·품명이 손글씨, 그림은 A/AC 의 벡터 그림
+CLOSED = ("AC", "ACM")                 # 막힌 형상 그림
 SAME_LAYOUT = {("S", "v1"): ("T", "v3")}   # 칸 위치가 똑같아 JSON 을 같이 쓰는 양식 (수신 이름만 다름)
 GRAY, WHITE = HexColor("#777777"), HexColor("#ffffff")
 QR_PREFIX = "SHHONE-CERT|form="
@@ -53,8 +55,10 @@ KINDS = {
     "M": dict(title="모베이스다이캐스팅", client="모베이스다이캐스팅", item="구스넥 호닝", image="drawing_mobase.png"),
     "C": dict(title="씨에스엠", client="씨에스엠", item="중통 임호닝", image="drawing_csm.png"),
     "S": dict(title="신명하이텍", client="신명하이텍", item="", image="drawing_taeseung.png"),
+    "AM": dict(title="기본 뚫린 개별치수", client="", item=""),
+    "ACM": dict(title="기본 막힌 개별치수", client="", item=""),
 }
-ROWS = {"P": 3, "H": 6, "T": 10, "S": 10}      # 한 장의 측정 줄 수 (번호 이어가는 양식)
+ROWS = {"P": 3, "H": 6, "T": 10, "S": 10, "AM": 10, "ACM": 10}      # 한 장의 측정 줄 수 (번호 이어가는 양식)
 
 
 def versions(kind: str) -> tuple[str, ...]:
@@ -165,7 +169,29 @@ class Form:
         self.text(195, top, first, 7, True, align="r")
         self.text(195, top + 3.5, second, 6.5, align="r")
 
+    def _basic_note(self, top):
+        self._note(top, "* 기본 양식 — 측정 위치 참고용 그림이며 실제 형상·비율과 다름",
+                   "*Basic format — reference diagram for measurement positions, not actual shape or scale")
+
     def diagram(self, top, closed=False):
+        self._shape(top, closed)
+        self._basic_note(top + 70)
+
+    def small_diagram(self, top, box_h, note, closed=False):
+        """diagram 을 태승 그림 자리(높이 box_h)에 맞게 줄여 가운데에. 글자는 줄어도 읽히게 크게 그림."""
+        x0, x1, t0, t1 = 18, 180, 1.5, 65.5              # _shape(0) 이 차지하는 자리 (mm, 글자·중심선 포함)
+        sc = min(140 / (x1 - x0), box_h / (t1 - t0))
+        left = 105 - (x0 + x1) / 2 * sc
+        c = self.c
+        c.saveState()
+        c.translate(left * mm, H * (1 - sc) - (top - t0 * sc) * mm)
+        c.scale(sc, sc)
+        self._shape(0, closed, 12.5)
+        c.restoreState()
+        self._basic_note(top + note)
+
+    def _shape(self, top, closed, font=9):
+        """끝면 원 + 몸통 단면, 측정 위치 A·B·C (A·AC)."""
         c = self.c
         cx, cy, R, r = 45 * mm, y(top + 33), 19 * mm, 12.5 * mm
         c.saveState()
@@ -189,7 +215,7 @@ class Form:
         c.line(cx - R - 8 * mm, cy, cx + R + 8 * mm, cy)
         c.line(cx, cy - R - 8 * mm, cx, cy + R + 8 * mm)
         c.setDash()
-        c.setFont("KRB", 9)
+        c.setFont("KRB", font)
         c.drawString(cx + R + 9 * mm, cy - 3, "X")
         c.drawCentredString(cx, cy + R + 9 * mm, "Y")
         # 몸통 단면: 바깥 사각형 전체 해칭 → 보어를 흰색으로 지움
@@ -221,10 +247,8 @@ class Form:
         for lab, xx in (("A", a), ("B", (a + e) / 2), ("C", e)):
             c.setLineWidth(0.6)
             c.line(xx, base - 1 * mm, xx, base - 9 * mm)
-            c.setFont("KRB", 9)
+            c.setFont("KRB", font)
             c.drawCentredString(xx, base - 13 * mm, lab)
-        self._note(top + 70, "* 기본 양식 — 측정 위치 참고용 그림이며 실제 형상·비율과 다름",
-                   "*Basic format — reference diagram for measurement positions, not actual shape or scale")
 
     def image(self, top, name, box_w=150, box_h=62, note=70):
         img = ImageReader(str(ASSETS / name))
@@ -295,6 +319,13 @@ class Form:
                     self.hline(x0, x1, t + 1, 0.4)
                 self.field(fid, (fx, t - 4.6, fr - fx, 5.4), f"{lab} {unit}", "date", "head", border=False,
                            align="r", base=t, pad=0)
+
+    def item_line(self):
+        """품명 밑줄 칸 — 수신과 같은 줄 오른쪽 (품목 표가 없는 AM·ACM)."""
+        self.text(95, 71, "품명 :", 10, True)
+        self.hline(107, 195, 72, 0.5)
+        self.field("item", (108, 64.6, 87, 7), "품명", "text", "head", border=False, size=11, align="l", base=71,
+                   pad=2)
 
     def item_table(self, top):
         item = KINDS[self.kind]["item"]
@@ -493,16 +524,20 @@ class Form:
         kind, image, up = self.kind, KINDS[self.kind].get("image"), self.up
         self.header()
         if kind in TAG_FORMS:
-            x0, t0, w, h = self.image(95 - up, image, 140, 40, 42)
-            # 도면 픽셀 측정값(647px 높이 기준): 외경 134~445, 내경 146~432, 중심선 289
-            r_out, r_in = h * (445 - 134) / 647 / 2, h * (432 - 146) / 647 / 2
-            self.axis_circle(x0 + w + 4 + r_out + 3, t0 + h * 289 / 647, r_out, r_in)
+            if kind in BASIC_TAG:
+                self.item_line()
+                self.small_diagram(95 - up, 37, 42, closed=kind in CLOSED)
+            else:
+                x0, t0, w, h = self.image(95 - up, image, 140, 40, 42)
+                # 도면 픽셀 측정값(647px 높이 기준): 외경 134~445, 내경 146~432, 중심선 289
+                r_out, r_in = h * (445 - 134) / 647 / 2, h * (432 - 146) / 647 / 2
+                self.axis_circle(x0 + w + 4 + r_out + 3, t0 + h * 289 / 647, r_out, r_in)
             self.tolerance_T(147 - up)
             self.table_T(152 - up)
         else:
             self.item_table(111 - up)
             if image is None:
-                self.diagram(140 - up, closed=kind == "AC")
+                self.diagram(140 - up, closed=kind in CLOSED)
             elif kind == "H":
                 cut = 0 if self.version in (DRAFT, "v1") else 4
                 self.image(140 - up, image, 150, 50 - cut, 55 - cut)
