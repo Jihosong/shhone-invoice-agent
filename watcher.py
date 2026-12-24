@@ -123,7 +123,7 @@ HOLD_PREFIX = "보류-"
 # 또는 바로 뒤가 글자인 외짝 '['·']'까지 허용 (이걸 못 떼면 매 바퀴 표시가 하나씩 앞에 쌓임 — 2026-11-30 한영산업)
 _TAG_INNER = r"(?:[^\[\]]|\[[^\[\]\s]*\]|[\[\]](?=[^\s\[\]]))*"
 _BLOCK_MARK = (rf"\[(?:{_TAG_INNER} \d+/\d+|(?:동명확인|수동처리|주의|발행 후 변경):{_TAG_INNER}|→ [^\[\]]*"
-               r"|품목 사람글 유지)\]")   # Y열 사람 글 유지 (item_text.KEEP_MARK)
+               r"|품목 사람글 유지|작성자 AI 표기 제거 — 사람 입력)\]")   # item_text.KEEP_MARK / AI_STRIP_MARK
 BLOCK_TAG_RE = re.compile(rf"^(?:{_BLOCK_MARK} ?)+")
 # 산출근거·상태 칸의 에이전트 표시 전부 (멱등 정리용): 묶음 표시·안내·[→ 파일]·[자동업로드 …]·[견적만]·
 # [검수완료 — 단가 확인 필요]·[변경 …]·[… — 단가 재확인]. 같은 표시가 한 칸에 둘 이상이면 첫 것만 남김.
@@ -172,7 +172,9 @@ EXTRA_COLUMNS = {"work_end_state": "TEXT", "shipped_state": "TEXT", "work_end_fl
                  # Y열 '명세표 품목' (item_text.py): 에이전트가 마지막으로 쓴 글·때·입력 지문(D·E·Q·U + 참고 이력 id) /
                  # 지난 바퀴에 본 Y 글 (발행 뒤 변경 감지) / 1 = 재견적 때 사람 글이라 안 건드림 ('[품목 사람글 유지]')
                  "item_text_agent": "TEXT", "item_text_at": "TEXT", "item_text_src": "TEXT",
-                 "item_text_seen": "TEXT", "item_text_kept": "INTEGER"}
+                 "item_text_seen": "TEXT", "item_text_kept": "INTEGER",
+                 # 사람이 넣은 작성자 'AI'를 지운 때 (시트 설정 author_ai_guard) — 산출근거 AI_STRIP_MARK 유지용
+                 "ai_stripped_at": "TEXT"}
 TRIGGER_LABELS = {"work_start": "작업시작", "work_end": "작업완료", "inspection": "검수완료(K)"}
 # 상태 칸 끝 에이전트 안내 '[…]' — '견적확인필요 [검수완료 — 단가 확인 필요]'. 판정은 앞부분(상태)으로, 안내는 매 바퀴 다시 정함.
 STATUS_NOTE_RE = re.compile(r"^(.*?\S)\s*\[([^\[\]]*)\]\s*$")
@@ -180,6 +182,7 @@ INSPECTION_NOTE = "검수완료 — 단가 확인 필요"
 # Y열 '명세표 품목' (item_text.py와 같은 글)
 ITEM_MISMATCH_NOTE = "품목 수 불일치 — Y열 확인"   # 상태 칸 안내 — Y 조각 수 ≠ 품목 수
 KEEP_MARK = "[품목 사람글 유지]"                    # 산출근거 묶음 표시 — 재견적 때 사람이 쓴 Y 그대로 둠
+AI_STRIP_MARK = "[작성자 AI 표기 제거 — 사람 입력]"   # 산출근거 묶음 표시 — 발행 기록 없는 작성자 'AI'를 지움
 Y_CHANGE_DESC = "Y 품목 변경"                        # 발행후수정-확인 설명
 
 
@@ -1082,7 +1085,14 @@ def sheet_write_failed(label: str, exc: BaseException) -> None:
 
 
 AI_FILL = {"red": 0x42 / 255, "green": 0x85 / 255, "blue": 0xF4 / 255}   # #4285f4 — 작성자 'AI' 칸 배경
+CLEAR_AI = object()   # SheetWriter.clear_ai: 사람이 넣은 작성자 'AI'를 빈칸 + 원래 배경으로
 PAINT = object()   # SheetWriter.paint: 값은 그대로, 배경만 칠하는 항목 (첫 바퀴 기존 'AI' 칸)
+
+
+def author_blank_fill(rownum: int, shipped: bool) -> dict:
+    """작성자 빈칸의 원래 배경 — apps_script/임가공.gs 와 같은 색: 짝수 줄 #f3f3f3, 홀수 줄 #d9d9d9, 출고완료 줄 #666666."""
+    v = (0x66 if shipped else 0xF3 if rownum % 2 == 0 else 0xD9) / 255
+    return {"red": v, "green": v, "blue": v}
 
 
 def cell_value(value) -> dict:
@@ -1122,7 +1132,7 @@ class SheetWriter:
       watcher의 중간 상태('확정')는 pricer의 최종 상태(견적완료(사람확인) 등)에 덮여 시트에 안 써짐.
     - 작성자 칸에 ai_value('AI')를 쓰면 그 칸 배경을 #4285f4로 같이 칠함 (Apps Script onEdit는 API 쓰기에 안 돌아서).
       그런 칸이 있는 묶음은 values API 대신 spreadsheets.batchUpdate(updateCells) 한 번으로 값+배경을 함께 씀 —
-      호출 수는 그대로 1회. 칠하기만 하고 색을 지우거나 되돌리는 쓰기는 없음 (사람 이름 칸 안 건드림).
+      호출 수는 그대로 1회. 색을 되돌리는 쓰기는 clear_ai(사람이 넣은 'AI' 지우기)뿐 (사람 이름 칸 안 건드림).
       쓰기 직전 다시 읽은 줄의 출고완료가 TRUE면 'AI' 값만 쓰고 배경은 안 칠함 (스크립트가 A~I를 회색으로 칠한 줄).
     """
 
@@ -1160,6 +1170,11 @@ class SheetWriter:
         if "author" in self.cols and self.ai_value:
             self.items.append((row_id, rownum, self._pad(row), "author", PAINT, expect_fp))
 
+    def clear_ai(self, rownum: int, row: list[str], row_id: str | None = None) -> None:
+        """사람이 넣은 작성자 'AI' → 빈칸 + 배경 원래대로. 쓰기 직전 다시 읽은 그 칸이 여전히 ai_value이고
+        명세표번호가 비어 있을 때만 (그사이 사람 이름으로 바꿨으면 그대로 둠)."""
+        self.items.append((row_id, rownum, self._pad(row), "author", CLEAR_AI, None))
+
     def shipped(self, row: list[str]) -> bool:
         """그 줄의 출고완료 칸이 TRUE인가 (shipped 열 없는 탭은 늘 False)."""
         return "shipped" in self.cols and self._pad(row)[self.cols["shipped"] - 1].strip().upper() == "TRUE"
@@ -1180,6 +1195,7 @@ class SheetWriter:
         dropped = 0
         self.landed_ids: set[str] = set()   # 이번 쓰기에 들어간 새 row_id
         paint_only: set[int] = set()   # PAINT 항목이 떨어진 행
+        self.unpaint_rows: dict[int, dict] = {}   # CLEAR_AI가 떨어진 행 → 되돌릴 배경
         for row_id, rownum, snap_row, name, value, expect_fp in self.items:
             if row_id and row_id not in self.new_ids:
                 target = where.get(row_id)
@@ -1201,6 +1217,13 @@ class SheetWriter:
                         and not self.shipped(fresh[target - 1])):
                     paint_only.add(target)
                 continue
+            if value is CLEAR_AI:
+                now = self._pad(fresh[target - 1])
+                if now[self.cols[name] - 1].strip() != self.ai_value or (
+                        "statement_no" in self.cols and now[self.cols["statement_no"] - 1].strip()):
+                    continue
+                value = ""
+                self.unpaint_rows[target] = author_blank_fill(target, self.shipped(now))
             if callable(value):   # 지금 칸 글 → 새 글 (봉투 표시처럼 다시 읽은 값에 덧붙이는 쓰기). None·같은 글이면 안 씀
                 cur = self._pad(fresh[target - 1])[self.cols[name] - 1]
                 value = value(cur)
@@ -1231,6 +1254,7 @@ class SheetWriter:
             self.paint_rows += [t for t in sorted(paint_only)
                                 if (t, "author") not in updates and t not in self.paint_rows]
         self.cell_writes = [(t, n, u["values"][0][0]) for (t, n), u in updates.items()]
+        self.unpaint_rows = {t: c for t, c in self.unpaint_rows.items() if updates[(t, "author")]["values"] == [[""]]}
         return list(updates.values()), dropped
 
     def paint_body(self, sheet_id: int) -> dict:
@@ -1250,6 +1274,9 @@ class SheetWriter:
                                                        "userEnteredFormat": {"backgroundColor": AI_FILL}},
                                          "userEnteredValue,userEnteredFormat.backgroundColor"))
                 paint.discard(target)
+            elif name == "author" and target in self.unpaint_rows:
+                reqs.append(update_cells(target, col, {"userEnteredValue": cell_value(value), "userEnteredFormat": {
+                    "backgroundColor": self.unpaint_rows[target]}}, "userEnteredValue,userEnteredFormat.backgroundColor"))
             else:
                 reqs.append(update_cells(target, col, {"userEnteredValue": cell_value(value)}, "userEnteredValue"))
         for target in sorted(paint):   # 값은 그대로, 배경만
@@ -1275,7 +1302,7 @@ class SheetWriter:
             # 잠금·트랜잭션 없음: 실패하면 예외만 위로 (호출한 쪽이 이 묶음을 버리고 다음 바퀴에 다시 판단·쓰기)
             label = self.label or getattr(ws, "title", "")
             try:
-                if self.paint_rows:   # 작성자 AI 칸 배경까지 → 값+배경을 batchUpdate 한 번으로
+                if self.paint_rows or self.unpaint_rows:   # 작성자 칸 배경까지 → 값+배경을 batchUpdate 한 번으로
                     ws.spreadsheet.batch_update(self.paint_body(ws.id))
                 else:
                     ws.batch_update(updates, value_input_option="RAW")
@@ -1717,6 +1744,22 @@ class Watcher:
             seen_ids.add(row_id)
             return row_id
 
+        # 사람이 넣은 작성자 'AI' 지우기 (임가공 당월 탭). 재시작 첫 바퀴(보호 모드)는 건너뛰고 다음 바퀴에
+        ai_marked = {r[0] for r in self.con.execute(
+            "SELECT row_id FROM rows WHERE sheet=? AND ai_stripped_at IS NOT NULL", (key,))}
+        ai_guard = bool(scfg.get("author_ai_guard")) and not quote and not first
+
+        def human_ai(row: list[str], row_id: str | None, owner: dict) -> bool:
+            """작성자 'AI'인데 에이전트 발행 기록이 없음: 명세표번호 칸·발행 파일(담긴 줄/묶음)·DB 발행 상태 모두 없음.
+            파일에 담긴 묶음은 기록 있음 — 자동 업로드 실패 뒤 사람이 올리고 AI로 마감하는 길을 막지 않게."""
+            if not ai_guard or cell(row, "author") != ai or ("statement_no" in cols and cell(row, "statement_no")):
+                return False
+            rid = row_id or cell(row, "row_id")
+            if rid in file_home or (owner["id"] or cell(owner["row"], "row_id")) in filed_map:
+                return False
+            got = self.con.execute("SELECT status, issued_at FROM rows WHERE row_id=?", (rid,)).fetchone()
+            return not (got and (got[0] in ISSUED_STATES or got[1]))
+
         if first:
             self.cleanup_marks(writer, values, scfg, label)
             if not quote:
@@ -1978,6 +2021,8 @@ class Watcher:
                         tag += f" {KEEP_MARK}"
                     if e["new_status"] == ST_POST_EDIT:  # 산출근거 맨 앞 — 사람이 '확인'하면 다음 바퀴에 빠짐
                         tag = f"[발행 후 변경: {e['post_edit_note'] or '내용 변경'} → 경리나라 수정 여부 확인] {tag}"
+                if e["ai_mark"]:
+                    tag += f" {AI_STRIP_MARK}"
                 # 묶음 표시는 에이전트가 처리하는 행에만 — 사람처리·제외-월말일괄 행의 산출근거는 안 건드림
                 # (manual_clients 묶음은 사람처리지만 사유를 적음)
                 if "basis" in cols and (e["new_status"] not in (None, ST_SKIP) or blk["manual"]):
@@ -1988,6 +2033,11 @@ class Watcher:
                     new_basis = with_block_tag(tag, rest, lead=envelope_lead(basis))
                     if new_basis != basis:  # 태그 n/m 갱신은 '변경'이 아님 — 지문(hash_columns)에 없는 칸
                         writer.add(rownum, "basis", new_basis, row, row_id=row_id, expect_fp=e["fp"])
+                elif "basis" in cols and e["ai_stripped"]:   # 사람처리·제외 행: 표시 한 번만 앞에 (나머지 글 그대로)
+                    basis = cell(row, "basis")
+                    if AI_STRIP_MARK not in basis:
+                        writer.add(rownum, "basis", f"{AI_STRIP_MARK} {basis}".rstrip(), row, row_id=row_id,
+                                   expect_fp=e["fp"])
                 elif "basis" in cols and human_acked:
                     # 사람이 확인한 사람처리-명세표중복확인: 에이전트 표시([주의: …] 포함)만 떼고 사람 글은 그대로
                     basis = cell(row, "basis")
@@ -2017,6 +2067,9 @@ class Watcher:
                         # 재견적 전에 다른 길로 빠짐(사람처리·보류 등) → 묵은 재견적 메모 지움
                         self.con.execute("UPDATE rows SET requote=NULL WHERE row_id=? AND requote IS NOT NULL",
                                          (row_id,))
+                if e["ai_stripped"]:   # 뒤 단계(pricer·issuer)는 작성자 빈칸으로 봄 (row 원본은 위 쓰기의 같은 줄 확인용)
+                    row = list(row)
+                    row[cols["author"] - 1] = ""
                 snap_rows.append({"rownum": rownum, "row_id": row_id, "row": row, "fp": e["fp"], "status": new_status,
                                   "author": e["author"], "legacy": e["legacy"],
                                   "work_end_flipped_at": e["flipped_at"], "block_id": blk["id"],
@@ -2128,8 +2181,15 @@ class Watcher:
                                             "(보통 견적, 나중에 따로 발행)", label, rref(rownum, row_id),
                                             filed_map[bid][0], bid)
                     owner = split   # 메모 줄은 새 줄 묶음이 없으면 어느 묶음에도 안 셈 (파일 묶음 작성자 잠금 밖)
+            author = cell(row, "author")  # 묶음 작성자 잠금은 finish_block에서 (묶음 안 어느 행이든 사람 → 전체)
+            ai_stripped = human_ai(row, row_id, owner or block)
+            if ai_stripped:
+                author = ""   # 이번 바퀴부터 빈칸으로 판정 (평소 흐름)
+                rid = row_id or cell(row, "row_id")
+                writer.clear_ai(rownum, row, rid if ROW_ID_RE.match(rid) else None)
+                logger.info("sheet={} {} 작성자 AI인데 발행 기록 없음 → 사람 입력으로 보고 지움", label, rref(rownum, rid))
             if owner is not None:
-                owner["authors"].append((rownum, cell(row, "author")))  # 메모 행 포함 — 작성자 잠금은 묶음 단위
+                owner["authors"].append((rownum, author))  # 메모 행 포함 — 작성자 잠금은 묶음 단위
 
             if memo:
                 # 메모 행: 건너뜀, 상태 비움
@@ -2150,7 +2210,6 @@ class Watcher:
             counts["rows"] += 1
             fp = fingerprint([cell(row, c) for c in scfg["hash_columns"]])
             item_fp = fingerprint([cell(row, c) for c in item_hash_cols])  # 거래처 칸 뺀 지문
-            author = cell(row, "author")  # 묶음 작성자 잠금은 finish_block에서 (묶음 안 어느 행이든 사람 → 전체)
             status_raw = cell(row, "status")
             status, status_note = split_status(status_raw, known | set(LEGACY_STATUS_NAMES))
             unknown_status = False
@@ -2284,6 +2343,9 @@ class Watcher:
                     if status in (ST_POST_EDIT, *ISSUED_STATES):
                         status = ""
 
+            if ai_stripped:
+                self.con.execute("UPDATE rows SET ai_stripped_at=? WHERE row_id=?", (now_iso(), row_id))
+                ai_marked.add(row_id)
             # 상태는 묶음이 끝날 때 함께 결정 (finish_block)
             owner["entries"].append({
                 "rownum": rownum, "row_id": row_id, "row": row, "author": author, "status": status,
@@ -2295,7 +2357,7 @@ class Watcher:
                 "flipped_at": flipped_at, "client_log": client_log, "client_note": client_note,
                 "watch_diff": watch_diff, "protect": protect,
                 "item_text": y_now, "y_agent": y_agent, "y_seen": y_seen, "y_kept": y_kept,
-                "y_issued": issued_y.get(row_id), "cols": cols})
+                "y_issued": issued_y.get(row_id), "cols": cols, "ai_stripped": ai_stripped, "ai_mark": row_id in ai_marked})
         for blk in blocks:
             finish_block(blk)
         snap_rows.sort(key=lambda r: r["rownum"])   # 파일 묶음 사이에 새 줄이 끼면 묶음 순서 ≠ 행 순서
